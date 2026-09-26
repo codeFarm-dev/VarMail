@@ -1,0 +1,157 @@
+// Varmail（万脉邮箱）— 纯 Web 邮件客户端。
+// Go 单二进制内嵌前端静态资源，通过标准 IMAP/SMTP 直连邮箱服务商。
+package main
+
+import (
+	"context"
+	"embed"
+	"flag"
+	"io/fs"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"time"
+
+	"varmail/internal/api"
+	"varmail/internal/appconf"
+	"varmail/internal/cryptox"
+	"varmail/internal/mailbox"
+	"varmail/internal/store"
+)
+
+//go:embed web
+var webFS embed.FS
+
+func main() {
+	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
+	log.SetPrefix("[Varmail] ")
+
+	var explicitDataDir string
+	flag.StringVar(&explicitDataDir, "data-dir", "", "数据目录（保存数据库与主密钥）")
+	flag.Parse()
+
+	dataDir := resolveDataDir(explicitDataDir)
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		log.Fatalf("初始化数据目录失败：%v", err)
+	}
+	log.Printf("数据目录：%s", dataDir)
+
+	cipher, err := cryptox.LoadOrCreate(dataDir)
+	if err != nil {
+		log.Fatalf("初始化加密模块失败：%v", err)
+	}
+
+	st, err := store.Open(filepath.Join(dataDir, "varmail.db"))
+	if err != nil {
+		log.Fatalf("打开数据库失败：%v", err)
+	}
+	defer st.Close()
+
+	mgr := mailbox.NewManager(st, cipher)
+	defer mgr.CloseAll()
+
+	apiServer := api.NewServer(st, mgr, cipher, dataDir)
+	restartCh := apiServer.RegisterRestart()
+
+	mux := http.NewServeMux()
+	mux.Handle("/api/", apiServer.Routes())
+
+	// 静态资源（/static/...）
+	staticFS, err := fs.Sub(webFS, "web/static")
+	if err != nil {
+		log.Fatalf("读取内嵌静态资源失败：%v", err)
+	}
+	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
+
+	// 首页
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		index, err := webFS.ReadFile("web/index.html")
+		if err != nil {
+			http.Error(w, "index not found", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write(index)
+	})
+
+	go mgr.BackfillAutoContacts()
+	go backgroundSync(st, mgr)
+
+	addr := ":8947"
+	log.Printf("Varmail 已启动，正在监听 http://localhost%s", addr)
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 15 * time.Second,
+	}
+
+	// 等待重启信号或服务结束；重启时优雅关闭后由新进程接管。
+	serverErrCh := make(chan error, 1)
+	go func() {
+		// 重启后的新进程可能早于旧进程释放端口，重试绑定约 10 秒。
+		var err error
+		for i := 0; ; i++ {
+			err = srv.ListenAndServe()
+			if err != http.ErrServerClosed && i < 20 {
+				time.Sleep(500 * time.Millisecond)
+				continue
+			}
+			break
+		}
+		serverErrCh <- err
+	}()
+
+	restarting := false
+	select {
+	case <-restartCh:
+		restarting = true
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	case err := <-serverErrCh:
+		if err != nil && err != http.ErrServerClosed {
+			log.Fatalf("服务器启动失败：%v", err)
+		}
+	}
+	if restarting {
+		log.Printf("Varmail 正在重启…")
+		os.Exit(0)
+	}
+}
+
+// resolveDataDir 解析数据目录，优先级：
+// 命令行 -data-dir > 环境变量 VARMAIL_DATA_DIR > 引导配置 varmail.conf > 默认 %AppData%/Varmail。
+func resolveDataDir(explicit string) string {
+	if explicit != "" {
+		return explicit
+	}
+	if env := os.Getenv("VARMAIL_DATA_DIR"); env != "" {
+		return env
+	}
+	if dir := appconf.ReadDataDir(); dir != "" {
+		return dir
+	}
+	return appconf.DefaultDir()
+}
+
+// backgroundSync 每 4 分钟为全部账号执行一次增量同步。
+func backgroundSync(st *store.Store, mgr *mailbox.Manager) {
+	ticker := time.NewTicker(4 * time.Minute)
+	defer ticker.Stop()
+
+	for range ticker.C {
+		accounts, err := st.ListAllAccounts()
+		if err != nil {
+			continue
+		}
+		for _, a := range accounts {
+			func() {
+				defer func() { _ = recover() }()
+				if _, err := mgr.SyncAccount(a); err != nil {
+					log.Printf("账号 %s 自动同步失败：%v", a.Email, err)
+				}
+			}()
+		}
+	}
+}

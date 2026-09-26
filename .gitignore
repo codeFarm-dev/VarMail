@@ -1,0 +1,22 @@
+# 编译产物
+varmail.exe
+varmail
+*.exe
+
+# 运行时数据 / 引导配置
+varmail.conf
+varmail.log
+data/
+test-data-dir/
+
+# 本地数据库与密钥
+*.db
+*.db-shm
+*.db-wal
+key.secret
+
+# 系统/编辑器
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

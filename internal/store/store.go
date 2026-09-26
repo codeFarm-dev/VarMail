@@ -1,0 +1,758 @@
+// Package store 基于纯 Go 的 modernc.org/sqlite 持久化账号、文件夹与邮件缓存。
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// Store 封装数据库访问。
+type Store struct {
+	db *sql.DB
+}
+
+// Open 打开（或创建）数据库并初始化表结构。
+func Open(path string) (*Store, error) {
+	db, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1) // SQLite 单写连接，避免锁竞争
+
+	s := &Store{db: db}
+	if err := s.migrate(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// Close 关闭数据库。
+func (s *Store) Close() error { return s.db.Close() }
+
+// VacuumInto 把数据库的一致性快照写入 dest（SQLite VACUUM INTO），
+// 用于在线迁移数据目录；dest 必须尚不存在。
+func (s *Store) VacuumInto(dest string) error {
+	q := "VACUUM INTO '" + strings.ReplaceAll(dest, "'", "''") + "'"
+	_, err := s.db.Exec(q)
+	return err
+}
+
+func (s *Store) migrate() error {
+	_, err := s.db.Exec(`
+CREATE TABLE IF NOT EXISTS users (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    username      TEXT NOT NULL UNIQUE,
+    display_name  TEXT NOT NULL DEFAULT '',
+    password_hash TEXT NOT NULL,
+    created_at    INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token      TEXT PRIMARY KEY,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS accounts (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER NOT NULL DEFAULT 0,
+    display_name  TEXT NOT NULL DEFAULT '',
+    email         TEXT NOT NULL UNIQUE,
+    username      TEXT NOT NULL DEFAULT '',
+    imap_host     TEXT NOT NULL,
+    imap_port     INTEGER NOT NULL,
+    imap_security TEXT NOT NULL DEFAULT 'ssl',
+    smtp_host     TEXT NOT NULL,
+    smtp_port     INTEGER NOT NULL,
+    smtp_security TEXT NOT NULL DEFAULT 'ssl',
+    signature     TEXT NOT NULL DEFAULT '',
+    password_enc  BLOB NOT NULL,
+    created_at    INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS folders (
+    account_id   INTEGER NOT NULL,
+    name         TEXT NOT NULL,
+    attrs        TEXT NOT NULL DEFAULT '',
+    delim        TEXT NOT NULL DEFAULT '',
+    total        INTEGER NOT NULL DEFAULT 0,
+    unread       INTEGER NOT NULL DEFAULT 0,
+    uid_validity INTEGER NOT NULL DEFAULT 0,
+    last_uid     INTEGER NOT NULL DEFAULT 0,
+    sort_order   INTEGER NOT NULL DEFAULT 0,
+    synced_at    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (account_id, name)
+);
+CREATE TABLE IF NOT EXISTS messages (
+    account_id   INTEGER NOT NULL,
+    mailbox      TEXT NOT NULL,
+    uid          INTEGER NOT NULL,
+    subject      TEXT NOT NULL DEFAULT '',
+    from_name    TEXT NOT NULL DEFAULT '',
+    from_addr    TEXT NOT NULL DEFAULT '',
+    to_list      TEXT NOT NULL DEFAULT '[]',
+    cc_list      TEXT NOT NULL DEFAULT '[]',
+    date         INTEGER NOT NULL DEFAULT 0,
+    size         INTEGER NOT NULL DEFAULT 0,
+    seen         INTEGER NOT NULL DEFAULT 0,
+    flagged      INTEGER NOT NULL DEFAULT 0,
+    answered     INTEGER NOT NULL DEFAULT 0,
+    draft        INTEGER NOT NULL DEFAULT 0,
+    preview      TEXT NOT NULL DEFAULT '',
+    body_text    TEXT NOT NULL DEFAULT '',
+    body_html    TEXT NOT NULL DEFAULT '',
+    attachments  TEXT NOT NULL DEFAULT '[]',
+    has_attach   INTEGER NOT NULL DEFAULT 0,
+    in_reply_to  TEXT NOT NULL DEFAULT '',
+    message_id   TEXT NOT NULL DEFAULT '',
+    body_loaded  INTEGER NOT NULL DEFAULT 0,
+    updated_at   INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (account_id, mailbox, uid)
+);
+CREATE INDEX IF NOT EXISTS idx_messages_date ON messages(account_id, mailbox, date);
+
+CREATE TABLE IF NOT EXISTS contacts (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id    INTEGER NOT NULL,
+    account_id INTEGER NOT NULL DEFAULT 0,
+    source     TEXT NOT NULL DEFAULT 'manual',
+    uid        TEXT NOT NULL DEFAULT '',
+    name       TEXT NOT NULL DEFAULT '',
+    email      TEXT NOT NULL,
+    phone      TEXT NOT NULL DEFAULT '',
+    company    TEXT NOT NULL DEFAULT '',
+    note       TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(user_id, email)
+);
+CREATE INDEX IF NOT EXISTS idx_contacts_user ON contacts(user_id);
+
+CREATE TABLE IF NOT EXISTS app_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT ''
+);
+`)
+	if err != nil {
+		return err
+	}
+	// 旧库迁移：accounts 表补充 user_id 列
+	if !s.hasColumn("accounts", "user_id") {
+		if _, err := s.db.Exec(`ALTER TABLE accounts ADD COLUMN user_id INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	// 旧库迁移：accounts 表补充 signature 列（每账号独立的邮件签名）
+	if !s.hasColumn("accounts", "signature") {
+		if _, err := s.db.Exec(`ALTER TABLE accounts ADD COLUMN signature TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// hasColumn 检查表是否已有指定列。
+func (s *Store) hasColumn(table, column string) bool {
+	rows, err := s.db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return false
+		}
+		if name == column {
+			return true
+		}
+	}
+	return false
+}
+
+// ---------------- User / Session ----------------
+
+// CreateUser 创建客户端账号并回填 ID。
+func (s *Store) CreateUser(u *User) error {
+	res, err := s.db.Exec(`INSERT INTO users (username, display_name, password_hash, created_at)
+VALUES (?,?,?,?)`, u.Username, u.DisplayName, u.PasswordHash, u.CreatedAt.Unix())
+	if err != nil {
+		return err
+	}
+	u.ID, _ = res.LastInsertId()
+	return nil
+}
+
+// GetUserByUsername 按用户名查询用户。
+func (s *Store) GetUserByUsername(username string) (*User, error) {
+	u := &User{}
+	var ts int64
+	err := s.db.QueryRow(`SELECT id, username, display_name, password_hash, created_at
+FROM users WHERE username=?`, username).
+		Scan(&u.ID, &u.Username, &u.DisplayName, &u.PasswordHash, &ts)
+	if err != nil {
+		return nil, err
+	}
+	u.CreatedAt = time.Unix(ts, 0)
+	return u, nil
+}
+
+// GetUser 按 ID 查询用户。
+func (s *Store) GetUser(id int64) (*User, error) {
+	u := &User{}
+	var ts int64
+	err := s.db.QueryRow(`SELECT id, username, display_name, password_hash, created_at
+FROM users WHERE id=?`, id).
+		Scan(&u.ID, &u.Username, &u.DisplayName, &u.PasswordHash, &ts)
+	if err != nil {
+		return nil, err
+	}
+	u.CreatedAt = time.Unix(ts, 0)
+	return u, nil
+}
+
+// CreateSession 创建登录会话（token 由调用方生成）。
+func (s *Store) CreateSession(token string, userID int64, ttl time.Duration) error {
+	now := time.Now()
+	_, err := s.db.Exec(`INSERT INTO sessions (token, user_id, created_at, expires_at)
+VALUES (?,?,?,?)`, token, userID, now.Unix(), now.Add(ttl).Unix())
+	return err
+}
+
+// GetSessionUser 校验会话并返回对应用户；过期会话自动清除。
+func (s *Store) GetSessionUser(token string) (*User, error) {
+	var userID, expiresAt int64
+	err := s.db.QueryRow(`SELECT user_id, expires_at FROM sessions WHERE token=?`, token).
+		Scan(&userID, &expiresAt)
+	if err != nil {
+		return nil, err
+	}
+	if time.Now().Unix() > expiresAt {
+		_, _ = s.db.Exec(`DELETE FROM sessions WHERE token=?`, token)
+		return nil, sql.ErrNoRows
+	}
+	return s.GetUser(userID)
+}
+
+// DeleteSession 注销会话。
+func (s *Store) DeleteSession(token string) error {
+	_, err := s.db.Exec(`DELETE FROM sessions WHERE token=?`, token)
+	return err
+}
+
+// ---------------- Account ----------------
+
+// CreateAccount 插入新账号并回填 ID。
+func (s *Store) CreateAccount(a *Account) error {
+	res, err := s.db.Exec(`INSERT INTO accounts
+(user_id, display_name, email, username, imap_host, imap_port, imap_security, smtp_host, smtp_port, smtp_security, password_enc, created_at)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+		a.UserID, a.DisplayName, a.Email, a.Username, a.IMAPHost, a.IMAPPort, a.IMAPSecurity,
+		a.SMTPHost, a.SMTPPort, a.SMTPSecurity, a.PasswordEnc, a.CreatedAt.Unix())
+	if err != nil {
+		return err
+	}
+	a.ID, _ = res.LastInsertId()
+	return nil
+}
+
+// SetSignature 更新账号的邮件签名。
+func (s *Store) SetSignature(id int64, signature string) error {
+	_, err := s.db.Exec(`UPDATE accounts SET signature=? WHERE id=?`, signature, id)
+	return err
+}
+
+// ListAccounts 返回指定用户的全部邮箱账号（按添加顺序）。
+func (s *Store) ListAccounts(userID int64) ([]*Account, error) {
+	return s.queryAccounts(`SELECT id, user_id, display_name, email, username, imap_host, imap_port, imap_security,
+smtp_host, smtp_port, smtp_security, signature, password_enc, created_at FROM accounts WHERE user_id=? ORDER BY id`, userID)
+}
+
+// ListAllAccounts 返回全部账号（后台同步等系统任务使用）。
+func (s *Store) ListAllAccounts() ([]*Account, error) {
+	return s.queryAccounts(`SELECT id, user_id, display_name, email, username, imap_host, imap_port, imap_security,
+smtp_host, smtp_port, smtp_security, signature, password_enc, created_at FROM accounts ORDER BY id`)
+}
+
+func (s *Store) queryAccounts(q string, args ...any) ([]*Account, error) {
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []*Account
+	for rows.Next() {
+		a := &Account{}
+		var ts int64
+		if err := rows.Scan(&a.ID, &a.UserID, &a.DisplayName, &a.Email, &a.Username, &a.IMAPHost, &a.IMAPPort,
+			&a.IMAPSecurity, &a.SMTPHost, &a.SMTPPort, &a.SMTPSecurity, &a.Signature, &a.PasswordEnc, &ts); err != nil {
+			return nil, err
+		}
+		a.CreatedAt = time.Unix(ts, 0)
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// GetAccount 按 ID 查询账号。
+func (s *Store) GetAccount(id int64) (*Account, error) {
+	a := &Account{}
+	var ts int64
+	err := s.db.QueryRow(`SELECT id, user_id, display_name, email, username, imap_host, imap_port, imap_security,
+smtp_host, smtp_port, smtp_security, signature, password_enc, created_at FROM accounts WHERE id=?`, id).
+		Scan(&a.ID, &a.UserID, &a.DisplayName, &a.Email, &a.Username, &a.IMAPHost, &a.IMAPPort,
+			&a.IMAPSecurity, &a.SMTPHost, &a.SMTPPort, &a.SMTPSecurity, &a.Signature, &a.PasswordEnc, &ts)
+	if err != nil {
+		return nil, err
+	}
+	a.CreatedAt = time.Unix(ts, 0)
+	return a, nil
+}
+
+// GetAccountByEmail 按邮箱地址查询账号（用于判断占用方）。
+func (s *Store) GetAccountByEmail(email string) (*Account, error) {
+	rows, err := s.queryAccounts(
+		`SELECT id, user_id, display_name, email, username, imap_host, imap_port, imap_security,
+smtp_host, smtp_port, smtp_security, signature, password_enc, created_at FROM accounts WHERE email=?`, email)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, sql.ErrNoRows
+	}
+	return rows[0], nil
+}
+
+// DeleteAccount 删除账号及其全部缓存数据。
+func (s *Store) DeleteAccount(id int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(`DELETE FROM messages WHERE account_id=?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM folders WHERE account_id=?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM accounts WHERE id=?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ---------------- Folder ----------------
+
+// UpsertFolder 插入或更新文件夹（不更新状态计数字段）。
+func (s *Store) UpsertFolder(f *Folder) error {
+	_, err := s.db.Exec(`INSERT INTO folders (account_id, name, attrs, delim, sort_order)
+VALUES (?,?,?,?,?)
+ON CONFLICT(account_id, name) DO UPDATE SET attrs=excluded.attrs, delim=excluded.delim, sort_order=excluded.sort_order`,
+		f.AccountID, f.Name, f.Attrs, f.Delim, f.SortOrder)
+	return err
+}
+
+// ListFolders 返回账号的全部缓存文件夹。
+func (s *Store) ListFolders(accountID int64) ([]*Folder, error) {
+	rows, err := s.db.Query(`SELECT account_id, name, attrs, delim, total, unread, uid_validity, last_uid, sort_order, synced_at
+FROM folders WHERE account_id=? ORDER BY sort_order, name`, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []*Folder
+	for rows.Next() {
+		f := &Folder{}
+		var ts int64
+		if err := rows.Scan(&f.AccountID, &f.Name, &f.Attrs, &f.Delim, &f.Total, &f.Unread,
+			&f.UIDValidity, &f.LastUID, &f.SortOrder, &ts); err != nil {
+			return nil, err
+		}
+		f.SyncedAt = time.Unix(ts, 0)
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+// GetFolder 查询单个文件夹缓存。
+func (s *Store) GetFolder(accountID int64, name string) (*Folder, error) {
+	f := &Folder{}
+	var ts int64
+	err := s.db.QueryRow(`SELECT account_id, name, attrs, delim, total, unread, uid_validity, last_uid, sort_order, synced_at
+FROM folders WHERE account_id=? AND name=?`, accountID, name).
+		Scan(&f.AccountID, &f.Name, &f.Attrs, &f.Delim, &f.Total, &f.Unread,
+			&f.UIDValidity, &f.LastUID, &f.SortOrder, &ts)
+	if err != nil {
+		return nil, err
+	}
+	f.SyncedAt = time.Unix(ts, 0)
+	return f, nil
+}
+
+// UpdateFolderStatus 更新文件夹状态计数、UID 信息与同步时间。
+func (s *Store) UpdateFolderStatus(f *Folder) error {
+	_, err := s.db.Exec(`UPDATE folders SET total=?, unread=?, uid_validity=?, last_uid=?, synced_at=?
+WHERE account_id=? AND name=?`,
+		f.Total, f.Unread, f.UIDValidity, f.LastUID, time.Now().Unix(), f.AccountID, f.Name)
+	return err
+}
+
+// ClearFolders 清空账号文件夹缓存（UIDVALIDITY 失效时使用）。
+func (s *Store) ClearFolders(accountID int64) error {
+	_, err := s.db.Exec(`DELETE FROM folders WHERE account_id=?`, accountID)
+	return err
+}
+
+// ---------------- Message ----------------
+
+// UpsertMessages 在一个事务中批量写入邮件（已存在则更新）。
+func (s *Store) UpsertMessages(msgs []*Message) error {
+	if len(msgs) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	stmt, err := tx.Prepare(`INSERT INTO messages
+(account_id, mailbox, uid, subject, from_name, from_addr, to_list, cc_list, date, size,
+ seen, flagged, answered, draft, preview, body_text, body_html, attachments, has_attach,
+ in_reply_to, message_id, body_loaded, updated_at)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(account_id, mailbox, uid) DO UPDATE SET
+ subject=excluded.subject, from_name=excluded.from_name, from_addr=excluded.from_addr,
+ to_list=excluded.to_list, cc_list=excluded.cc_list, date=excluded.date, size=excluded.size,
+ seen=excluded.seen, flagged=excluded.flagged, answered=excluded.answered, draft=excluded.draft,
+ preview=excluded.preview,
+ body_text=CASE WHEN excluded.body_loaded=1 THEN excluded.body_text ELSE body_text END,
+ body_html=CASE WHEN excluded.body_loaded=1 THEN excluded.body_html ELSE body_html END,
+ attachments=excluded.attachments, has_attach=excluded.has_attach,
+ in_reply_to=excluded.in_reply_to, message_id=excluded.message_id,
+ body_loaded=MAX(body_loaded, excluded.body_loaded), updated_at=excluded.updated_at`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	for _, m := range msgs {
+		if err := writeMessageRow(stmt, m); err != nil {
+			return err
+		}
+	}
+	if err := stmt.Close(); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func writeMessageRow(stmt *sql.Stmt, m *Message) error {
+	toJSON := mustJSON(m.ToList)
+	ccJSON := mustJSON(m.CcList)
+	attJSON := mustJSON(m.Attachments)
+	_, err := stmt.Exec(m.AccountID, m.Mailbox, int64(m.UID), m.Subject, m.FromName, m.FromAddr,
+		toJSON, ccJSON, m.Date.Unix(), m.Size,
+		boolInt(m.Seen), boolInt(m.Flagged), boolInt(m.Answered), boolInt(m.Draft),
+		m.Preview, m.BodyText, m.BodyHTML, attJSON, boolInt(m.HasAttach),
+		m.InReplyTo, m.MessageID, boolInt(m.BodyLoaded), m.UpdatedAt.Unix())
+	return err
+}
+
+// ListMessages 返回文件夹内的邮件列表（按日期倒序）。
+func (s *Store) ListMessages(accountID int64, mailbox string, limit, offset int) ([]*Message, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rows, err := s.db.Query(`SELECT account_id, mailbox, uid, subject, from_name, from_addr, to_list, cc_list,
+ date, size, seen, flagged, answered, draft, preview, COALESCE(LENGTH(body_html),0)+COALESCE(LENGTH(body_text),0),
+ attachments, has_attach, in_reply_to, message_id, body_loaded, updated_at
+FROM messages WHERE account_id=? AND mailbox=? ORDER BY date DESC, uid DESC LIMIT ? OFFSET ?`,
+		accountID, mailbox, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanMessages(rows)
+}
+
+// SearchMessages 在全部文件夹中按关键词搜索（主题/发件人/正文预览）。
+func (s *Store) SearchMessages(accountID int64, q string, limit int) ([]*Message, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	like := "%" + q + "%"
+	rows, err := s.db.Query(`SELECT account_id, mailbox, uid, subject, from_name, from_addr, to_list, cc_list,
+ date, size, seen, flagged, answered, draft, preview, COALESCE(LENGTH(body_html),0)+COALESCE(LENGTH(body_text),0),
+ attachments, has_attach, in_reply_to, message_id, body_loaded, updated_at
+FROM messages WHERE account_id=?
+ AND (subject LIKE ? OR from_name LIKE ? OR from_addr LIKE ? OR preview LIKE ? OR body_text LIKE ?)
+ORDER BY date DESC, uid DESC LIMIT ?`,
+		accountID, like, like, like, like, like, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanMessages(rows)
+}
+
+// ListStarred 返回账号在全部文件夹中被加星标的邮件。
+func (s *Store) ListStarred(accountID int64, limit int) ([]*Message, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.db.Query(`SELECT account_id, mailbox, uid, subject, from_name, from_addr, to_list, cc_list,
+ date, size, seen, flagged, answered, draft, preview, COALESCE(LENGTH(body_html),0)+COALESCE(LENGTH(body_text),0),
+ attachments, has_attach, in_reply_to, message_id, body_loaded, updated_at
+FROM messages WHERE account_id=? AND flagged=1
+ORDER BY date DESC, uid DESC LIMIT ?`, accountID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanMessages(rows)
+}
+
+// GetMessage 返回单封邮件的完整缓存。
+func (s *Store) GetMessage(accountID int64, mailbox string, uid uint32) (*Message, error) {
+	row := s.db.QueryRow(`SELECT account_id, mailbox, uid, subject, from_name, from_addr, to_list, cc_list,
+ date, size, seen, flagged, answered, draft, preview, body_text, body_html,
+ attachments, has_attach, in_reply_to, message_id, body_loaded, updated_at
+FROM messages WHERE account_id=? AND mailbox=? AND uid=?`,
+		accountID, mailbox, uid)
+	m := &Message{}
+	return scanOneMessage(row, m)
+}
+
+// SetFlag 更新单封邮件的某个布尔标记。
+func (s *Store) SetFlag(accountID int64, mailbox string, uid uint32, field string, value bool) error {
+	col := ""
+	switch field {
+	case "seen":
+		col = "seen"
+	case "flagged":
+		col = "flagged"
+	case "answered":
+		col = "answered"
+	case "draft":
+		col = "draft"
+	default:
+		return fmt.Errorf("unknown flag field %q", field)
+	}
+	_, err := s.db.Exec(fmt.Sprintf(`UPDATE messages SET %s=? WHERE account_id=? AND mailbox=? AND uid=?`, col),
+		boolInt(value), accountID, mailbox, uid)
+	return err
+}
+
+// MarkFolderSeen 把指定文件夹中本地缓存的未读邮件全部标为已读，
+// 返回被更新的行数。
+func (s *Store) MarkFolderSeen(accountID int64, mailbox string) (int64, error) {
+	res, err := s.db.Exec(
+		`UPDATE messages SET seen=1 WHERE account_id=? AND mailbox=? AND seen=0`,
+		accountID, mailbox)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// FlagUpdate 是单封邮件的标记批量更新数据。
+type FlagUpdate struct {
+	UID                            uint32
+	Seen, Flagged, Answered, Draft bool
+}
+
+// UpdateFlags 在一个事务中批量更新邮件标记。
+func (s *Store) UpdateFlags(accountID int64, mailbox string, updates []*FlagUpdate) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	stmt, err := tx.Prepare(`UPDATE messages SET seen=?, flagged=?, answered=?, draft=?
+WHERE account_id=? AND mailbox=? AND uid=?`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	for _, u := range updates {
+		if _, err := stmt.Exec(boolInt(u.Seen), boolInt(u.Flagged), boolInt(u.Answered), boolInt(u.Draft),
+			accountID, mailbox, u.UID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// DeleteMessages 删除指定邮件的本地缓存。
+func (s *Store) DeleteMessages(accountID int64, mailbox string, uids []uint32) error {
+	if len(uids) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, uid := range uids {
+		if _, err := tx.Exec(`DELETE FROM messages WHERE account_id=? AND mailbox=? AND uid=?`, accountID, mailbox, uid); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// DeleteFolderCache 清空某文件夹的邮件缓存。
+func (s *Store) DeleteFolderCache(accountID int64, mailbox string) error {
+	_, err := s.db.Exec(`DELETE FROM messages WHERE account_id=? AND mailbox=?`, accountID, mailbox)
+	return err
+}
+
+// FlagRefreshUIDs 返回文件夹内所有已缓存邮件的 UID（用于全量刷新标记）。
+func (s *Store) FlagRefreshUIDs(accountID int64, mailbox string) ([]uint32, error) {
+	rows, err := s.db.Query(`SELECT uid FROM messages WHERE account_id=? AND mailbox=?`, accountID, mailbox)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []uint32
+	for rows.Next() {
+		var uid uint32
+		if err := rows.Scan(&uid); err != nil {
+			return nil, err
+		}
+		out = append(out, uid)
+	}
+	return out, rows.Err()
+}
+
+// ---------------- scan helpers ----------------
+
+type scannable interface {
+	Scan(dest ...any) error
+}
+
+func scanMessages(rows *sql.Rows) ([]*Message, error) {
+	var out []*Message
+	for rows.Next() {
+		m := &Message{}
+		var err error
+		m, err = scanListRow(rows, m)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func scanListRow(row scannable, m *Message) (*Message, error) {
+	var (
+		toJSON, ccJSON, attJSON, preview string
+		dateTS, updatedTS                int64
+		seen, flagged, answered, draft   int
+		hasAttach, bodyLoaded            int
+		bodyLen                          int64
+	)
+	if err := row.Scan(&m.AccountID, &m.Mailbox, &m.UID, &m.Subject, &m.FromName, &m.FromAddr,
+		&toJSON, &ccJSON, &dateTS, &m.Size, &seen, &flagged, &answered, &draft, &preview, &bodyLen,
+		&attJSON, &hasAttach, &m.InReplyTo, &m.MessageID, &bodyLoaded, &updatedTS); err != nil {
+		return nil, err
+	}
+	fillScanned(m, toJSON, ccJSON, attJSON, preview, dateTS, updatedTS, seen, flagged, answered, draft, hasAttach, bodyLoaded, bodyLen > 0)
+	return m, nil
+}
+
+func scanOneMessage(row *sql.Row, m *Message) (*Message, error) {
+	var (
+		toJSON, ccJSON, attJSON, preview string
+		dateTS, updatedTS                int64
+		seen, flagged, answered, draft   int
+		hasAttach, bodyLoaded            int
+	)
+	if err := row.Scan(&m.AccountID, &m.Mailbox, &m.UID, &m.Subject, &m.FromName, &m.FromAddr,
+		&toJSON, &ccJSON, &dateTS, &m.Size, &seen, &flagged, &answered, &draft,
+		&preview, &m.BodyText, &m.BodyHTML, &attJSON, &hasAttach, &m.InReplyTo, &m.MessageID,
+		&bodyLoaded, &updatedTS); err != nil {
+		return nil, err
+	}
+	fillScanned(m, toJSON, ccJSON, attJSON, preview, dateTS, updatedTS, seen, flagged, answered, draft, hasAttach, bodyLoaded, true)
+	return m, nil
+}
+
+func fillScanned(m *Message, toJSON, ccJSON, attJSON, preview string, dateTS, updatedTS int64,
+	seen, flagged, answered, draft, hasAttach, bodyLoaded int, _ bool) {
+	m.ToList = parseAddresses(toJSON)
+	m.CcList = parseAddresses(ccJSON)
+	m.Attachments = parseAttachments(attJSON)
+	m.Preview = preview
+	m.Date = time.Unix(dateTS, 0)
+	m.UpdatedAt = time.Unix(updatedTS, 0)
+	m.Seen = seen != 0
+	m.Flagged = flagged != 0
+	m.Answered = answered != 0
+	m.Draft = draft != 0
+	m.HasAttach = hasAttach != 0
+	m.BodyLoaded = bodyLoaded != 0
+}
+
+func parseAddresses(s string) []Address {
+	var out []Address
+	if err := json.Unmarshal([]byte(s), &out); err != nil {
+		return []Address{}
+	}
+	if out == nil {
+		out = []Address{}
+	}
+	return out
+}
+
+func parseAttachments(s string) []Attachment {
+	var out []Attachment
+	if err := json.Unmarshal([]byte(s), &out); err != nil {
+		return []Attachment{}
+	}
+	if out == nil {
+		out = []Attachment{}
+	}
+	return out
+}
+
+func mustJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// JoinUIDs 把 UID 列表拼成 IMAP 逗号字符串，如 "1,2,3"。
+func JoinUIDs(uids []uint32) string {
+	parts := make([]string, 0, len(uids))
+	for _, u := range uids {
+		parts = append(parts, fmt.Sprintf("%d", u))
+	}
+	return strings.Join(parts, ",")
+}

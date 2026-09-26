@@ -1,0 +1,109 @@
+package store
+
+import "time"
+
+// User 是 Varmail 客户端账号（登录后可管理多个邮箱）。
+type User struct {
+	ID           int64     `json:"id"`
+	Username     string    `json:"username"`
+	DisplayName  string    `json:"displayName"`
+	PasswordHash string    `json:"-"`
+	CreatedAt    time.Time `json:"createdAt"`
+}
+
+// Account 是用户名下添加的一个邮箱账号。
+type Account struct {
+	ID           int64     `json:"id"`
+	UserID       int64     `json:"-"`
+	DisplayName  string    `json:"displayName"`
+	Email        string    `json:"email"`
+	Username     string    `json:"username"`
+	IMAPHost     string    `json:"imapHost"`
+	IMAPPort     int       `json:"imapPort"`
+	IMAPSecurity string    `json:"imapSecurity"`
+	SMTPHost     string    `json:"smtpHost"`
+	SMTPPort     int       `json:"smtpPort"`
+	SMTPSecurity string    `json:"smtpSecurity"`
+	Signature    string    `json:"signature"`
+	PasswordEnc  []byte    `json:"-"`
+	CreatedAt    time.Time `json:"createdAt"`
+}
+
+// Folder 是本地缓存的文件夹信息。
+type Folder struct {
+	AccountID   int64     `json:"accountId"`
+	Name        string    `json:"name"`
+	Attrs       string    `json:"attrs"`
+	Delim       string    `json:"delim"`
+	Total       int       `json:"total"`
+	Unread      int       `json:"unread"`
+	UIDValidity uint32    `json:"uidValidity"`
+	LastUID     uint32    `json:"lastUid"`
+	SortOrder   int       `json:"sortOrder"`
+	SyncedAt    time.Time `json:"syncedAt"`
+}
+
+// Address 是 JSON 序列化的邮件地址。
+type Address struct {
+	Name string `json:"name"`
+	Addr string `json:"addr"`
+}
+
+// 联系人来源。
+const (
+	ContactSourceManual  = "manual"  // 用户手动新建/编辑
+	ContactSourceAuto    = "auto"    // 从收发邮件自动采集
+	ContactSourceCardDAV = "carddav" // 从邮箱服务器 CardDAV 同步
+)
+
+// Contact 是一个联系人（归属 Varmail 用户，跨邮箱共用）。
+type Contact struct {
+	ID        int64     `json:"id"`
+	UserID    int64     `json:"-"`
+	AccountID int64     `json:"accountId,omitempty"` // CardDAV 来源时的邮箱账号 ID
+	Source    string    `json:"source"`              // manual | auto | carddav
+	UID       string    `json:"uid,omitempty"`       // CardDAV 服务器条目路径
+	Name      string    `json:"name"`
+	Email     string    `json:"email"`
+	Phone     string    `json:"phone,omitempty"`
+	Company   string    `json:"company,omitempty"`
+	Note      string    `json:"note,omitempty"`
+	CreatedAt time.Time `json:"createdAt"`
+	UpdatedAt time.Time `json:"updatedAt"`
+}
+
+// Attachment 是邮件附件元信息。
+type Attachment struct {
+	Filename    string `json:"filename"`
+	ContentType string `json:"contentType"`
+	Size        int64  `json:"size"`
+	// Part 是 IMAP BODY 部分路径，如 "2" 或 "1.2"，下载附件时使用。
+	Part string `json:"part"`
+}
+
+// Message 是本地缓存的邮件（列表数据与正文）。
+type Message struct {
+	AccountID   int64        `json:"accountId"`
+	Mailbox     string       `json:"mailbox"`
+	UID         uint32       `json:"uid"`
+	Subject     string       `json:"subject"`
+	FromName    string       `json:"fromName"`
+	FromAddr    string       `json:"fromAddr"`
+	ToList      []Address    `json:"toList"`
+	CcList      []Address    `json:"ccList"`
+	Date        time.Time    `json:"date"`
+	Size        int64        `json:"size"`
+	Seen        bool         `json:"seen"`
+	Flagged     bool         `json:"flagged"`
+	Answered    bool         `json:"answered"`
+	Draft       bool         `json:"draft"`
+	Preview     string       `json:"preview"`
+	BodyText    string       `json:"bodyText,omitempty"`
+	BodyHTML    string       `json:"bodyHtml,omitempty"`
+	Attachments []Attachment `json:"attachments"`
+	HasAttach   bool         `json:"hasAttach"`
+	InReplyTo   string       `json:"inReplyTo,omitempty"`
+	MessageID   string       `json:"messageId,omitempty"`
+	BodyLoaded  bool         `json:"bodyLoaded"`
+	UpdatedAt   time.Time    `json:"updatedAt"`
+}

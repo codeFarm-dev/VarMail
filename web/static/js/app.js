@@ -1,0 +1,2163 @@
+/* =====================================================================
+   Varmail 万脉邮箱 — 前端逻辑（原生 JS，无框架）
+   ===================================================================== */
+'use strict';
+
+/* ---------------- 全局状态 ---------------- */
+
+const state = {
+  user: null,               // 当前登录的 Varmail 账号
+  accounts: [],
+  current: null,            // 当前账号
+  folders: [],
+  view: { type: 'folder', mailbox: 'INBOX' }, // folder | starred | search
+  messages: [],
+  offset: 0,
+  hasMore: false,
+  pageSize: 50,
+  openKey: null,            // "mailbox uid"
+  selected: new Map(),      // key -> { mailbox, uid }
+  selectMode: false,        // 列表编辑模式
+  composeFiles: [],
+  composeMode: 'new',
+  popover: null,
+  // 联系人
+  mode: 'mail',           // mail | contacts
+  contacts: [],
+  contactOpen: null,
+};
+
+/* ---------------- DOM 工具 ---------------- */
+
+const $ = (sel) => document.querySelector(sel);
+
+function el(tag, cls, html) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (html !== undefined) e.innerHTML = html;
+  return e;
+}
+
+function esc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+let toastTimer = null;
+function toast(msg, type) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.className = 'toast' + (type ? ' toast-' + type : '');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.add('is-hidden'), 2600);
+}
+
+/* ---------------- HTTP ---------------- */
+
+async function request(method, url, body) {
+  const opt = { method, headers: {} };
+  if (body instanceof FormData) {
+    opt.body = body; // 浏览器自动设置 multipart boundary
+  } else if (body !== undefined) {
+    opt.headers['Content-Type'] = 'application/json';
+    opt.body = JSON.stringify(body);
+  }
+  const resp = await fetch(url, opt);
+  let data = null;
+  const ct = resp.headers.get('content-type') || '';
+  if (ct.includes('application/json')) data = await resp.json();
+  if (resp.status === 401 && !url.startsWith('/api/auth/')) {
+    // 会话失效：回到登录页
+    state.user = null;
+    showAuth();
+    throw new Error((data && data.error) || '登录已过期，请重新登录');
+  }
+  if (!resp.ok) {
+    const msg = data && data.error ? data.error : ('请求失败（HTTP ' + resp.status + '）');
+    throw new Error(msg);
+  }
+  return data;
+}
+
+const api = {
+  get: (u) => request('GET', u),
+  post: (u, b) => request('POST', u, b),
+  del: (u) => request('DELETE', u),
+};
+
+/* ---------------- 格式化工具 ---------------- */
+
+const pad = (n) => String(n).padStart(2, '0');
+
+function dayStart(d) {
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+}
+
+function fmtListTime(d) {
+  const now = new Date();
+  if (dayStart(d) === dayStart(now)) return pad(d.getHours()) + ':' + pad(d.getMinutes());
+  if (d.getFullYear() === now.getFullYear()) return (d.getMonth() + 1) + '/' + d.getDate();
+  return d.getFullYear() + '/' + (d.getMonth() + 1) + '/' + d.getDate();
+}
+
+function fmtSepLabel(d) {
+  const now = new Date();
+  const diffDays = Math.round((dayStart(now) - dayStart(d)) / 86400000);
+  if (diffDays === 0) return '今天';
+  if (diffDays === 1) return '昨天';
+  if (d.getFullYear() === now.getFullYear()) return (d.getMonth() + 1) + '月' + d.getDate() + '日';
+  return d.getFullYear() + '年' + (d.getMonth() + 1) + '月' + d.getDate() + '日';
+}
+
+const WEEK = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'];
+
+function fmtFullTime(d) {
+  return d.getFullYear() + '年' + (d.getMonth() + 1) + '月' + d.getDate() + '日 ' +
+    pad(d.getHours()) + ':' + pad(d.getMinutes()) + ' ' + WEEK[d.getDay()];
+}
+
+function fmtSize(n) {
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  if (n < 1024 * 1024 * 1024) return (n / 1048576).toFixed(1) + ' MB';
+  return (n / 1073741824).toFixed(2) + ' GB';
+}
+
+/* 头像：名字首字 + 稳定的配色 */
+function colorOf(s) {
+  let h = 0;
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
+  h = Math.abs(h) % 360;
+  return { bg: `hsl(${h} 52% 91%)`, fg: `hsl(${h} 48% 31%)` };
+}
+
+function avatarHTML(s, sizeCls) {
+  const ch = (s || '?').trim().charAt(0).toUpperCase() || '?';
+  const c = colorOf(s || '?');
+  return `<span class="avatar ${sizeCls || ''}" style="background:${c.bg};color:${c.fg}">${esc(ch)}</span>`;
+}
+
+function addrName(m) {
+  return (m.fromName && m.fromName.trim()) || (m.fromAddr ? m.fromAddr.split('@')[0] : '(无发件人)');
+}
+
+function msgKey(mb, uid) { return mb + ' ' + uid; }
+
+/* =====================================================================
+   初始化
+   ===================================================================== */
+
+async function init() {
+  try {
+    state.accounts = await api.get('/api/accounts');
+  } catch (e) {
+    if (state.user) toast('加载邮箱列表失败：' + e.message, 'error');
+    return; // 401 时已自动跳登录页
+  }
+  if (!state.accounts.length) {
+    showWelcome();
+  } else {
+    await enterApp(state.accounts[0].id);
+  }
+}
+
+/* ---------------- 认证视图 ---------------- */
+
+function showAuth() {
+  $('#app').classList.add('is-hidden');
+  $('#welcome').classList.add('is-hidden');
+  $('#auth').classList.remove('is-hidden');
+  $('#loginError').classList.add('is-hidden');
+  $('#registerError').classList.add('is-hidden');
+  setAuthLoading(false);
+  setTimeout(() => $('#lUsername').focus(), 50);
+}
+
+function switchAuthTab(which) {
+  const isLogin = which === 'login';
+  $('#tabLogin').classList.toggle('is-active', isLogin);
+  $('#tabRegister').classList.toggle('is-active', !isLogin);
+  $('#loginForm').classList.toggle('is-hidden', !isLogin);
+  $('#registerForm').classList.toggle('is-hidden', isLogin);
+}
+
+function setAuthLoading(on) {
+  for (const [btn, label] of [
+    ['#loginSubmit', '登 录'],
+    ['#registerSubmit', '注册并登录'],
+  ]) {
+    const b = $(btn);
+    b.disabled = on;
+    b.querySelector('.btn-label').textContent = on ? '请稍候…' : label;
+    b.querySelector('.spinner').classList.toggle('is-hidden', !on);
+  }
+}
+
+async function submitAuth(kind) {
+  const isLogin = kind === 'login';
+  const errBox = $(isLogin ? '#loginError' : '#registerError');
+  errBox.classList.add('is-hidden');
+
+  const body = isLogin
+    ? { username: $('#lUsername').value.trim(), password: $('#lPassword').value }
+    : {
+        username: $('#rUsername').value.trim(),
+        password: $('#rPassword').value,
+        displayName: $('#rDisplayName').value.trim(),
+      };
+
+  if (!body.username || !body.password) {
+    errBox.textContent = '请填写用户名和密码';
+    errBox.classList.remove('is-hidden');
+    return;
+  }
+  if (!isLogin && body.password !== $('#rPassword2').value) {
+    errBox.textContent = '两次输入的密码不一致';
+    errBox.classList.remove('is-hidden');
+    return;
+  }
+
+  setAuthLoading(true);
+  try {
+    state.user = await api.post('/api/auth/' + kind, body);
+    $('#auth').classList.add('is-hidden');
+    toast((isLogin ? '欢迎回来，' : '注册成功，') + state.user.displayName, 'success');
+    await init();
+  } catch (e) {
+    errBox.textContent = e.message;
+    errBox.classList.remove('is-hidden');
+  } finally {
+    setAuthLoading(false);
+  }
+}
+
+async function logout() {
+  try { await api.post('/api/auth/logout'); } catch (_) { /* 忽略 */ }
+  location.reload();
+}
+
+function showWelcome() {
+  resetAddForm();
+  $('#app').classList.add('is-hidden');
+  $('#welcome').classList.remove('is-hidden');
+  setTimeout(() => $('#fEmail').focus(), 50);
+}
+
+async function enterApp(accountID) {
+  const acc = state.accounts.find((a) => a.id === accountID);
+  if (!acc) return;
+  state.current = acc;
+  $('#welcome').classList.add('is-hidden');
+  $('#app').classList.remove('is-hidden');
+  renderCurrentAccount();
+  await loadFolders();
+  await switchView({ type: 'folder', mailbox: 'INBOX' });
+  document.body.classList.remove('reading-active');
+}
+
+function renderCurrentAccount() {
+  const a = state.current;
+  const s = a.displayName || a.email;
+  const ch = (s || '?').trim().charAt(0).toUpperCase() || '?';
+  const c = colorOf(s || '?');
+  const av = $('#currentAvatar');
+  av.textContent = ch;
+  av.style.background = c.bg;
+  av.style.color = c.fg;
+  $('#currentName').textContent = a.displayName;
+  $('#currentMail').textContent = a.email;
+  $('#accountSwitchBtn').setAttribute('aria-label',
+    (a.displayName ? a.displayName + ' ' : '') + a.email + '，切换账号');
+}
+
+/* =====================================================================
+   添加账号表单
+   ===================================================================== */
+
+function resetAddForm() {
+  $('#addForm').reset();
+  $('#presetHint').classList.add('is-hidden');
+  $('#advancedBox').classList.add('is-hidden');
+  $('#addError').classList.add('is-hidden');
+  setAddLoading(false);
+}
+
+function setAddLoading(on) {
+  const btn = $('#addSubmit');
+  btn.disabled = on;
+  btn.querySelector('.btn-label').textContent = on ? '正在验证并连接…' : '登录并同步邮件';
+  btn.querySelector('.spinner').classList.toggle('is-hidden', !on);
+}
+
+function detectHint(emailAddr) {
+  const at = emailAddr.lastIndexOf('@');
+  if (at < 0) return null;
+  const domain = emailAddr.slice(at + 1).toLowerCase();
+  const p = (window.__presets || []).find((x) => x.domains.some((d) => d === domain));
+  if (!p) {
+    return {
+      name: '自定义邮箱',
+      text: '未识别该服务商，将默认使用 imap.' + esc(domain) + ' / smtp.' + esc(domain) + '，如连接失败可手动设置参数。',
+    };
+  }
+  const domestic = ['163.com', '163.net', '126.com', 'yeah.net', 'qq.com', 'foxmail.com',
+    'sina.com', 'sina.cn', 'sohu.com', '139.com', 'aliyun.com', '21cn.com', 'tom.com'];
+  let extra = '';
+  if (domestic.includes(domain)) {
+    extra = '<br><b>请使用「客户端授权码」而非常用登录密码</b>：先在邮箱网页设置中开启 IMAP/SMTP 服务，生成授权码后填到上方密码框。';
+  } else if (domain === 'gmail.com') {
+    extra = '<br>Gmail 需开启两步验证并使用「应用专用密码」。';
+  }
+  return { name: p.name, text: '已识别为：<b>' + esc(p.name) + '</b>，服务器参数将自动填写。' + extra };
+}
+
+async function submitAddAccount(ev) {
+  ev.preventDefault();
+  const errBox = $('#addError');
+  errBox.classList.add('is-hidden');
+
+  const email = $('#fEmail').value.trim();
+  const password = $('#fPassword').value;
+  if (!email.includes('@') || !password) {
+    errBox.textContent = '请填写有效的邮箱地址与密码/授权码';
+    errBox.classList.remove('is-hidden');
+    return;
+  }
+
+  const body = {
+    displayName: $('#fName').value.trim(),
+    email, password,
+    username: $('#fUsername').value.trim(),
+    imapHost: $('#fImapHost').value.trim(),
+    imapPort: parseInt($('#fImapPort').value, 10) || 0,
+    imapSecurity: $('#fImapSec').value,
+    smtpHost: $('#fSmtpHost').value.trim(),
+    smtpPort: parseInt($('#fSmtpPort').value, 10) || 0,
+    smtpSecurity: $('#fSmtpSec').value,
+  };
+
+  setAddLoading(true);
+  try {
+    const acc = await api.post('/api/accounts', body);
+    state.accounts.push(acc);
+    await enterApp(acc.id);
+    toast('账号添加成功，正在后台同步邮件', 'success');
+  } catch (e) {
+    errBox.textContent = e.message;
+    errBox.classList.remove('is-hidden');
+    setAddLoading(false);
+  }
+}
+
+/* =====================================================================
+   文件夹
+   ===================================================================== */
+
+async function loadFolders() {
+  state.folders = await api.get('/api/accounts/' + state.current.id + '/folders');
+  renderFolders();
+}
+
+const ICON = {
+  inbox: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.5 5.5 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.5-6.5A2 2 0 0 0 16.8 4H7.2a2 2 0 0 0-1.7 1.5Z"/></svg>',
+  star: '<svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor"><path d="M12 2.5l2.9 5.9 6.5.9-4.7 4.6 1.1 6.5L12 17.3l-5.8 3.1 1.1-6.5L2.6 9.3l6.5-.9z"/></svg>',
+  drafts: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>',
+  sent: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4z"/><path d="M22 2 11 13"/></svg>',
+  junk: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
+  trash: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>',
+  folder: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9L9.6 4H4a2 2 0 0 0-2 2v12c0 1.1.9 2 2 2Z"/></svg>',
+};
+
+function folderIcon(special) {
+  return ICON[special] || ICON.folder;
+}
+
+function isActiveFolder(name) {
+  return state.view.type === 'folder' && state.view.mailbox === name;
+}
+
+function folderItemHTML(f) {
+  const badge = f.unread > 0
+    ? `<span class="fi-badge">${f.unread > 999 ? '999+' : f.unread}</span>`
+    : (f.total > 0 ? '<span class="fi-badge is-muted">' + f.total + '</span>' : '');
+  return `<button class="folder-item ${isActiveFolder(f.name) ? 'is-active' : ''}" data-folder="${esc(f.name)}">
+    ${folderIcon(f.special)}
+    <span class="fi-name">${esc(f.displayName)}</span>
+    ${badge}
+  </button>`;
+}
+
+function renderFolders() {
+  const nav = $('#folderNav');
+  nav.innerHTML = '';
+
+  const usable = state.folders.filter((f) => !/(^|\s)\\NoSelect(\s|$)/i.test(f.attrs));
+  const inbox = usable.find((f) => f.special === 'inbox') ||
+    usable.find((f) => f.name.toUpperCase() === 'INBOX');
+
+  // 第一组：常用
+  const g1 = el('div', null);
+  g1.innerHTML = '<div class="folder-group-label">常用</div>';
+  g1.insertAdjacentHTML('beforeend',
+    `<button class="folder-item ${state.view.type === 'folder' && inbox && isActiveFolder(inbox.name) ? 'is-active' : ''}" data-folder="${inbox ? esc(inbox.name) : 'INBOX'}">
+      ${ICON.inbox}<span class="fi-name">收件箱</span>
+      ${inbox && inbox.unread > 0 ? '<span class="fi-badge">' + inbox.unread + '</span>' : ''}
+    </button>`);
+  g1.insertAdjacentHTML('beforeend',
+    `<button class="folder-item ${state.view.type === 'starred' ? 'is-active' : ''}" data-starred="1">
+      ${ICON.star}<span class="fi-name">星标邮件</span>
+    </button>`);
+  nav.appendChild(g1);
+
+  // 第二组：全部文件夹
+  const shown = new Set();
+  if (inbox) shown.add(inbox.name);
+  const order = { drafts: 0, sent: 1, junk: 2, trash: 3 };
+  const rest = usable
+    .filter((f) => !shown.has(f.name))
+    .sort((a, b) => {
+      const oa = order[a.special] ?? 9, ob = order[b.special] ?? 9;
+      return oa !== ob ? oa - ob : String(a.displayName).localeCompare(String(b.displayName), 'zh-CN');
+    });
+
+  if (rest.length) {
+    const g2 = el('div', null);
+    g2.innerHTML = '<div class="folder-group-label">文件夹</div>';
+    for (const f of rest) g2.insertAdjacentHTML('beforeend', folderItemHTML(f));
+    nav.appendChild(g2);
+  }
+}
+
+function specialOfFolderName(name) {
+  const f = state.folders.find((x) => x.name === name);
+  return f ? f.special : '';
+}
+
+/* =====================================================================
+   邮件列表
+   ===================================================================== */
+
+async function switchView(v) {
+  exitContacts();
+  exitSelectMode();
+  state.view = v;
+  state.selected.clear();
+  state.openKey = null;
+  renderFolders();
+  updateListHeading();
+  renderReadingEmpty();
+  await loadView(true);
+}
+
+function updateListHeading() {
+  const v = state.view;
+  if (v.type === 'starred') {
+    $('#listTitle').textContent = '星标邮件';
+  } else if (v.type === 'search') {
+    $('#listTitle').textContent = '搜索：' + v.q;
+  } else {
+    const f = state.folders.find((x) => x.name === v.mailbox);
+    if (f) $('#listTitle').textContent = f.displayName;
+    else $('#listTitle').textContent = v.mailbox.toUpperCase() === 'INBOX' ? '收件箱' : v.mailbox;
+  }
+}
+
+function viewURL(reset) {
+  const v = state.view;
+  const base = '/api/accounts/' + state.current.id;
+  if (v.type === 'starred') return base + '/starred';
+  if (v.type === 'search') return base + '/search?q=' + encodeURIComponent(v.q);
+  if (reset) state.offset = 0;
+  return base + '/messages?mailbox=' + encodeURIComponent(v.mailbox) +
+    '&limit=' + (state.pageSize + 1) + '&offset=' + state.offset;
+}
+
+async function loadView(reset) {
+  if (reset) {
+    state.messages = [];
+    state.offset = 0;
+  }
+  const url = viewURL(reset);
+  let msgs = await api.get(url);
+
+  if (state.view.type === 'folder') {
+    state.hasMore = msgs.length > state.pageSize;
+    if (state.hasMore) msgs = msgs.slice(0, state.pageSize);
+    state.offset += msgs.length;
+  } else {
+    state.hasMore = false;
+  }
+
+  if (reset) state.messages = msgs;
+  else state.messages = state.messages.concat(msgs);
+  renderList();
+}
+
+const ATT_ICON = '<svg class="mi-attach-ic" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.4 8.6-9.2 9.2a5.5 5.5 0 0 1-7.8-7.8l9.2-9.2a3.7 3.7 0 0 1 5.2 5.2l-9.2 9.2a1.8 1.8 0 0 1-2.6-2.6l8.5-8.5"/></svg>';
+
+function listSender(m) {
+  if (state.view.type === 'folder' && specialOfFolderName(state.view.mailbox) === 'sent') {
+    if (m.toList && m.toList.length) {
+      return '发给：' + (m.toList[0].name || m.toList[0].addr);
+    }
+    return '发给：(无收件人)';
+  }
+  return addrName(m);
+}
+
+function mailItemHTML(m) {
+  const key = msgKey(m.mailbox, m.uid);
+  const checked = state.selected.has(key);
+  const box = (state.view.type !== 'folder')
+    ? '<span class="mi-box">' + esc(mailboxShortName(m.mailbox)) + '</span>' : '';
+  return `<div class="mail-item ${m.seen ? '' : 'is-unread'} ${state.openKey === key ? 'is-open' : ''}"
+      data-mb="${esc(m.mailbox)}" data-uid="${m.uid}">
+    <span class="mi-check"><input type="checkbox" class="item-check" ${checked ? 'checked' : ''}/></span>
+    <div class="mi-body">
+      <div class="mi-top">
+        <span class="mi-sender">${esc(listSender(m))}</span>
+        <span class="mi-time">${fmtListTime(new Date(m.date))}</span>
+      </div>
+      <div class="mi-subject">${esc(m.subject || '(无主题)')}</div>
+      <div class="mi-bottom">
+        <span class="mi-preview">${esc(m.preview || '')}</span>
+        ${box}
+        ${m.hasAttach ? ATT_ICON : ''}
+      </div>
+    </div>
+    <button class="mi-star ${m.flagged ? 'is-on' : ''}" data-star="${esc(m.mailbox)}" title="星标">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M12 2.5l2.9 5.9 6.5.9-4.7 4.6 1.1 6.5L12 17.3l-5.8 3.1 1.1-6.5L2.6 9.3l6.5-.9z"/></svg>
+    </button>
+  </div>`;
+}
+
+function mailboxShortName(name) {
+  if (name.toUpperCase() === 'INBOX') return '收件箱';
+  const f = state.folders.find((x) => x.name === name);
+  return f ? f.displayName : name;
+}
+
+const EMPTY_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m3 7 9 7 9-7"/></svg>';
+
+function renderList() {
+  const box = $('#listScroll');
+  box.innerHTML = '';
+
+  $('#listCount').textContent = state.messages.length ? state.messages.length + ' 封' : '';
+
+  if (!state.messages.length) {
+    const empty = el('div', 'list-empty');
+    let title = '这里空空如也';
+    let sub = '该文件夹中暂时没有邮件';
+    if (state.view.type === 'search') { title = '没有找到相关邮件'; sub = '换个关键词试试'; }
+    if (state.view.type === 'starred') { title = '还没有星标邮件'; sub = '点击邮件旁的星星即可收藏'; }
+    empty.innerHTML = EMPTY_SVG + '<div class="le-title">' + title + '</div><div class="le-sub">' + sub + '</div>';
+    box.appendChild(empty);
+    updateSelectBar();
+    return;
+  }
+
+  let lastSep = '';
+  for (const m of state.messages) {
+    const sep = fmtSepLabel(new Date(m.date));
+    if (sep !== lastSep) {
+      box.appendChild(el('div', 'date-sep', sep));
+      lastSep = sep;
+    }
+    const w = el('div');
+    w.innerHTML = mailItemHTML(m);
+    box.appendChild(w.firstChild);
+  }
+
+  if (state.hasMore) {
+    const more = el('button', 'load-more', '加载更多邮件');
+    more.addEventListener('click', () => loadView(false));
+    box.appendChild(more);
+  }
+
+  updateSelectBar();
+}
+
+/* ---------------- 多选 / 批量 ---------------- */
+
+function enterSelectMode() {
+  if (state.selectMode) return;
+  state.selectMode = true;
+  document.body.classList.add('select-mode');
+  renderList();
+}
+
+function exitSelectMode() {
+  if (!state.selectMode) return;
+  state.selectMode = false;
+  document.body.classList.remove('select-mode');
+  state.selected.clear();
+  renderList();
+}
+
+function updateSelectBar() {
+  const bar = $('#selectBar');
+  const n = state.selected.size;
+  if (!state.selectMode && n === 0) {
+    bar.classList.add('is-hidden');
+  } else {
+    bar.classList.remove('is-hidden');
+  }
+  $('#selectCount').textContent = n ? '已选 ' + n + ' 封' : '';
+
+  // 同步全选框状态
+  const all = $('#checkAll');
+  const total = state.messages.length;
+  all.checked = total > 0 && n === total;
+  all.indeterminate = n > 0 && n < total;
+
+  // “全部已读”仅文件夹视图可用
+  const readAllBtn = bar.querySelector('[data-bulk="read-all"]');
+  if (readAllBtn) readAllBtn.style.display =
+    state.view.type === 'folder' ? '' : 'none';
+}
+
+async function markAllReadFlow() {
+  if (state.view.type !== 'folder') return;
+  const mailbox = state.view.mailbox;
+  try {
+    const r = await api.post('/api/accounts/' + state.current.id + '/read-all', { mailbox });
+    if (r.marked > 0) toast('已将 ' + r.marked + ' 封邮件全部标为已读', 'success');
+    else toast('该文件夹没有未读邮件');
+    state.selected.clear();
+    await Promise.all([loadFolders(), loadView(true)]);
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
+async function bulkOp(kind) {
+  if (kind === 'read-all') { markAllReadFlow(); return; }
+  if (!state.selected.size) return;
+  const items = Array.from(state.selected.values());
+
+  if (kind === 'delete') {
+    const inTrash = items.every((i) => specialOfFolderName(i.mailbox) === 'trash');
+    if (inTrash && !window.confirm('选中邮件将被彻底删除，无法恢复。确定继续吗？')) return;
+  }
+
+  // 按源文件夹分组
+  const groups = new Map();
+  for (const i of items) {
+    if (!groups.has(i.mailbox)) groups.set(i.mailbox, []);
+    groups.get(i.mailbox).push(i.uid);
+  }
+
+  try {
+    if (kind === 'read') {
+      for (const [mb, uids] of groups) {
+        await api.post('/api/accounts/' + state.current.id + '/flags', { mailbox: mb, uids, op: 'read' });
+      }
+      toast('已标为已读', 'success');
+    } else if (kind === 'delete') {
+      for (const [mb, uids] of groups) {
+        await api.post('/api/accounts/' + state.current.id + '/delete', { mailbox: mb, uids });
+      }
+      toast('已删除 ' + items.length + ' 封邮件', 'success');
+    } else if (kind === 'move') {
+      const dest = await pickFolder('移动到哪个文件夹？', null);
+      if (!dest) return;
+      for (const [mb, uids] of groups) {
+        await api.post('/api/accounts/' + state.current.id + '/move', { mailbox: mb, uids, dest });
+      }
+      toast('已移动到「' + mailboxShortName(dest) + '」', 'success');
+    }
+    state.selected.clear();
+    await Promise.all([loadFolders(), loadView(true)]);
+    renderReadingEmpty();
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
+/* =====================================================================
+   阅读邮件
+   ===================================================================== */
+
+async function openMessage(mailboxName, uid) {
+  const key = msgKey(mailboxName, uid);
+  state.openKey = key;
+  document.body.classList.add('reading-active');
+  renderList(); // 更新高亮
+
+  $('#reading').innerHTML =
+    '<div class="reading-empty"><span class="spinner" style="border-color:#cfe0dc;border-top-color:var(--brand);width:26px;height:26px"></span></div>';
+
+  let m;
+  try {
+    const q = '?mailbox=' + encodeURIComponent(mailboxName) + '&uid=' + uid;
+    m = await api.get('/api/accounts/' + state.current.id + '/message' + q);
+  } catch (e) {
+    toast('打开邮件失败：' + e.message, 'error');
+    renderReadingEmpty();
+    return;
+  }
+
+  // 本地同步已读状态
+  const cached = state.messages.find((x) => msgKey(x.mailbox, x.uid) === key);
+  if (cached && !cached.seen) cached.seen = true;
+
+  renderReading(m);
+  loadFolders(); // 刷新未读数
+}
+
+function renderReadingEmpty() {
+  document.body.classList.remove('reading-active');
+  $('#reading').innerHTML =
+    '<div class="reading-empty">' +
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="15" rx="3"/><path d="m3 8 9 7 9-7"/></svg>' +
+    '<div class="re-title">选择一封邮件开始阅读</div>' +
+    '<div class="re-sub">邮件在本地缓存，支持离线查看已同步的内容</div></div>';
+}
+
+function fmtAddrs(list) {
+  if (!list || !list.length) return '';
+  return list.map((a) => (a.name ? a.name + ' <' + a.addr + '>' : a.addr)).join(', ');
+}
+
+// goBackFromReading 窄屏下从阅读视图返回列表（邮件 / 通讯录共用）。
+function goBackFromReading() {
+  document.body.classList.remove('reading-active');
+  if (state.mode === 'contacts') {
+    state.contactOpen = null;
+    renderContactList();
+    return;
+  }
+  state.openKey = null;
+  renderList();
+}
+
+function renderReading(m) {
+  const r = $('#reading');
+  r.innerHTML = '';
+
+  // 工具栏
+  const bar = el('div', 'reading-toolbar');
+  bar.innerHTML =
+    `<button class="tool-btn reading-back" data-back title="返回列表">
+       <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+     </button>
+     <button class="tool-btn" data-act="reply">${ICON.sent}<span>回复</span></button>
+     <button class="tool-btn" data-act="replyAll"><span>回复全部</span></button>
+     <button class="tool-btn" data-act="forward"><span>转发</span></button>
+     <span class="tool-sep"></span>
+     <button class="tool-btn" data-act="unread"><span>标为未读</span></button>
+     <button class="tool-btn" data-act="move"><span>移动到</span></button>
+     <span class="tool-spacer"></span>
+     <button class="tool-btn is-danger" data-act="delete">
+       ${ICON.trash}<span>${specialOfFolderName(m.mailbox) === 'trash' ? '彻底删除' : '删除'}</span>
+     </button>`;
+  r.appendChild(bar);
+
+  // 内容
+  const inner = el('div', 'reading-scroll');
+  inner.innerHTML = `<div class="reading-inner">
+    <h1 class="reading-subject">${esc(m.subject || '(无主题)')}</h1>
+    <div class="sender-block">
+      ${avatarHTML(addrName(m), 'av-lg')}
+      <div class="sender-meta">
+        <div class="sender-line">
+          <span class="sender-name">${esc(addrName(m))}</span>
+          <span class="sender-addr">&lt;${esc(m.fromAddr)}&gt;</span>
+        </div>
+        <div class="sender-date">
+          ${fmtFullTime(new Date(m.date))}
+          <button type="button" class="add-contact-link" data-addcontact>
+            <svg viewBox="0 0 24 24" width="12.5" height="12.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M19 8v6M22 11h-6"/></svg>
+            添加到通讯录
+          </button>
+        </div>
+        <div class="addr-lines">
+          <div class="addr-line">收件人：${esc(fmtAddrs(m.toList) || '(无)')}</div>
+          ${m.ccList && m.ccList.length ? '<div class="addr-line">抄送：' + esc(fmtAddrs(m.ccList)) + '</div>' : ''}
+        </div>
+      </div>
+      <button class="mi-star ${m.flagged ? 'is-on' : ''}" data-star="${esc(m.mailbox)}" title="星标">
+        <svg viewBox="0 0 24 24" width="19" height="19" fill="currentColor"><path d="M12 2.5l2.9 5.9 6.5.9-4.7 4.6 1.1 6.5L12 17.3l-5.8 3.1 1.1-6.5L2.6 9.3l6.5-.9z"/></svg>
+      </button>
+    </div>
+
+    ${renderAttChips(m)}
+
+    <div class="mail-frame-wrap" id="frameWrap"></div>
+  </div>`;
+  r.appendChild(inner);
+
+  // 正文：HTML 用沙箱 iframe，纯文本用 pre
+  const wrap = inner.querySelector('#frameWrap');
+  if (m.bodyHtml) {
+    const frame = document.createElement('iframe');
+    frame.className = 'mail-frame';
+    frame.setAttribute('sandbox', 'allow-same-origin allow-popups allow-popups-to-escape-sandbox');
+    frame.referrerPolicy = 'no-referrer';
+    wrap.appendChild(frame);
+
+    const resize = () => {
+      try {
+        const doc = frame.contentDocument;
+        frame.style.height = 'auto';
+        frame.style.height = (doc.documentElement.scrollHeight || doc.body.scrollHeight) + 'px';
+      } catch (_) { /* 跨域时忽略 */ }
+    };
+    frame.addEventListener('load', () => {
+      resize();
+      const doc = frame.contentDocument;
+      if (doc) {
+        doc.addEventListener('click', (e) => {
+          const a = e.target.closest('a');
+          if (a) { a.target = '_blank'; a.rel = 'noopener noreferrer'; }
+        });
+      }
+      // 图片陆续加载后重新计算高度
+      frame.contentDocument.querySelectorAll('img').forEach((im) =>
+        im.addEventListener('load', resize));
+      setTimeout(resize, 400);
+    });
+    frame.srcdoc = m.bodyHtml;
+  } else {
+    wrap.appendChild(el('div', 'mail-text', esc(m.bodyText || '(这封邮件没有正文内容)')));
+  }
+}
+
+function renderAttChips(m) {
+  if (!m.attachments || !m.attachments.length) return '';
+  const chips = m.attachments.map((a) => {
+    const href = '/api/accounts/' + state.current.id + '/attachment?mailbox=' +
+      encodeURIComponent(m.mailbox) + '&uid=' + m.uid + '&part=' + encodeURIComponent(a.part);
+    return `<a class="att-chip" href="${esc(href)}">
+      <span class="att-ic">${ICON.folder}</span>
+      <span class="att-chip-meta">
+        <span class="att-chip-name">${esc(a.filename)}</span>
+        <span class="att-chip-size">${fmtSize(a.size)}</span>
+      </span>
+      <span class="att-chip-dl">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5"/><path d="M12 15V3"/></svg>
+      </span>
+    </a>`;
+  }).join('');
+  return '<div class="att-section">' + chips + '</div>';
+}
+
+/* ---------------- 邮件单封操作 ---------------- */
+
+async function toggleStar(mailboxName, uid, on) {
+  try {
+    await api.post('/api/accounts/' + state.current.id + '/flags',
+      { mailbox: mailboxName, uids: [uid], op: on ? 'unstar' : 'star' });
+    const cached = state.messages.find((x) => x.mailbox === mailboxName && x.uid === uid);
+    if (cached) cached.flagged = !on;
+    renderList();
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
+async function readingAct(act) {
+  if (!state.openKey) return;
+  const [mb, uidStr] = state.openKey.split(' ');
+  const uid = parseInt(uidStr, 10);
+  const m = state.messages.find((x) => x.mailbox === mb && x.uid === uid);
+
+  try {
+    if (act === 'reply') {
+      openCompose('reply', m);
+    } else if (act === 'replyAll') {
+      openCompose('replyAll', m);
+    } else if (act === 'forward') {
+      await openCompose('forward', m);
+    } else if (act === 'unread') {
+      await api.post('/api/accounts/' + state.current.id + '/flags',
+        { mailbox: mb, uids: [uid], op: 'unread' });
+      if (m) m.seen = false;
+      renderList();
+      renderReadingEmpty();
+      loadFolders();
+      toast('已标为未读', 'success');
+    } else if (act === 'move') {
+      const dest = await pickFolder('移动到哪个文件夹？', mb);
+      if (!dest) return;
+      await api.post('/api/accounts/' + state.current.id + '/move',
+        { mailbox: mb, uids: [uid], dest });
+      state.messages = state.messages.filter((x) => !(x.mailbox === mb && x.uid === uid));
+      renderList();
+      renderReadingEmpty();
+      loadFolders();
+      toast('已移动到「' + mailboxShortName(dest) + '」', 'success');
+    } else if (act === 'delete') {
+      if (specialOfFolderName(mb) === 'trash') {
+        if (!window.confirm('邮件将被彻底删除，无法恢复。确定删除吗？')) return;
+      }
+      await api.post('/api/accounts/' + state.current.id + '/delete',
+        { mailbox: mb, uids: [uid] });
+      state.messages = state.messages.filter((x) => !(x.mailbox === mb && x.uid === uid));
+      renderList();
+      renderReadingEmpty();
+      loadFolders();
+      toast('邮件已删除', 'success');
+    }
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
+/* =====================================================================
+   写信
+   ===================================================================== */
+
+function parseAddrInput(s) {
+  return s.split(/[,;，；、\n\r]+/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+}
+
+function ensurePrefix(subject, re) {
+  return new RegExp('^' + re + ':', 'i').test(subject) ? subject : re + ': ' + subject;
+}
+
+/* ---------------- 收件人输入（标签 + 自动补全，邮箱大师风格） ---------------- */
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+let rfTo = null, rfCc = null, rfBcc = null;
+
+class RecipientField {
+  constructor(boxId) {
+    this.box = document.getElementById(boxId);
+    this.input = this.box.querySelector('.recip-input');
+    this.items = [];   // {name, email, invalid}
+    this.cands = [];
+    this.activeIdx = -1;
+    this.dd = null;
+    this.timer = null;
+    this.bind();
+  }
+
+  bind() {
+    this.input.addEventListener('input', () => {
+      clearTimeout(this.timer);
+      this.timer = setTimeout(() => this.lookup(), 180);
+    });
+    this.input.addEventListener('keydown', (e) => this.onKey(e));
+    this.input.addEventListener('blur', () => {
+      // 延迟一点，让下拉项的 click 先处理
+      setTimeout(() => { this.commitRaw(); this.closeDD(); }, 160);
+    });
+    this.box.addEventListener('click', (e) => {
+      const x = e.target.closest('.rp-x');
+      if (x) { this.removeAt(Number(x.dataset.idx)); return; }
+      const ddItem = e.target.closest('.dd-item');
+      if (ddItem && !ddItem.classList.contains('dd-create')) {
+        this.pick(Number(ddItem.dataset.idx));
+        return;
+      }
+      if (ddItem && ddItem.classList.contains('dd-create')) {
+        this.commitRaw();
+        return;
+      }
+      this.input.focus();
+    });
+  }
+
+  clear() {
+    this.items = [];
+    this.box.querySelectorAll('.recip-pill').forEach((p) => p.remove());
+    this.input.value = '';
+    this.closeDD();
+  }
+
+  add(name, email) {
+    email = String(email || '').trim().toLowerCase();
+    if (!email || this.items.some((it) => it.email === email)) return;
+    name = String(name || '').trim();
+    this.items.push({ name, email, invalid: !EMAIL_RE.test(email) });
+    this.renderPills();
+  }
+
+  removeAt(i) {
+    this.items.splice(i, 1);
+    this.renderPills();
+  }
+
+  renderPills() {
+    this.box.querySelectorAll('.recip-pill').forEach((p) => p.remove());
+    this.items.forEach((it, i) => {
+      const label = it.name || it.email;
+      const p = el('span', 'recip-pill' + (it.invalid ? ' is-invalid' : ''));
+      p.title = it.name ? it.name + ' <' + it.email + '>' : it.email;
+      p.innerHTML = `<span class="rp-av">${esc(label.charAt(0).toUpperCase())}</span>` +
+        `<span class="rp-text">${esc(label)}</span>` +
+        `<button type="button" class="rp-x" data-idx="${i}" tabindex="-1">&times;</button>`;
+      this.box.insertBefore(p, this.input);
+    });
+  }
+
+  async lookup() {
+    const q = this.input.value.trim();
+    if (!q) { this.closeDD(); return; }
+    try {
+      const list = await api.get('/api/contacts/suggest?q=' + encodeURIComponent(q));
+      this.cands = list.filter((c) => !this.items.some((it) => it.email === c.email.toLowerCase()));
+      this.activeIdx = -1;
+      this.renderDD(q);
+    } catch (_) { this.cands = []; this.closeDD(); }
+  }
+
+  renderDD(q) {
+    this.closeDD();
+    const dd = el('div', 'recip-dd');
+    if (this.cands.length) {
+      dd.innerHTML = this.cands.map((c, i) => {
+        const nm = c.name || c.email.split('@')[0];
+        const tag = c.source === 'carddav'
+          ? '<span class="dd-tag">邮箱</span>'
+          : (c.source === 'auto' ? '<span class="dd-tag dd-tag-auto">自动</span>' : '');
+        return `<div class="dd-item" data-idx="${i}">
+          ${avatarHTML(nm, 'av-sm')}
+          <div class="dd-meta">
+            <span class="dd-name">${esc(nm)} ${tag}</span>
+            <span class="dd-email">${esc(c.email)}</span>
+          </div>
+        </div>`;
+      }).join('');
+      this.activeIdx = 0;
+      dd.firstChild.classList.add('is-active');
+    } else if (EMAIL_RE.test(q)) {
+      dd.innerHTML = `<div class="dd-item dd-create" data-idx="-1">
+        <span class="dd-create-ic">@</span>
+        <div class="dd-meta"><span class="dd-name">使用邮箱地址 ${esc(q)}</span></div>
+      </div>`;
+      this.activeIdx = 0;
+    } else {
+      this.dd = null;
+      return;
+    }
+    this.dd = dd;
+    this.box.appendChild(dd);
+  }
+
+  closeDD() {
+    if (this.dd) { this.dd.remove(); this.dd = null; }
+  }
+
+  moveActive(delta) {
+    const n = this.cands.length;
+    if (!n || !this.dd) return;
+    this.activeIdx = (this.activeIdx + delta + n) % n;
+    this.dd.querySelectorAll('.dd-item').forEach((d, i) =>
+      d.classList.toggle('is-active', i === this.activeIdx));
+  }
+
+  pick(i) {
+    const c = this.cands[i];
+    if (!c) return;
+    this.add(c.name, c.email);
+    this.input.value = '';
+    this.closeDD();
+    this.input.focus();
+  }
+
+  commitRaw() {
+    const text = this.input.value.trim();
+    if (!text) return;
+    parseAddrInput(text).forEach((p) => {
+      const mm = p.match(/^(.*?)<\s*([^<>]+?)\s*>$/);
+      if (mm) { this.add(mm[1].trim(), mm[2].trim()); return; }
+      this.add('', p);
+    });
+    this.input.value = '';
+  }
+
+  onKey(e) {
+    if (this.dd && this.cands.length) {
+      if (e.key === 'ArrowDown') { e.preventDefault(); this.moveActive(1); return; }
+      if (e.key === 'ArrowUp') { e.preventDefault(); this.moveActive(-1); return; }
+    }
+    if (e.key === 'Enter' || e.key === 'Tab') {
+      if (this.dd && this.activeIdx >= 0) {
+        const c = this.cands[this.activeIdx];
+        if (c) { e.preventDefault(); this.pick(this.activeIdx); return; }
+        if (this.dd.querySelector('.dd-create')) { e.preventDefault(); this.commitRaw(); return; }
+      }
+      if (this.input.value.trim()) { e.preventDefault(); this.commitRaw(); }
+      return;
+    }
+    if (e.key === ',' || e.key === ';' || e.key === '，' || e.key === '；') {
+      if (this.input.value.trim()) { e.preventDefault(); this.commitRaw(); }
+      return;
+    }
+    if (e.key === 'Backspace' && !this.input.value && this.items.length) {
+      this.removeAt(this.items.length - 1);
+    }
+  }
+
+  values() {
+    return this.items.filter((it) => !it.invalid).map((it) =>
+      it.name ? it.name + ' <' + it.email + '>' : it.email);
+  }
+
+  focus() { this.input.focus(); }
+}
+
+async function openCompose(mode, m) {
+  state.composeMode = mode;
+  state.composeFiles = [];
+
+  // 复位悬浮窗位置与尺寸到默认（右下角）
+  const cw = document.querySelector('#composeModal .compose-window');
+  cw.style.right = cw.style.bottom = cw.style.left = cw.style.top = '';
+  cw.style.width = cw.style.height = '';
+
+  rfTo.clear();
+  rfCc.clear();
+  rfBcc.clear();
+  $('#cSubject').value = '';
+  $('#editor').innerHTML = '';
+  $('#ccRow').classList.add('is-hidden');
+  $('#bccRow').classList.add('is-hidden');
+  renderComposeAtts();
+
+  const self = state.current.email.toLowerCase();
+  const stripSelf = (list) => list.filter((a) => a.addr.toLowerCase() !== self);
+
+  const sigHTML = state.current.signature && state.current.signature.trim()
+    ? '<br><br>' + signatureHTML(state.current.signature)
+    : '';
+
+  if (mode === 'new') {
+    $('#composeTitle').textContent = '写邮件';
+    $('#editor').innerHTML = sigHTML; // 正文底部自动带签名
+  } else if (mode === 'reply' || mode === 'replyAll') {
+    $('#composeTitle').textContent = mode === 'reply' ? '回复' : '回复全部';
+    rfTo.add(m.fromName, m.fromAddr);
+    let ccList = [];
+    if (mode === 'replyAll') {
+      stripSelf(m.toList || []).forEach((a) => {
+        if (a.addr.toLowerCase() !== (m.fromAddr || '').toLowerCase()) rfTo.add(a.name, a.addr);
+      });
+      ccList = stripSelf(m.ccList || []);
+    }
+    if (ccList.length) {
+      ccList.forEach((a) => rfCc.add(a.name, a.addr));
+      $('#ccRow').classList.remove('is-hidden');
+    }
+    $('#cSubject').value = ensurePrefix(m.subject || '', 'Re');
+    $('#editor').innerHTML = sigHTML + replyQuoteHTML(m);
+  } else if (mode === 'forward') {
+    $('#composeTitle').textContent = '转发';
+    $('#cSubject').value = ensurePrefix(m.subject || '', 'Fw');
+    $('#editor').innerHTML = sigHTML + forwardQuoteHTML(m);
+    // 转发原附件
+    if (m.attachments && m.attachments.length) {
+      toast('正在附带原邮件附件…');
+      for (const a of m.attachments) {
+        const href = '/api/accounts/' + state.current.id + '/attachment?mailbox=' +
+          encodeURIComponent(m.mailbox) + '&uid=' + m.uid + '&part=' + encodeURIComponent(a.part);
+        try {
+          const resp = await fetch(href);
+          const blob = await resp.blob();
+          const file = new File([blob], a.filename, { type: a.contentType || blob.type });
+          state.composeFiles.push(file);
+        } catch (_) { /* 单个附件失败不阻塞 */ }
+      }
+      renderComposeAtts();
+    }
+  }
+
+  $('#composeModal').classList.remove('is-hidden');
+  setTimeout(() => {
+    if (mode === 'new') {
+      rfTo.focus();
+    } else {
+      $('#editor').focus();
+      placeCursorAtStart($('#editor')); // 光标落在签名与引用原文上方
+    }
+  }, 60);
+}
+
+// signatureHTML 把纯文本签名转成正文 HTML（多行保留换行）。
+function signatureHTML(sig) {
+  sig = (sig || '').trim();
+  if (!sig) return '';
+  return '<div class="c-signature">' + esc(sig).replace(/\r?\n/g, '<br>') + '</div>';
+}
+
+// placeCursorAtStart 把光标放到元素内容最开头。
+function placeCursorAtStart(node) {
+  const sel = window.getSelection();
+  if (!sel.rangeCount && !node.textContent) return;
+  const range = document.createRange();
+  range.selectNodeContents(node);
+  range.collapse(true);
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
+function replyQuoteHTML(m) {
+  const head = '在 ' + fmtFullTime(new Date(m.date)) + '，' +
+    esc(addrName(m)) + ' &lt;' + esc(m.fromAddr) + '&gt; 写道：<br><br>';
+  let body;
+  if (m.bodyHtml) body = m.bodyHtml;
+  else body = esc(m.bodyText || '').replace(/\r?\n/g, '<br>');
+  return '<br><br>' + head + '<blockquote>' + body + '</blockquote>';
+}
+
+function forwardQuoteHTML(m) {
+  const rows = [
+    '发件人：' + esc(addrName(m)) + ' &lt;' + esc(m.fromAddr) + '&gt;',
+    '发送时间：' + esc(fmtFullTime(new Date(m.date))),
+    '主题：' + esc(m.subject || ''),
+    '收件人：' + esc(fmtAddrs(m.toList)),
+  ];
+  let body;
+  if (m.bodyHtml) body = m.bodyHtml;
+  else body = esc(m.bodyText || '').replace(/\r?\n/g, '<br>');
+  return '<br>---------- 转发邮件 ----------<br>' + rows.join('<br>') +
+    '<br><br><blockquote>' + body + '</blockquote>';
+}
+
+function closeCompose() {
+  $('#composeModal').classList.add('is-hidden');
+}
+
+/* ---------------- 移动端：抽屉与底部标签栏 ---------------- */
+
+function openDrawer() {
+  document.body.classList.add('drawer-open');
+  $('#drawerMask').classList.remove('is-hidden');
+}
+
+function closeDrawer() {
+  document.body.classList.remove('drawer-open');
+  $('#drawerMask').classList.add('is-hidden');
+}
+
+function setActiveTab(name) {
+  document.querySelectorAll('.mtab').forEach((t) =>
+    t.classList.toggle('is-active', t.dataset.tab === name));
+}
+
+// syncActiveTab 按当前视图状态同步标签高亮。
+function syncActiveTab() {
+  if (!$('#settingsModal').classList.contains('is-hidden')) { setActiveTab('settings'); return; }
+  setActiveTab(state.mode === 'contacts' ? 'contacts' : 'mail');
+}
+
+// enableComposeDrag 让写信悬浮窗可通过标题栏拖动；窗口边缘由 CSS resize 调整大小。
+function enableComposeDrag() {
+  const header = document.querySelector('#composeModal .compose-header');
+  const win = document.querySelector('#composeModal .compose-window');
+  header.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('button')) return;
+    const rect = win.getBoundingClientRect();
+    // 从右下锚点切换为 left/top，拖动时尺寸不跟着变
+    win.style.right = 'auto';
+    win.style.bottom = 'auto';
+    win.style.left = rect.left + 'px';
+    win.style.top = rect.top + 'px';
+    const offX = e.clientX - rect.left;
+    const offY = e.clientY - rect.top;
+    header.classList.add('is-dragging');
+    try { header.setPointerCapture(e.pointerId); } catch (_) { /* 合成事件等场景忽略 */ }
+    const onMove = (ev) => {
+      const x = Math.min(Math.max(ev.clientX - offX, -rect.width + 90), window.innerWidth - 90);
+      const y = Math.min(Math.max(ev.clientY - offY, 0), window.innerHeight - 48);
+      win.style.left = x + 'px';
+      win.style.top = y + 'px';
+    };
+    const onUp = () => {
+      header.classList.remove('is-dragging');
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  });
+}
+
+function renderComposeAtts() {
+  const box = $('#composeAtts');
+  box.innerHTML = '';
+  if (!state.composeFiles.length) {
+    box.classList.add('is-hidden');
+    return;
+  }
+  box.classList.remove('is-hidden');
+  state.composeFiles.forEach((f, i) => {
+    const row = el('div', 'c-att');
+    row.innerHTML =
+      `<span class="att-ic">${ICON.folder}</span>
+       <span class="c-att-name">${esc(f.name)}</span>
+       <span class="c-att-size">${fmtSize(f.size)}</span>
+       <button data-rm="${i}" title="移除">
+         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+       </button>`;
+    box.appendChild(row);
+  });
+}
+
+function collectMeta() {
+  [rfTo, rfCc, rfBcc].forEach((f) => f.commitRaw());
+  return {
+    to: rfTo.values(),
+    cc: rfCc.values(),
+    bcc: rfBcc.values(),
+    subject: $('#cSubject').value,
+    text: $('#editor').innerText || '',
+    html: $('#editor').innerHTML || '',
+  };
+}
+
+async function submitSend() {
+  const meta = collectMeta();
+  if (!meta.to.length) {
+    toast('请填写收件人', 'error');
+    rfTo.focus();
+    return;
+  }
+  // 回复时带上邮件线索
+  const key = state.openKey;
+  if (key && (state.composeMode === 'reply' || state.composeMode === 'replyAll')) {
+    const [mb, uidStr] = key.split(' ');
+    const orig = state.messages.find((x) => x.mailbox === mb && x.uid === Number(uidStr));
+    if (orig && orig.messageId) {
+      meta.inReplyTo = orig.messageId;
+      meta.references = [orig.messageId];
+    }
+  }
+
+  const fd = new FormData();
+  fd.append('meta', JSON.stringify(meta));
+  for (const f of state.composeFiles) fd.append('attachment', f, f.name);
+
+  const btn = $('#sendBtn');
+  btn.disabled = true;
+  btn.querySelector('.btn-label').textContent = '发送中…';
+  btn.querySelector('.spinner').classList.remove('is-hidden');
+  try {
+    await request('POST', '/api/accounts/' + state.current.id + '/send', fd);
+    closeCompose();
+    toast('邮件发送成功', 'success');
+    setTimeout(() => loadView(true), 1500);
+  } catch (e) {
+    toast('发送失败：' + e.message, 'error');
+  } finally {
+    btn.disabled = false;
+    btn.querySelector('.btn-label').textContent = '发送';
+    btn.querySelector('.spinner').classList.add('is-hidden');
+  }
+}
+
+async function submitDraft() {
+  const meta = collectMeta();
+  if (!meta.to.length && !meta.subject && !meta.text.trim()) {
+    toast('草稿内容为空', 'error');
+    return;
+  }
+  const fd = new FormData();
+  fd.append('meta', JSON.stringify(meta));
+  for (const f of state.composeFiles) fd.append('attachment', f, f.name);
+
+  try {
+    await request('POST', '/api/accounts/' + state.current.id + '/draft', fd);
+    closeCompose();
+    toast('已保存到草稿箱', 'success');
+  } catch (e) {
+    toast('保存失败：' + e.message, 'error');
+  }
+}
+
+/* =====================================================================
+   设置（账号管理）
+   ===================================================================== */
+
+function openSettings() {
+  renderSettings();
+  $('#settingsModal').classList.remove('is-hidden');
+  syncActiveTab();
+}
+
+function renderSettings() {
+  $('#settingsTitle').textContent =
+    '账号管理' + (state.user ? ' · ' + state.user.displayName : '');
+  const body = $('#settingsBody');
+  body.innerHTML = '';
+  for (const a of state.accounts) {
+    const row = el('div', 's-account');
+    row.innerHTML =
+      '<div class="s-account-head">' +
+      avatarHTML(a.displayName || a.email, 'av-sm') +
+      `<div class="s-account-meta">
+         <div class="s-account-name">${esc(a.displayName)}</div>
+         <div class="s-account-mail">${esc(a.email)}</div>
+         <div class="s-account-host">${esc(a.imapHost + ':' + a.imapPort)} · ${esc(a.smtpHost + ':' + a.smtpPort)}</div>
+       </div>
+       <button class="s-remove" data-remove-id="${a.id}">删除账号</button>
+       </div>
+       <div class="s-sig">
+         <label class="s-sig-label" for="sigInput-${a.id}">邮件签名（写邮件、回复、转发时自动插入正文）</label>
+         <textarea id="sigInput-${a.id}" class="s-sig-input" rows="3"
+           placeholder="如：&#10;王XX&#10;XX 公司 · 产品经理&#10;手机 138xxxx&#10;写好的签名会自动出现在邮件正文中">${esc(a.signature || '')}</textarea>
+         <div class="s-sig-actions"><button type="button" class="mini-btn" data-sig-save="${a.id}">保存签名</button></div>
+       </div>`;
+    body.appendChild(row);
+  }
+
+  // 数据目录
+  const sec = el('div', 's-section');
+  sec.innerHTML =
+    '<div class="s-section-title">数据与存储</div>' +
+    '<div class="s-datadir-current">当前数据目录：<span id="dataDirNow">读取中…</span></div>' +
+    '<input type="text" id="newDataDir" class="s-datadir-input" placeholder="新目录完整路径，如 D:\\VarmailData">' +
+    '<label class="s-datadir-migrate"><input type="checkbox" id="migrateData" checked> ' +
+    '同时迁移现有邮件、账号密码和主密钥（推荐）</label>' +
+    '<div class="s-datadir-actions"><button type="button" class="mini-btn" id="applyDataDir">保存并重启</button></div>' +
+    '<div class="s-datadir-hint">也可通过命令行参数 -data-dir 或环境变量 VARMAIL_DATA_DIR 指定</div>';
+  body.appendChild(sec);
+  loadDataDirInfo();
+}
+
+async function loadDataDirInfo() {
+  try {
+    const r = await api.get('/api/system/data-dir');
+    const now = $('#dataDirNow');
+    if (now) now.textContent = r.dir;
+  } catch (_) { /* 忽略 */ }
+}
+
+async function applyDataDirFlow(btn) {
+  const dir = $('#newDataDir').value.trim();
+  if (!dir) { toast('请填写新的数据目录路径', 'error'); return; }
+  const migrate = $('#migrateData').checked;
+  let r;
+  try {
+    r = await api.post('/api/system/data-dir', { dir, migrate });
+  } catch (e) { toast(e.message, 'error'); return; }
+  if (r.same) { toast('该目录就是当前数据目录'); return; }
+  btn.disabled = true;
+  toast('设置已保存，程序即将重启…');
+  try { await api.post('/api/system/restart'); } catch (_) {}
+  // 等待旧进程退出、新进程接管后刷新页面
+  setTimeout(() => location.reload(), 3000);
+}
+
+async function saveSignatureFlow(id, btn) {
+  const input = $('#sigInput-' + id);
+  const signature = input.value.trim();
+  try {
+    const r = await api.post('/api/accounts/' + id + '/signature', { signature });
+    const acc = state.accounts.find((a) => a.id === id);
+    if (acc) acc.signature = r.signature;
+    if (state.current && state.current.id === id) state.current.signature = r.signature;
+    input.value = r.signature;
+    btn.textContent = '已保存';
+    setTimeout(() => { btn.textContent = '保存签名'; }, 1500);
+    toast('签名已保存', 'success');
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
+async function removeAccount(id, btn) {
+  if (btn.dataset.confirm !== '1') {
+    btn.dataset.confirm = '1';
+    btn.textContent = '确认删除？';
+    setTimeout(() => {
+      btn.dataset.confirm = '';
+      btn.textContent = '删除账号';
+    }, 3000);
+    return;
+  }
+  try {
+    await api.del('/api/accounts/' + id);
+    state.accounts = state.accounts.filter((a) => a.id !== id);
+    if (state.current.id === id) {
+      $('#settingsModal').classList.add('is-hidden');
+      if (!state.accounts.length) {
+        state.current = null;
+        showWelcome();
+      } else {
+        await enterApp(state.accounts[0].id);
+      }
+    } else {
+      renderSettings();
+    }
+    toast('账号已删除', 'success');
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
+/* =====================================================================
+   文件夹选择浮层
+   ===================================================================== */
+
+function closePopover() {
+  if (state.popover) {
+    state.popover.remove();
+    state.popover = null;
+  }
+}
+
+function pickFolder(title, excludeMB) {
+  closePopover();
+  return new Promise((resolve) => {
+    const box = el('div', 'account-menu');
+    box.style.position = 'fixed';
+    box.style.left = '50%';
+    box.style.top = '50%';
+    box.style.transform = 'translate(-50%, -50%)';
+    box.style.right = 'auto';
+    box.style.maxHeight = '60vh';
+    box.style.minWidth = '260px';
+    box.innerHTML = '<div style="font-size:12.5px;color:var(--faint);padding:6px 8px 9px">' + esc(title) + '</div>';
+
+    const order = { inbox: 0, drafts: 1, sent: 2, junk: 3, trash: 4 };
+    const folders = state.folders
+      .filter((f) => f.name !== excludeMB && !/(^|\s)\\NoSelect(\s|$)/i.test(f.attrs))
+      .sort((a, b) => (order[a.special] ?? 9) - (order[b.special] ?? 9));
+
+    for (const f of folders) {
+      const item = el('button', 'account-menu-item');
+      item.innerHTML = `${folderIcon(f.special)}<span class="am-meta">
+        <span class="am-name">${esc(f.displayName)}</span></span>`;
+      item.addEventListener('click', () => {
+        closePopover();
+        resolve(f.name);
+      });
+      box.appendChild(item);
+    }
+
+    document.body.appendChild(box);
+    state.popover = box;
+
+    const onKey = (e) => {
+      if (e.key === 'Escape') {
+        closePopover();
+        document.removeEventListener('keydown', onKey);
+        resolve(null);
+      }
+    };
+    document.addEventListener('keydown', onKey);
+
+    box.addEventListener('click', (e) => e.stopPropagation());
+    setTimeout(() => {
+      document.addEventListener('click', function once() {
+        if (state.popover === box) {
+          closePopover();
+          resolve(null);
+        }
+        document.removeEventListener('click', once);
+      });
+    }, 0);
+  });
+}
+
+/* =====================================================================
+   账号切换菜单
+   ===================================================================== */
+
+function renderAccountMenu() {
+  const menu = $('#accountMenu');
+  menu.innerHTML = '';
+  for (const a of state.accounts) {
+    const item = el('button', 'account-menu-item' + (a.id === state.current.id ? ' is-active' : ''));
+    item.innerHTML =
+      avatarHTML(a.displayName || a.email, 'av-sm') +
+      `<span class="am-meta">
+         <span class="am-name">${esc(a.displayName)}</span><br>
+         <span class="am-mail">${esc(a.email)}</span>
+       </span>
+       ${a.id === state.current.id ? '<span class="am-check">✓</span>' : ''}`;
+    item.addEventListener('click', async () => {
+      menu.classList.add('is-hidden');
+      closeDrawer();
+      if (a.id !== state.current.id) await enterApp(a.id);
+    });
+    menu.appendChild(item);
+  }
+}
+
+/* =====================================================================
+   同步
+   ===================================================================== */
+
+async function manualSync() {
+  const btn = $('#refreshBtn');
+  btn.classList.add('is-spinning');
+  try {
+    await api.post('/api/accounts/' + state.current.id + '/sync');
+    await Promise.all([loadFolders(), loadView(true)]);
+    toast('同步完成', 'success');
+  } catch (e) {
+    toast('同步失败：' + e.message, 'error');
+  } finally {
+    btn.classList.remove('is-spinning');
+  }
+}
+
+/* =====================================================================
+   通讯录
+   ===================================================================== */
+
+const CONTACT_ICON = '<svg viewBox="0 0 24 24" width="64" height="64" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>';
+
+async function openContacts() {
+  exitSelectMode();
+  state.mode = 'contacts';
+  state.contactOpen = null;
+  document.body.classList.add('contacts-mode');
+  $('#listTitle').textContent = '通讯录';
+  $('#listCount').textContent = '';
+  $('#searchInput').value = '';
+  $('#searchInput').placeholder = '搜索联系人';
+  state.openKey = null;
+  document.body.classList.remove('reading-active');
+  await loadContacts();
+  renderContactEmpty();
+  syncActiveTab();
+}
+
+function exitContacts() {
+  if (state.mode !== 'contacts') return;
+  state.mode = 'mail';
+  state.contactOpen = null;
+  document.body.classList.remove('contacts-mode', 'reading-active');
+  $('#searchInput').placeholder = '搜索邮件';
+  updateListHeading();
+  syncActiveTab();
+}
+
+async function loadContacts(q) {
+  try {
+    state.contacts = await api.get('/api/contacts' + (q ? '?q=' + encodeURIComponent(q) : ''));
+    renderContactList();
+    if (state.contactOpen) {
+      const still = state.contacts.find((c) => c.id === state.contactOpen);
+      if (still) renderContactDetail(still);
+      else { state.contactOpen = null; renderContactEmpty(); }
+    }
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
+function contactTag(c) {
+  if (c.source === 'carddav') return '<span class="ct-tag">邮箱</span>';
+  if (c.source === 'auto') return '<span class="ct-tag ct-tag-auto">自动</span>';
+  return '';
+}
+
+function renderContactList() {
+  const box = $('#listScroll');
+  box.innerHTML = '';
+  $('#listCount').textContent = state.contacts.length ? state.contacts.length + ' 位' : '';
+
+  if (!state.contacts.length) {
+    const empty = el('div', 'list-empty');
+    empty.innerHTML = '<div class="contacts-empty-ic">' + CONTACT_ICON + '</div>' +
+      '<div class="le-title">还没有联系人</div>' +
+      '<div class="le-sub">可从邮箱服务器同步，也可手动新建</div>';
+    box.appendChild(empty);
+    return;
+  }
+
+  state.contacts.forEach((c) => {
+    const nm = c.name || c.email.split('@')[0];
+    const row = el('div', 'contact-item' + (state.contactOpen === c.id ? ' is-open' : ''));
+    row.dataset.cid = c.id;
+    row.innerHTML = avatarHTML(nm, 'av-md') +
+      '<div class="ct-body"><div class="ct-name">' + esc(nm) + contactTag(c) +
+      '</div><div class="ct-email">' + esc(c.email) + '</div></div>';
+    box.appendChild(row);
+  });
+}
+
+function renderContactEmpty() {
+  $('#reading').innerHTML =
+    '<div class="reading-empty">' +
+    '<div class="re-art contacts-empty-ic">' + CONTACT_ICON + '</div>' +
+    '<div class="re-title">选择一位联系人</div>' +
+    '<div class="re-sub">查看资料、写邮件或编辑信息</div>' +
+    '<div class="re-actions">' +
+    '<button class="btn btn-primary" data-act="new-contact">新建联系人</button>' +
+    '<button class="btn btn-ghost" data-act="sync-contacts">同步邮箱联系人</button>' +
+    '</div></div>';
+}
+
+function openContactDetail(id) {
+  state.contactOpen = id;
+  renderContactList();
+  const c = state.contacts.find((x) => x.id === id);
+  if (c) {
+    renderContactDetail(c);
+    document.body.classList.add('reading-active'); // 窄屏时覆盖列表
+  }
+}
+
+function renderContactDetail(c) {
+  const nm = c.name || c.email.split('@')[0];
+  const sourceTag = c.source === 'carddav'
+    ? '<div class="cd-source">来自邮箱 · 由服务器管理</div>'
+    : (c.source === 'auto' ? '<div class="cd-source">从往来邮件自动采集</div>' : '');
+  const field = (label, val) => val
+    ? '<div class="cd-field"><span class="cdf-label">' + label +
+      '</span><span class="cdf-val">' + esc(val) + '</span></div>' : '';
+  const readonly = c.source === 'carddav';
+
+  $('#reading').innerHTML = '<div class="reading-scroll"><div class="contact-detail">' +
+    '<div class="cd-topbar"><button type="button" class="reading-back" data-back title="返回列表">' +
+    '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>' +
+    '</button></div>' +
+    avatarHTML(nm, 'av-xl') +
+    '<h2 class="cd-name-h">' + esc(nm) + '</h2>' +
+    sourceTag +
+    '<div class="cd-actions"><button class="btn btn-primary" data-act="mail-contact">写邮件</button>' +
+    (readonly ? '' :
+      '<button class="btn btn-ghost" data-act="edit-contact">编辑</button>' +
+      '<button class="btn btn-text-danger" data-act="delete-contact">删除</button>') +
+    '</div>' +
+    '<div class="cd-fields">' +
+    field('邮箱', c.email) + field('电话', c.phone) +
+    field('公司', c.company) + field('备注', c.note) +
+    '</div></div></div>';
+}
+
+function editContactForm(id) {
+  if (id) {
+    const c = state.contacts.find((x) => x.id === id);
+    if (!c) return;
+    if (c.source === 'carddav') {
+      toast('邮箱联系人由服务器管理，不能在本地编辑', 'error');
+      return;
+    }
+  }
+  const c = id ? state.contacts.find((x) => x.id === id) : null;
+  const val = (k) => (c && c[k]) ? esc(c[k]) : '';
+
+  $('#reading').innerHTML = '<div class="reading-scroll"><form class="contact-form" id="contactForm">' +
+    '<div class="cf-topbar"><button type="button" class="reading-back" data-cfback title="返回">' +
+    '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>' +
+    '</button></div>' +
+    '<h2 class="cf-title">' + (c ? '编辑联系人' : '新建联系人') + '</h2>' +
+    '<label class="cf-label">姓名<input type="text" id="cfName" value="' + val('name') + '"/></label>' +
+    '<label class="cf-label">邮箱 *<input type="email" id="cfEmail" value="' + val('email') + '"/></label>' +
+    '<label class="cf-label">电话<input type="text" id="cfPhone" value="' + val('phone') + '"/></label>' +
+    '<label class="cf-label">公司<input type="text" id="cfCompany" value="' + val('company') + '"/></label>' +
+    '<label class="cf-label">备注<textarea id="cfNote" rows="3">' + val('note') + '</textarea></label>' +
+    '<div class="cf-actions"><button type="submit" class="btn btn-primary">保存</button>' +
+    '<button type="button" class="btn btn-ghost" id="cfCancel">取消</button></div>' +
+    '</form></div>';
+
+  document.body.classList.add('reading-active'); // 窄屏时显示详情栏
+  setTimeout(() => $('#cfName').focus(), 50);
+}
+
+async function submitContactForm() {
+  const body = {
+    name: $('#cfName').value.trim(),
+    email: $('#cfEmail').value.trim(),
+    phone: $('#cfPhone').value.trim(),
+    company: $('#cfCompany').value.trim(),
+    note: $('#cfNote').value.trim(),
+  };
+  if (!body.email || !EMAIL_RE.test(body.email)) {
+    toast('请填写正确的邮箱地址', 'error');
+    $('#cfEmail').focus();
+    return;
+  }
+  const editing = state.contacts.find((x) => x.id === state.contactOpen);
+  try {
+    if (editing) {
+      await request('PUT', '/api/contacts/' + editing.id, body);
+      toast('联系人已更新', 'success');
+    } else {
+      const saved = await api.post('/api/contacts', body);
+      state.contactOpen = saved.id;
+      toast('联系人已创建', 'success');
+    }
+    await loadContacts($('#searchInput').value.trim());
+    if (state.contactOpen) {
+      const c = state.contacts.find((x) => x.id === state.contactOpen);
+      if (c) renderContactDetail(c);
+    }
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
+async function deleteContactFlow(id) {
+  if (!window.confirm('确定删除这个联系人吗？')) return;
+  try {
+    await api.del('/api/contacts/' + id);
+    state.contactOpen = null;
+    toast('联系人已删除', 'success');
+    await loadContacts($('#searchInput').value.trim());
+    renderContactEmpty();
+    document.body.classList.remove('reading-active');
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
+async function syncServerContacts() {
+  if (!state.current) return;
+  toast('正在从邮箱服务器同步联系人…');
+  try {
+    const r = await api.post('/api/accounts/' + state.current.id + '/contacts/sync');
+    toast('已同步 ' + r.synced + ' 位联系人', 'success');
+    if (state.mode === 'contacts') {
+      await loadContacts($('#searchInput').value.trim());
+    }
+  } catch (e) {
+    toast('同步失败：' + e.message, 'error');
+  }
+}
+
+// 把当前邮件的发件人加入通讯录
+async function addSenderToContacts(btn) {
+  if (!state.openKey) return;
+  const [mb, uidStr] = state.openKey.split(' ');
+  const m = state.messages.find((x) => x.mailbox === mb && x.uid === Number(uidStr));
+  if (!m || !m.fromAddr) return;
+  try {
+    await api.post('/api/contacts', { name: m.fromName || '', email: m.fromAddr });
+    toast('已添加到通讯录', 'success');
+    if (btn) {
+      btn.classList.add('is-added');
+      btn.disabled = true;
+      btn.textContent = '已添加到通讯录';
+    }
+  } catch (e) {
+    toast(e.message, 'error');
+  }
+}
+
+/* =====================================================================
+   事件绑定
+   ===================================================================== */
+
+function bindEvents() {
+  // 写信窗口的三个收件人字段
+  rfTo = new RecipientField('rfTo');
+  rfCc = new RecipientField('rfCc');
+  rfBcc = new RecipientField('rfBcc');
+  /* 认证：登录 / 注册 */
+  $('#tabLogin').addEventListener('click', () => switchAuthTab('login'));
+  $('#tabRegister').addEventListener('click', () => switchAuthTab('register'));
+  $('#loginForm').addEventListener('submit', (e) => { e.preventDefault(); submitAuth('login'); });
+  $('#registerForm').addEventListener('submit', (e) => { e.preventDefault(); submitAuth('register'); });
+  $('#logoutBtn').addEventListener('click', () => {
+    if (window.confirm('确定退出登录吗？')) logout();
+  });
+
+  /* 添加账号 */
+  $('#addForm').addEventListener('submit', submitAddAccount);
+  $('#fEmail').addEventListener('input', () => {
+    const hint = $('#presetHint');
+    const h = detectHint($('#fEmail').value.trim());
+    if (!h) { hint.classList.add('is-hidden'); return; }
+    hint.innerHTML = h.text;
+    hint.classList.remove('is-hidden');
+  });
+  $('#advancedToggle').addEventListener('click', () => {
+    const box = $('#advancedBox');
+    const open = box.classList.toggle('is-hidden') === false;
+    $('#advancedToggle').textContent = (open ? '收起手动设置 ▴' : '手动设置服务器参数 ▾');
+  });
+
+  /* 侧边栏 */
+  $('#composeBtn').addEventListener('click', () => openCompose('new'));
+  $('#accountSwitchBtn').addEventListener('click', () => {
+    renderAccountMenu();
+    $('#accountMenu').classList.toggle('is-hidden');
+  });
+  $('#settingsBtn').addEventListener('click', openSettings);
+  $('#contactsBtn').addEventListener('click', openContacts);
+  $('#newContactBtn').addEventListener('click', () => editContactForm(null));
+
+  // 通讯录模式下，顶部搜索框实时过滤联系人
+  let contactSearchTimer = null;
+  $('#searchInput').addEventListener('input', () => {
+    if (state.mode !== 'contacts') return;
+    clearTimeout(contactSearchTimer);
+    contactSearchTimer = setTimeout(() =>
+      loadContacts($('#searchInput').value.trim()), 200);
+  });
+
+  $('#folderNav').addEventListener('click', (e) => {
+    const starBtn = e.target.closest('[data-starred]');
+    const folderBtn = e.target.closest('[data-folder]');
+    if (starBtn) {
+      closeDrawer();
+      switchView({ type: 'starred' });
+    } else if (folderBtn) {
+      closeDrawer();
+      switchView({ type: 'folder', mailbox: folderBtn.dataset.folder });
+    }
+  });
+
+  /* 移动端：抽屉与底部标签栏 */
+  $('#mobileMenuBtn').addEventListener('click', openDrawer);
+  $('#drawerMask').addEventListener('click', closeDrawer);
+  $('#mobileTabbar').addEventListener('click', async (e) => {
+    const b = e.target.closest('.mtab');
+    if (!b) return;
+    const tab = b.dataset.tab;
+    if (tab === 'settings') {
+      openSettings();
+    } else if (tab === 'contacts') {
+      await openContacts();
+    } else {
+      if (state.mode === 'contacts') exitContacts();
+      if (document.body.classList.contains('reading-active')) goBackFromReading();
+    }
+    syncActiveTab();
+  });
+
+  /* 列表头部 */
+  $('#refreshBtn').addEventListener('click', manualSync);
+  $('#editModeBtn').addEventListener('click', () => {
+    if (state.selectMode) exitSelectMode();
+    else enterSelectMode();
+  });
+  $('#doneSelectBtn').addEventListener('click', exitSelectMode);
+  $('#backBtn').addEventListener('click', goBackFromReading);
+
+  $('#searchInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      const q = e.target.value.trim();
+      if (q) switchView({ type: 'search', q });
+      else switchView({ type: 'folder', mailbox: state.view.type === 'folder' ? state.view.mailbox : 'INBOX' });
+    }
+  });
+
+  /* 列表点击（事件委托） */
+  $('#listScroll').addEventListener('click', async (e) => {
+    // 通讯录模式
+    if (state.mode === 'contacts') {
+      const ct = e.target.closest('.contact-item');
+      if (ct) openContactDetail(Number(ct.dataset.cid));
+      return;
+    }
+
+    const item = e.target.closest('.mail-item');
+    if (!item) return;
+    const mb = item.dataset.mb;
+    const uid = parseInt(item.dataset.uid, 10);
+
+    const check = e.target.closest('.item-check');
+    if (check) {
+      const key = msgKey(mb, uid);
+      if (check.checked) state.selected.set(key, { mailbox: mb, uid });
+      else state.selected.delete(key);
+      updateSelectBar();
+      return;
+    }
+
+    // 编辑模式：点击邮件行任意位置切换勾选（星标按钮除外）
+    if (state.selectMode && !e.target.closest('[data-star]')) {
+      const key = msgKey(mb, uid);
+      if (state.selected.has(key)) state.selected.delete(key);
+      else state.selected.set(key, { mailbox: mb, uid });
+      renderList();
+      return;
+    }
+
+    const star = e.target.closest('[data-star]');
+    if (star) {
+      const cached = state.messages.find((x) => x.mailbox === mb && x.uid === uid);
+      toggleStar(mb, uid, cached ? cached.flagged : false);
+      return;
+    }
+
+    if (!check) await openMessage(mb, uid);
+  });
+
+  /* 全选 */
+  $('#checkAll').addEventListener('change', (e) => {
+    const on = e.target.checked;
+    state.selected.clear();
+    if (on) {
+      for (const m of state.messages) {
+        state.selected.set(msgKey(m.mailbox, m.uid), { mailbox: m.mailbox, uid: m.uid });
+      }
+    }
+    renderList();
+  });
+
+  /* 批量操作 */
+  $('#selectBar').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-bulk]');
+    if (b) bulkOp(b.dataset.bulk);
+  });
+
+  /* 阅读工具栏 */
+  $('#reading').addEventListener('click', (e) => {
+    // 窄屏：返回列表
+    if (e.target.closest('[data-back]')) { goBackFromReading(); return; }
+
+    // 添加发件人到通讯录
+    const addBtn = e.target.closest('[data-addcontact]');
+    if (addBtn) { addSenderToContacts(addBtn); return; }
+
+    // 通讯录相关动作（空状态 / 详情页）
+    const cAct = e.target.closest(
+      '[data-act="new-contact"],[data-act="sync-contacts"],' +
+      '[data-act="mail-contact"],[data-act="edit-contact"],[data-act="delete-contact"]');
+    if (cAct) {
+      const act = cAct.dataset.act;
+      if (act === 'new-contact') { editContactForm(null); return; }
+      if (act === 'sync-contacts') { syncServerContacts(); return; }
+      const c = state.contacts.find((x) => x.id === state.contactOpen);
+      if (!c) return;
+      if (act === 'mail-contact') {
+        openCompose('new').then(() => rfTo.add(c.name, c.email));
+      } else if (act === 'edit-contact') {
+        editContactForm(c.id);
+      } else if (act === 'delete-contact') {
+        deleteContactFlow(c.id);
+      }
+      return;
+    }
+
+    // 联系人表单取消（含顶部返回按钮）
+    if (e.target.closest('#cfCancel') || e.target.closest('[data-cfback]')) {
+      const c = state.contacts.find((x) => x.id === state.contactOpen);
+      if (c) renderContactDetail(c);
+      else { renderContactEmpty(); document.body.classList.remove('reading-active'); }
+      return;
+    }
+
+    const act = e.target.closest('[data-act]');
+    if (act) { readingAct(act.dataset.act); return; }
+    const star = e.target.closest('[data-star]');
+    if (star && state.openKey) {
+      const [mb, uidStr] = state.openKey.split(' ');
+      const uid = parseInt(uidStr, 10);
+      const cached = state.messages.find((x) => x.mailbox === mb && x.uid === uid);
+      toggleStar(mb, uid, cached ? cached.flagged : false);
+    }
+  });
+
+  // 联系人表单提交
+  $('#reading').addEventListener('submit', (e) => {
+    if (e.target.closest('#contactForm')) {
+      e.preventDefault();
+      submitContactForm();
+    }
+  });
+
+  /* 写信 */
+  $('#composeClose').addEventListener('click', closeCompose);
+  $('#composeBtn').addEventListener('click', closeDrawer);
+  enableComposeDrag();
+  $('#ccToggle').addEventListener('click', () => {
+    const cc = $('#ccRow').classList.toggle('is-hidden') === false;
+    $('#bccRow').classList.toggle('is-hidden', !cc);
+    if (cc) rfCc.focus();
+  });
+  document.querySelectorAll('.editor-toolbar [data-cmd]').forEach((b) => {
+    b.addEventListener('click', () => {
+      document.execCommand(b.dataset.cmd, false, null);
+      $('#editor').focus();
+    });
+  });
+  $('#attachBtn').addEventListener('click', () => $('#attachInput').click());
+  $('#attachInput').addEventListener('change', (e) => {
+    for (const f of e.target.files) state.composeFiles.push(f);
+    e.target.value = '';
+    renderComposeAtts();
+  });
+  $('#composeAtts').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-rm]');
+    if (b) {
+      state.composeFiles.splice(parseInt(b.dataset.rm, 10), 1);
+      renderComposeAtts();
+    }
+  });
+  $('#sendBtn').addEventListener('click', submitSend);
+  $('#draftBtn').addEventListener('click', submitDraft);
+
+  /* 设置 */
+  $('#settingsClose').addEventListener('click', () => {
+    $('#settingsModal').classList.add('is-hidden');
+    syncActiveTab();
+  });
+  $('#addAnotherBtn').addEventListener('click', () => {
+    $('#settingsModal').classList.add('is-hidden');
+    showWelcome();
+  });
+  $('#settingsBody').addEventListener('click', (e) => {
+    const apply = e.target.closest('#applyDataDir');
+    if (apply) { applyDataDirFlow(apply); return; }
+    const sig = e.target.closest('[data-sig-save]');
+    if (sig) { saveSignatureFlow(parseInt(sig.dataset.sigSave, 10), sig); return; }
+    const b = e.target.closest('[data-remove-id]');
+    if (b) removeAccount(parseInt(b.dataset.removeId, 10), b);
+  });
+
+  /* 弹窗遮罩点击关闭（写信窗口除外，防误触丢内容） */
+  $('#settingsModal').addEventListener('mousedown', (e) => {
+    if (e.target === $('#settingsModal')) {
+      $('#settingsModal').classList.add('is-hidden');
+      syncActiveTab();
+    }
+  });
+
+  /* 全局点击：关闭浮层 */
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('#accountSwitchBtn') && !e.target.closest('#accountMenu')) {
+      $('#accountMenu').classList.add('is-hidden');
+    }
+  });
+
+  /* ESC 关闭 */
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (document.body.classList.contains('drawer-open')) { closeDrawer(); return; }
+      if (!$('#composeModal').classList.contains('is-hidden')) closeCompose();
+      if (!$('#settingsModal').classList.contains('is-hidden')) {
+        $('#settingsModal').classList.add('is-hidden');
+        syncActiveTab();
+      }
+      closePopover();
+    }
+  });
+
+  /* 定时轻量刷新（读本地缓存，后端有后台同步） */
+  setInterval(async () => {
+    if (!state.current || $('#composeModal').classList.contains('is-hidden') === false) return;
+    try {
+      await loadFolders();
+      await loadView(true);
+    } catch (_) { /* 忽略后台刷新错误 */ }
+  }, 4 * 60 * 1000);
+}
+
+/* ---------------- 启动 ---------------- */
+
+(async function boot() {
+  bindEvents();
+  try {
+    window.__presets = await api.get('/api/presets');
+  } catch (_) {
+    window.__presets = [];
+  }
+  // 检查登录会话
+  try {
+    state.user = await api.get('/api/auth/me');
+  } catch (_) {
+    state.user = null;
+  }
+  if (!state.user) {
+    showAuth();
+    return;
+  }
+  await init();
+})();
