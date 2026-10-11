@@ -2,19 +2,31 @@
 package api
 
 import (
+	"bytes"
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/skip2/go-qrcode"
+	"golang.org/x/oauth2"
 
 	"varmail/internal/cryptox"
 	"varmail/internal/mailbox"
+	varmailoauth2 "varmail/internal/oauth2"
 	"varmail/internal/preset"
 	"varmail/internal/store"
 )
@@ -27,14 +39,31 @@ type Server struct {
 	http      *http.Client
 	dataDir   string
 	restartCh chan struct{}
+
+	// notifierEXE 内嵌的 Windows 托盘提醒客户端，供 /download/notifier 下载。
+	notifierEXE []byte
+
+	// notifierVer 记录连接过的提醒客户端中最小的版本号（0 表示未检测到），
+	// 用于页面提示客户端有更新。
+	notifierVer atomic.Int32
+
+	broker      *sseBroker
+	loginTokens *tokenStore
+
+	// oauthTokens 暂存 OAuth2 授权完成的 token，key 为 state。
+	oauthMu     sync.Mutex
+	oauthTokens map[string]*oauth2.Token
 }
 
 // NewServer 创建 API 服务。
-func NewServer(st *store.Store, mgr *mailbox.Manager, c *cryptox.Cipher, dataDir string) *Server {
+func NewServer(st *store.Store, mgr *mailbox.Manager, c *cryptox.Cipher, dataDir string, notifierEXE []byte) *Server {
 	return &Server{
-		st: st, mgr: mgr, cipher: c, dataDir: dataDir,
-		http:      &http.Client{Timeout: 15 * time.Second},
-		restartCh: make(chan struct{}, 1),
+		st: st, mgr: mgr, cipher: c, dataDir: dataDir, notifierEXE: notifierEXE,
+		http:        &http.Client{Timeout: 15 * time.Second},
+		restartCh:   make(chan struct{}, 1),
+		broker:      newSSEBroker(),
+		loginTokens: newTokenStore(),
+		oauthTokens: make(map[string]*oauth2.Token),
 	}
 }
 
@@ -51,10 +80,17 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/auth/logout", s.logout)
 	mux.HandleFunc("GET /api/presets", s.listPresets)
 
+	// 邮件提醒客户端（Basic 认证）
+	mux.HandleFunc("GET /api/notifier/stream", s.notifierStream)
+	mux.HandleFunc("POST /api/notifier/auto-login", s.issueAutoLoginToken)
+	mux.HandleFunc("GET /api/notifier/client-version", s.requireAuth(s.clientVersion))
+
 	// 需登录
 	mux.HandleFunc("GET /api/auth/me", s.requireAuth(s.me))
 	mux.HandleFunc("GET /api/accounts", s.requireAuth(s.listAccounts))
 	mux.HandleFunc("POST /api/accounts", s.requireAuth(s.addAccount))
+	mux.HandleFunc("GET /api/oauth/start", s.requireAuth(s.oauthStart))
+	mux.HandleFunc("GET /api/oauth/status", s.requireAuth(s.oauthStatus))
 	mux.HandleFunc("DELETE /api/accounts/{id}", s.requireAuth(s.deleteAccount))
 	mux.HandleFunc("POST /api/accounts/{id}/sync", s.requireAuth(s.syncAccount))
 	mux.HandleFunc("GET /api/accounts/{id}/folders", s.requireAuth(s.listFolders))
@@ -64,6 +100,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/accounts/{id}/flags", s.requireAuth(s.setFlags))
 	mux.HandleFunc("POST /api/accounts/{id}/read-all", s.requireAuth(s.markAllRead))
 	mux.HandleFunc("POST /api/accounts/{id}/signature", s.requireAuth(s.setSignature))
+	mux.HandleFunc("POST /api/accounts/{id}/naming", s.requireAuth(s.setNaming))
 	mux.HandleFunc("POST /api/accounts/{id}/move", s.requireAuth(s.moveMessages))
 	mux.HandleFunc("POST /api/accounts/{id}/delete", s.requireAuth(s.deleteMessages))
 	mux.HandleFunc("POST /api/accounts/{id}/send", s.requireAuth(s.send))
@@ -249,6 +286,134 @@ func (s *Server) reportEmailConflict(w http.ResponseWriter, r *http.Request, ema
 		"该邮箱已被%s添加。请退出当前账号，用该账号登录；或先在其设置中移除该邮箱", ownerName))
 }
 
+// oauthStart 启动 Device Code Flow，返回用户码和验证地址。
+func (s *Server) oauthStart(w http.ResponseWriter, r *http.Request) {
+	flow, err := varmailoauth2.Start()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+
+	// 生成一个会话 ID 标识本次授权
+	sessionID := fmt.Sprintf("%d", time.Now().UnixNano())
+
+	// 后台轮询 token
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		defer cancel()
+		token, err := flow.Poll(ctx)
+		if err != nil {
+			log.Printf("oauth2 device flow failed: %v", err)
+			return
+		}
+		s.saveOAuthToken(sessionID, token)
+	}()
+
+	// 生成二维码（手机扫码直达授权页）
+	var qrDataURL string
+	if png, err := qrcode.Encode(flow.VerifyURL, qrcode.Medium, 256); err == nil {
+		qrDataURL = "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{
+		"sessionId": sessionID,
+		"userCode":  flow.UserCode,
+		"verifyUrl": flow.VerifyURL,
+		"qrCode":    qrDataURL,
+	})
+}
+
+// oauthStatus 查询某个会话是否已完成授权，完成则创建账号。
+func (s *Server) oauthStatus(w http.ResponseWriter, r *http.Request) {
+	sessionID := r.URL.Query().Get("sessionId")
+	token, ok := s.getOAuthToken(sessionID)
+	if !ok {
+		writeJSON(w, http.StatusOK, map[string]bool{"done": false})
+		return
+	}
+
+	// token 已拿到，创建 Outlook 账号
+	displayName := r.URL.Query().Get("displayName")
+	email := r.URL.Query().Get("email")
+	if email == "" {
+		writeError(w, http.StatusBadRequest, errors.New("缺少 email 参数"))
+		return
+	}
+	if displayName == "" {
+		displayName = strings.Split(email, "@")[0]
+	}
+
+	p := preset.Detect(email)
+	a := &store.Account{
+		UserID:      userFrom(r).ID,
+		DisplayName: displayName,
+		Email:       email,
+		IMAPHost:    p.IMAPHost,
+		IMAPPort:    p.IMAPPort,
+		IMAPSecurity: string(p.IMAPSecurity),
+		SMTPHost:    p.SMTPHost,
+		SMTPPort:    p.SMTPPort,
+		SMTPSecurity: string(p.SMTPSecurity),
+		AuthMethod:  "oauth2",
+		CreatedAt:   time.Now(),
+	}
+
+	accessEnc, err := s.cipher.Encrypt([]byte(token.AccessToken))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	refreshEnc, err := s.cipher.Encrypt([]byte(token.RefreshToken))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	a.OAuthAccess = accessEnc
+	a.OAuthRefresh = refreshEnc
+	a.OAuthExpiry = token.Expiry
+
+	// 先验证连接
+	if err := s.mgr.TestConnection(a); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+
+	if err := s.st.CreateAccount(a); err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			s.reportEmailConflict(w, r, email)
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+
+	// 后台首次同步
+	go func() {
+		defer func() { _ = recover() }()
+		_, _ = s.mgr.SyncAccount(a)
+	}()
+
+	writeJSON(w, http.StatusCreated, a)
+}
+
+// saveOAuthToken 暂存授权完成的 token。
+func (s *Server) saveOAuthToken(state string, token *oauth2.Token) {
+	s.oauthMu.Lock()
+	defer s.oauthMu.Unlock()
+	s.oauthTokens[state] = token
+}
+
+// getOAuthToken 查询并删除暂存的 token（一次性读取）。
+func (s *Server) getOAuthToken(state string) (*oauth2.Token, bool) {
+	s.oauthMu.Lock()
+	defer s.oauthMu.Unlock()
+	token, ok := s.oauthTokens[state]
+	if ok {
+		delete(s.oauthTokens, state)
+	}
+	return token, ok
+}
+
 func (s *Server) deleteAccount(w http.ResponseWriter, r *http.Request) {
 	a := s.accountFromRequest(w, r)
 	if a == nil {
@@ -287,6 +452,76 @@ func (s *Server) setSignature(w http.ResponseWriter, r *http.Request) {
 	}
 	a.Signature = req.Signature
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "signature": req.Signature})
+}
+
+type setNamingReq struct {
+	Remark      string `json:"remark"`
+	DisplayName string `json:"displayName"`
+}
+
+func (s *Server) setNaming(w http.ResponseWriter, r *http.Request) {
+	a := s.accountFromRequest(w, r)
+	if a == nil {
+		return
+	}
+	var req setNamingReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	req.Remark = strings.TrimSpace(req.Remark)
+	req.DisplayName = strings.TrimSpace(req.DisplayName)
+	if len(req.Remark) > 100 {
+		writeError(w, http.StatusBadRequest, errors.New("备注名过长，请控制在 100 字符以内"))
+		return
+	}
+	if len(req.DisplayName) > 100 {
+		writeError(w, http.StatusBadRequest, errors.New("发件人昵称过长，请控制在 100 字符以内"))
+		return
+	}
+	if err := s.st.SetAccountNaming(a.ID, req.Remark, req.DisplayName); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	a.Remark = req.Remark
+	a.DisplayName = req.DisplayName
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "remark": req.Remark, "displayName": req.DisplayName})
+}
+
+// NotifierDownload 返回托盘提醒客户端下载处理器（由 main.go 在根 mux 注册 /download/notifier）。
+func (s *Server) NotifierDownload() http.Handler {
+	return http.HandlerFunc(s.requireAuth(s.downloadNotifier))
+}
+
+// downloadNotifier 提供托盘提醒客户端 exe 下载。
+// 依次在服务端 exe 同目录与数据目录查找 varmail-notifier.exe。
+func (s *Server) downloadNotifier(w http.ResponseWriter, r *http.Request) {
+	var file string
+	if exe, err := os.Executable(); err == nil {
+		p := filepath.Join(filepath.Dir(exe), "varmail-notifier.exe")
+		if _, err := os.Stat(p); err == nil {
+			file = p
+		}
+	}
+	if file == "" {
+		p := filepath.Join(s.dataDir, "varmail-notifier.exe")
+		if _, err := os.Stat(p); err == nil {
+			file = p
+		}
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", `attachment; filename="varmail-notifier.exe"`)
+
+	// 优先磁盘文件（便于替换客户端而无需重编服务端），否则回退内嵌副本。
+	if file != "" {
+		http.ServeFile(w, r, file)
+		return
+	}
+	if len(s.notifierEXE) == 0 {
+		writeError(w, http.StatusNotFound, errors.New("客户端未内嵌，请重新构建服务端"))
+		return
+	}
+	http.ServeContent(w, r, "varmail-notifier.exe", time.Time{}, bytes.NewReader(s.notifierEXE))
 }
 
 func (s *Server) syncAccount(w http.ResponseWriter, r *http.Request) {

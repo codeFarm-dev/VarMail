@@ -4,7 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Varmail 万脉邮箱</title>
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%230e9f8a'/><path d='M7 11l9 7 9-7' stroke='white' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>" />
+  <link rel="icon" type="image/x-icon" href="/static/img/favicon.ico" />
+  <link rel="apple-touch-icon" href="/static/img/icon-256.png" />
   <link rel="stylesheet" href="/static/css/app.css" />
 </head>
 <body>
@@ -149,11 +150,20 @@
         <span class="btn-label">登录并同步邮件</span>
         <span class="spinner is-hidden"></span>
       </button>
+
+      <button type="button" class="btn-secondary btn-block" id="outlookOAuthBtn" style="margin-top:10px;display:none">
+        使用 Microsoft 账户授权登录（Outlook）
+      </button>
     </form>
   </div>
 </div>
 
 <!-- ============ 主界面 ============ -->
+  <div id="updateBar" class="is-hidden" data-latest="">
+    <span>检测到 Windows 邮件提醒客户端有新版本</span>
+    <a href="/download/notifier" download="varmail-notifier.exe">下载新版客户端</a>
+    <button id="updateBarClose" title="本版本不再提示">&times;</button>
+  </div>
 <div id="app" class="app is-hidden">
 
   <!-- 侧边栏 -->
@@ -172,14 +182,6 @@
     </button>
 
     <div class="account-box">
-      <button class="account-current" id="accountSwitchBtn">
-        <span class="avatar" id="currentAvatar"></span>
-        <span class="account-current-meta">
-          <span class="account-current-name" id="currentName"></span>
-          <span class="account-current-mail" id="currentMail"></span>
-        </span>
-        <svg class="caret" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
-      </button>
       <div class="account-menu is-hidden" id="accountMenu"></div>
     </div>
 
@@ -194,6 +196,10 @@
         <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
         设置
       </button>
+      <a class="foot-btn" href="/download/notifier" download="varmail-notifier.exe" title="下载 Windows 邮件提醒客户端（托盘新邮件提醒）">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        下载客户端
+      </a>
     </div>
   </aside>
 
@@ -221,6 +227,9 @@
         <button class="icon-btn" id="editModeBtn" title="管理邮件（批量操作）">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/><line x1="13" x2="21" y1="8" y2="8"/><line x1="13" x2="21" y1="16" y2="16"/></svg>
         </button>
+        <button class="icon-btn" id="readAllBtn" title="全部已读">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m2 13 4 4 8-9"/><path d="m12 17 2 2 8-9"/></svg>
+        </button>
         <button class="icon-btn" id="refreshBtn" title="同步邮件">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
         </button>
@@ -231,11 +240,22 @@
       <label class="check-all"><input type="checkbox" id="checkAll" /> 全选</label>
       <span class="select-count" id="selectCount"></span>
       <div class="select-actions">
-        <button class="mini-btn" data-bulk="read-all">全部已读</button>
-        <button class="mini-btn" data-bulk="read">标为已读</button>
-        <button class="mini-btn" data-bulk="move">移动到</button>
-        <button class="mini-btn mini-danger" data-bulk="delete">删除</button>
-        <button class="mini-btn" id="doneSelectBtn">完成</button>
+        <button type="button" class="bulk-icon" data-bulk="read-all" title="全部已读" aria-label="全部已读">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m2 13 4 4 8-9"/><path d="m12 17 2 2 8-9"/></svg>
+        </button>
+        <button type="button" class="bulk-icon" data-bulk="read" title="标为已读" aria-label="标为已读">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="m9 12.5 2 2 4-4.5"/></svg>
+        </button>
+        <button type="button" class="bulk-icon" data-bulk="move" title="移动到" aria-label="移动到">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
+        </button>
+        <button type="button" class="bulk-icon bulk-danger" data-bulk="delete" title="删除" aria-label="删除">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16"/><path d="M10 11v6M14 11v6"/><path d="M6 7l1 13a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-13"/><path d="M9 7V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2"/></svg>
+        </button>
+        <span class="bulk-sep"></span>
+        <button type="button" class="bulk-icon bulk-done" id="doneSelectBtn" title="完成" aria-label="完成">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 5 5L20 7"/></svg>
+        </button>
       </div>
     </div>
 

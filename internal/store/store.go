@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id       INTEGER NOT NULL DEFAULT 0,
     display_name  TEXT NOT NULL DEFAULT '',
+    remark        TEXT NOT NULL DEFAULT '',
     email         TEXT NOT NULL UNIQUE,
     username      TEXT NOT NULL DEFAULT '',
     imap_host     TEXT NOT NULL,
@@ -148,6 +149,33 @@ CREATE TABLE IF NOT EXISTS app_meta (
 	// 旧库迁移：accounts 表补充 signature 列（每账号独立的邮件签名）
 	if !s.hasColumn("accounts", "signature") {
 		if _, err := s.db.Exec(`ALTER TABLE accounts ADD COLUMN signature TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	// 旧库迁移：accounts 表补充 remark 列（邮箱备注名）
+	if !s.hasColumn("accounts", "remark") {
+		if _, err := s.db.Exec(`ALTER TABLE accounts ADD COLUMN remark TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	// 旧库迁移：accounts 表补充 OAuth2 认证相关列
+	if !s.hasColumn("accounts", "auth_method") {
+		if _, err := s.db.Exec(`ALTER TABLE accounts ADD COLUMN auth_method TEXT NOT NULL DEFAULT 'password'`); err != nil {
+			return err
+		}
+	}
+	if !s.hasColumn("accounts", "oauth_access") {
+		if _, err := s.db.Exec(`ALTER TABLE accounts ADD COLUMN oauth_access BLOB`); err != nil {
+			return err
+		}
+	}
+	if !s.hasColumn("accounts", "oauth_refresh") {
+		if _, err := s.db.Exec(`ALTER TABLE accounts ADD COLUMN oauth_refresh BLOB`); err != nil {
+			return err
+		}
+	}
+	if !s.hasColumn("accounts", "oauth_expiry") {
+		if _, err := s.db.Exec(`ALTER TABLE accounts ADD COLUMN oauth_expiry INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return err
 		}
 	}
@@ -250,11 +278,17 @@ func (s *Store) DeleteSession(token string) error {
 
 // CreateAccount 插入新账号并回填 ID。
 func (s *Store) CreateAccount(a *Account) error {
+	// OAuth2 账号无密码，password_enc 列为 NOT NULL，用空切片占位。
+	passwordEnc := a.PasswordEnc
+	if passwordEnc == nil {
+		passwordEnc = []byte{}
+	}
 	res, err := s.db.Exec(`INSERT INTO accounts
-(user_id, display_name, email, username, imap_host, imap_port, imap_security, smtp_host, smtp_port, smtp_security, password_enc, created_at)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+(user_id, display_name, email, username, imap_host, imap_port, imap_security, smtp_host, smtp_port, smtp_security, password_enc, created_at, auth_method, oauth_access, oauth_refresh, oauth_expiry)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		a.UserID, a.DisplayName, a.Email, a.Username, a.IMAPHost, a.IMAPPort, a.IMAPSecurity,
-		a.SMTPHost, a.SMTPPort, a.SMTPSecurity, a.PasswordEnc, a.CreatedAt.Unix())
+		a.SMTPHost, a.SMTPPort, a.SMTPSecurity, passwordEnc, a.CreatedAt.Unix(),
+		a.AuthMethod, a.OAuthAccess, a.OAuthRefresh, a.OAuthExpiry.Unix())
 	if err != nil {
 		return err
 	}
@@ -268,16 +302,29 @@ func (s *Store) SetSignature(id int64, signature string) error {
 	return err
 }
 
+// SetAccountNaming 更新账号的备注名与发件人昵称。
+func (s *Store) SetAccountNaming(id int64, remark, displayName string) error {
+	_, err := s.db.Exec(`UPDATE accounts SET remark=?, display_name=? WHERE id=?`, remark, displayName, id)
+	return err
+}
+
+// SetOAuthTokens 更新账号的 OAuth2 令牌（加密后存储）。
+func (s *Store) SetOAuthTokens(id int64, accessEnc, refreshEnc []byte, expiry time.Time) error {
+	_, err := s.db.Exec(`UPDATE accounts SET auth_method='oauth2', oauth_access=?, oauth_refresh=?, oauth_expiry=? WHERE id=?`,
+		accessEnc, refreshEnc, expiry.Unix(), id)
+	return err
+}
+
 // ListAccounts 返回指定用户的全部邮箱账号（按添加顺序）。
 func (s *Store) ListAccounts(userID int64) ([]*Account, error) {
-	return s.queryAccounts(`SELECT id, user_id, display_name, email, username, imap_host, imap_port, imap_security,
-smtp_host, smtp_port, smtp_security, signature, password_enc, created_at FROM accounts WHERE user_id=? ORDER BY id`, userID)
+	return s.queryAccounts(`SELECT id, user_id, display_name, remark, email, username, imap_host, imap_port, imap_security,
+smtp_host, smtp_port, smtp_security, signature, password_enc, created_at, auth_method, oauth_access, oauth_refresh, oauth_expiry FROM accounts WHERE user_id=? ORDER BY id`, userID)
 }
 
 // ListAllAccounts 返回全部账号（后台同步等系统任务使用）。
 func (s *Store) ListAllAccounts() ([]*Account, error) {
-	return s.queryAccounts(`SELECT id, user_id, display_name, email, username, imap_host, imap_port, imap_security,
-smtp_host, smtp_port, smtp_security, signature, password_enc, created_at FROM accounts ORDER BY id`)
+	return s.queryAccounts(`SELECT id, user_id, display_name, remark, email, username, imap_host, imap_port, imap_security,
+smtp_host, smtp_port, smtp_security, signature, password_enc, created_at, auth_method, oauth_access, oauth_refresh, oauth_expiry FROM accounts ORDER BY id`)
 }
 
 func (s *Store) queryAccounts(q string, args ...any) ([]*Account, error) {
@@ -290,12 +337,14 @@ func (s *Store) queryAccounts(q string, args ...any) ([]*Account, error) {
 	var out []*Account
 	for rows.Next() {
 		a := &Account{}
-		var ts int64
-		if err := rows.Scan(&a.ID, &a.UserID, &a.DisplayName, &a.Email, &a.Username, &a.IMAPHost, &a.IMAPPort,
-			&a.IMAPSecurity, &a.SMTPHost, &a.SMTPPort, &a.SMTPSecurity, &a.Signature, &a.PasswordEnc, &ts); err != nil {
+		var ts, oauthExpiry int64
+		if err := rows.Scan(&a.ID, &a.UserID, &a.DisplayName, &a.Remark, &a.Email, &a.Username, &a.IMAPHost, &a.IMAPPort,
+			&a.IMAPSecurity, &a.SMTPHost, &a.SMTPPort, &a.SMTPSecurity, &a.Signature, &a.PasswordEnc, &ts,
+			&a.AuthMethod, &a.OAuthAccess, &a.OAuthRefresh, &oauthExpiry); err != nil {
 			return nil, err
 		}
 		a.CreatedAt = time.Unix(ts, 0)
+		a.OAuthExpiry = time.Unix(oauthExpiry, 0)
 		out = append(out, a)
 	}
 	return out, rows.Err()
@@ -304,23 +353,25 @@ func (s *Store) queryAccounts(q string, args ...any) ([]*Account, error) {
 // GetAccount 按 ID 查询账号。
 func (s *Store) GetAccount(id int64) (*Account, error) {
 	a := &Account{}
-	var ts int64
-	err := s.db.QueryRow(`SELECT id, user_id, display_name, email, username, imap_host, imap_port, imap_security,
-smtp_host, smtp_port, smtp_security, signature, password_enc, created_at FROM accounts WHERE id=?`, id).
-		Scan(&a.ID, &a.UserID, &a.DisplayName, &a.Email, &a.Username, &a.IMAPHost, &a.IMAPPort,
-			&a.IMAPSecurity, &a.SMTPHost, &a.SMTPPort, &a.SMTPSecurity, &a.Signature, &a.PasswordEnc, &ts)
+	var ts, oauthExpiry int64
+	err := s.db.QueryRow(`SELECT id, user_id, display_name, remark, email, username, imap_host, imap_port, imap_security,
+smtp_host, smtp_port, smtp_security, signature, password_enc, created_at, auth_method, oauth_access, oauth_refresh, oauth_expiry FROM accounts WHERE id=?`, id).
+		Scan(&a.ID, &a.UserID, &a.DisplayName, &a.Remark, &a.Email, &a.Username, &a.IMAPHost, &a.IMAPPort,
+			&a.IMAPSecurity, &a.SMTPHost, &a.SMTPPort, &a.SMTPSecurity, &a.Signature, &a.PasswordEnc, &ts,
+			&a.AuthMethod, &a.OAuthAccess, &a.OAuthRefresh, &oauthExpiry)
 	if err != nil {
 		return nil, err
 	}
 	a.CreatedAt = time.Unix(ts, 0)
+	a.OAuthExpiry = time.Unix(oauthExpiry, 0)
 	return a, nil
 }
 
 // GetAccountByEmail 按邮箱地址查询账号（用于判断占用方）。
 func (s *Store) GetAccountByEmail(email string) (*Account, error) {
 	rows, err := s.queryAccounts(
-		`SELECT id, user_id, display_name, email, username, imap_host, imap_port, imap_security,
-smtp_host, smtp_port, smtp_security, signature, password_enc, created_at FROM accounts WHERE email=?`, email)
+		`SELECT id, user_id, display_name, remark, email, username, imap_host, imap_port, imap_security,
+smtp_host, smtp_port, smtp_security, signature, password_enc, created_at, auth_method, oauth_access, oauth_refresh, oauth_expiry FROM accounts WHERE email=?`, email)
 	if err != nil {
 		return nil, err
 	}
@@ -564,6 +615,16 @@ func (s *Store) MarkFolderSeen(accountID int64, mailbox string) (int64, error) {
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+// RefreshUnread 依据 messages 表重算 folders 表缓存的未读计数。
+func (s *Store) RefreshUnread(accountID int64, mailbox string) error {
+	_, err := s.db.Exec(
+		`UPDATE folders SET unread=(
+			SELECT COUNT(*) FROM messages WHERE account_id=? AND mailbox=? AND seen=0
+		) WHERE account_id=? AND name=?`,
+		accountID, mailbox, accountID, mailbox)
+	return err
 }
 
 // FlagUpdate 是单封邮件的标记批量更新数据。

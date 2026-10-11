@@ -305,6 +305,31 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
   font-size: 11px; color: var(--faint); font-weight: 600;
   padding: 12px 10px 5px; letter-spacing: .6px;
 }
+
+/* 侧栏：账号块（并排显示多邮箱） */
+.acc-block { margin-bottom: 6px; border-radius: 10px; }
+.acc-block.is-current { background: #f4f9f8; }
+.acc-head {
+  width: 100%; display: flex; align-items: center; gap: 9px;
+  padding: 8px 8px;
+  border: none; background: none; cursor: pointer;
+  border-radius: 8px; text-align: left;
+  font-size: 13px;
+}
+.acc-head:hover { background: #eef4f7; }
+.acc-block.is-current .acc-head:hover { background: #e7f2ef; }
+.acc-head-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.acc-head-name {
+  font-weight: 600; font-size: 13.5px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.acc-head-mail {
+  font-size: 11px; color: var(--faint);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.acc-caret { color: var(--faint); flex: none; transition: transform .18s; }
+.acc-caret.is-collapsed { transform: rotate(-90deg); }
+.acc-folders { padding: 2px 0 4px 12px; }
 .folder-item {
   width: 100%;
   display: flex; align-items: center; gap: 9px;
@@ -340,6 +365,7 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
   display: flex; align-items: center; gap: 9px;
   padding: 9px 10px;
   border-radius: 8px; font-size: 13.5px; color: var(--ink-2);
+  text-decoration: none;
 }
 .foot-btn:hover { background: #f3f7f8; }
 
@@ -365,10 +391,10 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
 }
 .list-count { font-size: 12px; color: var(--faint); }
 
-.list-tools { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.list-tools { margin-left: auto; display: flex; align-items: center; gap: 8px; min-width: 0; }
 .search-box {
   display: flex; align-items: center; gap: 6px;
-  height: 32px; width: 150px;
+  height: 32px; width: 150px; min-width: 0;
   background: #fff;
   border: 1.5px solid var(--border);
   border-radius: 8px;
@@ -379,9 +405,10 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
 .search-box:focus-within { border-color: var(--brand); width: 175px; }
 .search-box input {
   border: none; outline: none; background: none;
-  width: 100%; font-size: 13px;
+  width: 100%; min-width: 0; font-size: 13px;
 }
 .icon-btn {
+  flex: none;
   width: 32px; height: 32px;
   display: inline-flex; align-items: center; justify-content: center;
   border-radius: 8px; color: var(--ink-2);
@@ -400,7 +427,23 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
 }
 .check-all { display: flex; align-items: center; gap: 6px; color: var(--ink-2); white-space: nowrap; }
 .select-count { color: var(--muted); font-size: 12.5px; }
-.select-actions { margin-left: auto; display: flex; gap: 7px; }
+.select-actions { margin-left: auto; display: flex; align-items: center; gap: 3px; }
+
+/* 批量操作：图标按钮（文字提示靠 title/aria-label 悬停显示） */
+.bulk-icon {
+  width: 31px; height: 31px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid transparent; border-radius: 8px;
+  background: transparent; color: var(--ink-2);
+  cursor: pointer; transition: background .15s, border-color .15s, color .15s;
+}
+.bulk-icon:hover { background: #fff; border-color: var(--border-strong); color: var(--brand-active); }
+.bulk-icon:active { transform: scale(.94); }
+.bulk-icon.bulk-danger:hover { border-color: var(--danger-tint); color: var(--danger); }
+.bulk-icon.bulk-done { color: var(--brand); }
+.bulk-icon.bulk-done:hover { color: var(--brand-active); }
+.bulk-sep { width: 1px; height: 17px; background: var(--border-strong); margin: 0 5px; opacity: .7; }
+
 .mini-btn {
   padding: 5px 11px; border-radius: 7px;
   background: #fff; border: 1px solid var(--border-strong);
@@ -457,6 +500,7 @@ body.select-mode .mi-check { display: flex; }
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .mi-box { font-size: 11px; color: var(--brand); background: var(--brand-tint); border-radius: 5px; padding: 0 6px; flex: none; }
+.mi-acc { font-size: 11px; color: var(--faint); background: var(--fill); border-radius: 5px; padding: 0 6px; flex: none; max-width: 45%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mi-attach-ic { color: var(--faint); flex: none; display: inline-flex; }
 
 .mi-star {
@@ -690,7 +734,7 @@ body.select-mode .mi-check { display: flex; }
 
 /* 设置窗口 */
 .settings-window {
-  width: 560px; max-width: 100%;
+  width: 680px; max-width: 100%;
   max-height: calc(100vh - 48px);
   background: #fff; border-radius: 14px;
   display: flex; flex-direction: column;
@@ -702,7 +746,31 @@ body.select-mode .mi-check { display: flex; }
   padding: 16px 20px; font-size: 15.5px; font-weight: 700;
   border-bottom: 1px solid var(--border);
 }
-.settings-body { padding: 8px 12px; overflow-y: auto; }
+.settings-body { padding: 0; overflow: hidden; display: flex; flex: 1; min-height: 0; }
+
+/* 设置：左导航 + 右内容 */
+.s-layout { display: flex; flex: 1; min-height: 320px; width: 100%; }
+.s-nav {
+  width: 190px; flex: none;
+  border-right: 1px solid var(--border);
+  padding: 10px 8px; overflow-y: auto;
+  background: #fafcfd;
+}
+.s-nav-item {
+  display: flex; align-items: center; gap: 9px;
+  width: 100%; text-align: left;
+  padding: 8px 9px; margin-bottom: 2px;
+  border: none; border-radius: 8px;
+  background: none; cursor: pointer;
+  font-size: 13px; color: var(--ink-2);
+}
+.s-nav-item:hover { background: #eef4f7; }
+.s-nav-item.is-active { background: var(--brand-tint); color: var(--brand-active); font-weight: 600; }
+.s-nav-meta { min-width: 0; display: flex; flex-direction: column; }
+.s-nav-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.s-nav-mail { font-size: 11px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.s-nav-ico { font-size: 17px; width: 32px; text-align: center; flex: none; }
+.s-panel { flex: 1; min-width: 0; overflow-y: auto; padding: 8px 12px; }
 
 .s-account {
   display: flex; flex-direction: column;
@@ -1079,7 +1147,8 @@ body.select-mode .mail-item { cursor: default; }
   .list-header { flex-wrap: wrap; gap: 8px; padding: 10px 12px; }
   .list-heading { margin-right: auto; }
   .list-tools { flex: 1 1 100%; order: 3; }
-  .search-box { flex: 1 1 auto; min-width: 0; }
+  .search-box { flex: 1 1 auto; width: auto; min-width: 0; }
+  .search-box:focus-within { width: auto; }
   #newContactBtn { display: none; }
   body.contacts-mode #newContactBtn { display: inline-flex; }
 
@@ -1124,9 +1193,48 @@ body.select-mode .mail-item { cursor: default; }
     border-radius: 0;
   }
 
+  /* 设置导航：左栏 → 顶部横向 tab */
+  .s-layout { flex-direction: column; }
+  .s-nav {
+    width: 100%; flex: none;
+    display: flex; gap: 4px;
+    border-right: none; border-bottom: 1px solid var(--border);
+    padding: 8px; overflow-x: auto; overflow-y: hidden;
+  }
+  .s-nav-item { width: auto; flex: none; margin-bottom: 0; white-space: nowrap; }
+  .s-nav-mail { display: none; }
+  .s-panel { padding: 10px 12px; }
+
   /* 阅读工具栏可横向滚动，避免按钮挤压 */
   .reading-toolbar { overflow-x: auto; }
   .reading-toolbar .tool-btn { flex: none; white-space: nowrap; }
 }
+
+/* ===================================================================
+   客户端更新提示条
+   =================================================================== */
+
+#updateBar {
+  position: fixed; top: 0; left: 0; right: 0; z-index: 300;
+  display: flex; align-items: center; justify-content: center; gap: 12px;
+  background: var(--brand-tint-2);
+  border-bottom: 1px solid var(--brand-tint);
+  color: var(--brand-active);
+  font-size: 13px;
+  padding: 7px 44px 7px 16px;
+}
+#updateBar a {
+  font-weight: 600; color: var(--brand-active);
+  text-decoration: underline; text-underline-offset: 2px;
+  white-space: nowrap;
+}
+#updateBar a:hover { color: var(--brand); }
+#updateBarClose {
+  position: absolute; right: 12px; top: 50%; transform: translateY(-50%);
+  color: var(--muted); font-size: 18px; line-height: 1;
+  padding: 2px 6px;
+}
+#updateBarClose:hover { color: var(--ink); }
+
 
 

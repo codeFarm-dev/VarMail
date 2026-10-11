@@ -2,12 +2,19 @@
 varmail.exe
 varmail
 *.exe
+# 例外：内嵌到服务端二进制的客户端资源（go:embed 构建输入，必须入库）
+!assets/varmail-notifier.exe
 
 # 运行时数据 / 引导配置
 varmail.conf
 varmail.log
 data/
 test-data-dir/
+
+# 发布产物与临时诊断目录
+dist/
+Varmail-*.zip
+tmp_*/
 
 # 本地数据库与密钥
 *.db

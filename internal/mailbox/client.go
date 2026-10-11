@@ -4,6 +4,7 @@ package mailbox
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -17,7 +18,11 @@ import (
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
 	"github.com/emersion/go-message/charset"
+	"golang.org/x/oauth2"
+
 	"varmail/internal/cryptox"
+	xoauth2 "varmail/internal/mailbox/sasl"
+	varmailoauth2 "varmail/internal/oauth2"
 	"varmail/internal/preset"
 	"varmail/internal/store"
 )
@@ -29,11 +34,43 @@ type Manager struct {
 
 	mu      sync.Mutex
 	entries map[int64]*connEntry
+
+	// OnNewMail 在增量同步发现新邮件时触发（由上层注入，可为 nil）。
+	// 仅在常规增量同步（非首次/非异常回退）时、针对未读邮件触发。
+	OnNewMail func(NewMailEvent)
+}
+
+// NewMailEvent 描述一封新到邮件，用于实时提醒。
+type NewMailEvent struct {
+	UserID    int64
+	AccountID int64
+	Folder    string
+	UID       uint32
+	FromName  string
+	FromAddr  string
+	Subject   string
 }
 
 // NewManager 创建 Manager。
 func NewManager(st *store.Store, c *cryptox.Cipher) *Manager {
 	return &Manager{store: st, cipher: c, entries: map[int64]*connEntry{}}
+}
+
+// emitNewMail 安全地触发新邮件回调。
+func (m *Manager) emitNewMail(a *store.Account, folder string, msg *store.Message) {
+	if m.OnNewMail == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	m.OnNewMail(NewMailEvent{
+		UserID:    a.UserID,
+		AccountID: a.ID,
+		Folder:    folder,
+		UID:       msg.UID,
+		FromName:  msg.FromName,
+		FromAddr:  msg.FromAddr,
+		Subject:   msg.Subject,
+	})
 }
 
 // connEntry 是单账号的持久化 IMAP 连接（串行使用）。
@@ -61,6 +98,61 @@ func (m *Manager) password(a *store.Account) (string, error) {
 	return string(pw), nil
 }
 
+// credential 返回用于登录的凭据：密码账号为密码，OAuth2 账号为有效 access token。
+func (m *Manager) credential(a *store.Account) (string, error) {
+	if a.AuthMethod == "oauth2" {
+		return m.ensureOAuthToken(a)
+	}
+	return m.password(a)
+}
+
+// ensureOAuthToken 返回有效的 access token，过期则用 refresh token 刷新并回存。
+func (m *Manager) ensureOAuthToken(a *store.Account) (string, error) {
+	if time.Now().Before(a.OAuthExpiry.Add(-1 * time.Minute)) {
+		// 未过期，直接解密返回
+		access, err := m.cipher.Decrypt(a.OAuthAccess)
+		if err != nil {
+			return "", err
+		}
+		return string(access), nil
+	}
+
+	// 已过期或即将过期，刷新
+	refresh, err := m.cipher.Decrypt(a.OAuthRefresh)
+	if err != nil {
+		return "", fmt.Errorf("解密 refresh token 失败：%w", err)
+	}
+
+	conf := &oauth2.Config{
+		ClientID: varmailoauth2.ClientID,
+		Scopes:   strings.Split(varmailoauth2.Scopes, " "),
+		Endpoint: oauth2.Endpoint{
+			AuthURL:  "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+			TokenURL: varmailoauth2.TokenURL(),
+		},
+	}
+	src := conf.TokenSource(context.Background(), &oauth2.Token{
+		RefreshToken: string(refresh),
+	})
+	newTok, err := src.Token()
+	if err != nil {
+		return "", fmt.Errorf("刷新 token 失败：%w", err)
+	}
+
+	// 回存新 token
+	accessEnc, _ := m.cipher.Encrypt([]byte(newTok.AccessToken))
+	refreshEnc, _ := m.cipher.Encrypt([]byte(newTok.RefreshToken))
+	if err := m.store.SetOAuthTokens(a.ID, accessEnc, refreshEnc, newTok.Expiry); err != nil {
+		return "", fmt.Errorf("保存新 token 失败：%w", err)
+	}
+	// 更新内存对象
+	a.OAuthAccess = accessEnc
+	a.OAuthRefresh = refreshEnc
+	a.OAuthExpiry = newTok.Expiry
+
+	return newTok.AccessToken, nil
+}
+
 // withClient 在账号的持久连接上执行操作；出错时自动重连并重试一次。
 func (m *Manager) withClient(a *store.Account, fn func(c *imapclient.Client) error) error {
 	e := m.getEntry(a.ID)
@@ -68,11 +160,11 @@ func (m *Manager) withClient(a *store.Account, fn func(c *imapclient.Client) err
 	defer e.mu.Unlock()
 
 	if e.c == nil {
-		pw, err := m.password(a)
+		cred, err := m.credential(a)
 		if err != nil {
 			return err
 		}
-		if err := e.connect(a, pw); err != nil {
+		if err := e.connect(a, cred); err != nil {
 			return err
 		}
 	}
@@ -82,11 +174,11 @@ func (m *Manager) withClient(a *store.Account, fn func(c *imapclient.Client) err
 			e.c.Close()
 		}
 		e.c = nil
-		pw, pwErr := m.password(a)
-		if pwErr != nil {
-			return pwErr
+		cred, credErr := m.credential(a)
+		if credErr != nil {
+			return credErr
 		}
-		if err := e.connect(a, pw); err != nil {
+		if err := e.connect(a, cred); err != nil {
 			return err
 		}
 		return fn(e.c)
@@ -122,9 +214,18 @@ func (e *connEntry) connect(a *store.Account, password string) error {
 	if username == "" {
 		username = a.Email
 	}
-	if err := c.Login(username, password).Wait(); err != nil {
-		c.Close()
-		return fmt.Errorf("登录失败，请检查邮箱地址与授权码/密码：%w", err)
+
+	if a.AuthMethod == "oauth2" {
+		// password 参数在 OAuth2 下承载 access token
+		if err := c.Authenticate(&xoauth2.Xoauth2Client{Username: username, Token: password}); err != nil {
+			c.Close()
+			return fmt.Errorf("OAuth2 登录失败：%w", err)
+		}
+	} else {
+		if err := c.Login(username, password).Wait(); err != nil {
+			c.Close()
+			return fmt.Errorf("登录失败，请检查邮箱地址与授权码/密码：%w", err)
+		}
 	}
 	e.c = c
 	return nil
@@ -132,12 +233,12 @@ func (e *connEntry) connect(a *store.Account, password string) error {
 
 // TestConnection 测试账号的 IMAP 连接参数是否可用（用于添加账号时校验）。
 func (m *Manager) TestConnection(a *store.Account) error {
-	pw, err := m.password(a)
+	cred, err := m.credential(a)
 	if err != nil {
 		return err
 	}
 	e := &connEntry{}
-	if err := e.connect(a, pw); err != nil {
+	if err := e.connect(a, cred); err != nil {
 		return err
 	}
 	defer e.c.Close()
@@ -274,6 +375,7 @@ func (m *Manager) syncFolder(c *imapclient.Client, a *store.Account, rawName str
 	highest := uint32(st.UIDNext - 1)
 
 	fullStart := uint32(1)
+	incremental := false
 	switch {
 	case f.LastUID == 0:
 		fullStart = maxU32(1, highest-fullFetchCount+1)
@@ -295,6 +397,7 @@ func (m *Manager) syncFolder(c *imapclient.Client, a *store.Account, rawName str
 		fullStart = maxU32(1, highest-fullFetchCount+1)
 	default:
 		fullStart = f.LastUID + 1
+		incremental = true
 	}
 
 	if fullStart <= highest {
@@ -309,6 +412,16 @@ func (m *Manager) syncFolder(c *imapclient.Client, a *store.Account, rawName str
 			res.Errors = append(res.Errors, rawName+": 联系人采集失败")
 		}
 		res.Fetched += len(msgs)
+
+		// 常规增量同步：对收件箱的未读新邮件触发提醒事件。
+		if incremental && strings.EqualFold(rawName, "INBOX") {
+			for _, msg := range msgs {
+				if msg.Seen {
+					continue
+				}
+				m.emitNewMail(a, rawName, msg)
+			}
+		}
 	}
 
 	// 已缓存邮件的标记（已读/星标）全量对齐，兼容在其他客户端的改动
@@ -643,6 +756,9 @@ func (m *Manager) SetMessageFlags(a *store.Account, mailboxName string, uids []u
 	for _, u := range uids {
 		_ = m.store.SetFlag(a.ID, mailboxName, u, field, newValue)
 	}
+	if field == "seen" {
+		_ = m.store.RefreshUnread(a.ID, mailboxName)
+	}
 	return nil
 }
 
@@ -682,6 +798,9 @@ func (m *Manager) MarkAllRead(a *store.Account, mailboxName string) (int, error)
 		if _, err := m.store.MarkFolderSeen(a.ID, mailboxName); err != nil {
 			return len(uids), err
 		}
+	}
+	if err := m.store.RefreshUnread(a.ID, mailboxName); err != nil {
+		return len(uids), err
 	}
 	return len(uids), nil
 }

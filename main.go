@@ -23,6 +23,9 @@ import (
 //go:embed web
 var webFS embed.FS
 
+//go:embed assets/varmail-notifier.exe
+var notifierEXE []byte
+
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
 	log.SetPrefix("[Varmail] ")
@@ -51,11 +54,20 @@ func main() {
 	mgr := mailbox.NewManager(st, cipher)
 	defer mgr.CloseAll()
 
-	apiServer := api.NewServer(st, mgr, cipher, dataDir)
+	apiServer := api.NewServer(st, mgr, cipher, dataDir, notifierEXE)
 	restartCh := apiServer.RegisterRestart()
+
+	// 增量同步发现新邮件时推送给已连接的提醒客户端。
+	mgr.OnNewMail = apiServer.PublishNewMail
 
 	mux := http.NewServeMux()
 	mux.Handle("/api/", apiServer.Routes())
+
+	// 提醒客户端点击通知后：一次性令牌自动登录
+	mux.HandleFunc("GET /auto-login", apiServer.AutoLogin)
+
+	// 托盘提醒客户端下载
+	mux.Handle("GET /download/notifier", apiServer.NotifierDownload())
 
 	// 静态资源（/static/...）
 	staticFS, err := fs.Sub(webFS, "web/static")

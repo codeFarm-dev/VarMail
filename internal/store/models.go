@@ -15,7 +15,8 @@ type User struct {
 type Account struct {
 	ID           int64     `json:"id"`
 	UserID       int64     `json:"-"`
-	DisplayName  string    `json:"displayName"`
+	DisplayName  string    `json:"displayName"` // 发件人昵称：发邮件时 From 显示名
+	Remark       string    `json:"remark"`      // 邮箱备注名：仅本地界面显示，优先于邮箱地址
 	Email        string    `json:"email"`
 	Username     string    `json:"username"`
 	IMAPHost     string    `json:"imapHost"`
@@ -26,6 +27,11 @@ type Account struct {
 	SMTPSecurity string    `json:"smtpSecurity"`
 	Signature    string    `json:"signature"`
 	PasswordEnc  []byte    `json:"-"`
+	// AuthMethod 为 "password"（密码/授权码）或 "oauth2"（XOAUTH2，仅 Outlook 等支持）。
+	AuthMethod   string    `json:"authMethod"`
+	OAuthAccess  []byte    `json:"-"` // 加密的 access token
+	OAuthRefresh []byte    `json:"-"` // 加密的 refresh token
+	OAuthExpiry  time.Time `json:"-"`
 	CreatedAt    time.Time `json:"createdAt"`
 }
 

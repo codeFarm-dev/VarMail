@@ -5,11 +5,25 @@
 
 /* ---------------- 全局状态 ---------------- */
 
+// 侧栏账号折叠状态持久化（localStorage）
+function loadCollapsedAccs() {
+  try {
+    return new Set(JSON.parse(localStorage.getItem('varmail_collapsed_accs') || '[]'));
+  } catch (_) { return new Set(); }
+}
+function saveCollapsedAccs() {
+  try {
+    localStorage.setItem('varmail_collapsed_accs', JSON.stringify([...state.collapsedAccs]));
+  } catch (_) { /* 忽略 */ }
+}
+
 const state = {
   user: null,               // 当前登录的 Varmail 账号
   accounts: [],
   current: null,            // 当前账号
-  folders: [],
+  folders: [],              // 当前账号的文件夹（便捷引用）
+  foldersMap: {},           // 所有账号的文件夹 { accountId: [...] }
+  collapsedAccs: loadCollapsedAccs(), // 侧栏中折叠的账号 id
   view: { type: 'folder', mailbox: 'INBOX' }, // folder | starred | search
   messages: [],
   offset: 0,
@@ -250,25 +264,9 @@ async function enterApp(accountID) {
   state.current = acc;
   $('#welcome').classList.add('is-hidden');
   $('#app').classList.remove('is-hidden');
-  renderCurrentAccount();
-  await loadFolders();
+  await loadAllFolders();
   await switchView({ type: 'folder', mailbox: 'INBOX' });
   document.body.classList.remove('reading-active');
-}
-
-function renderCurrentAccount() {
-  const a = state.current;
-  const s = a.displayName || a.email;
-  const ch = (s || '?').trim().charAt(0).toUpperCase() || '?';
-  const c = colorOf(s || '?');
-  const av = $('#currentAvatar');
-  av.textContent = ch;
-  av.style.background = c.bg;
-  av.style.color = c.fg;
-  $('#currentName').textContent = a.displayName;
-  $('#currentMail').textContent = a.email;
-  $('#accountSwitchBtn').setAttribute('aria-label',
-    (a.displayName ? a.displayName + ' ' : '') + a.email + '，切换账号');
 }
 
 /* =====================================================================
@@ -308,8 +306,77 @@ function detectHint(emailAddr) {
     extra = '<br><b>请使用「客户端授权码」而非常用登录密码</b>：先在邮箱网页设置中开启 IMAP/SMTP 服务，生成授权码后填到上方密码框。';
   } else if (domain === 'gmail.com') {
     extra = '<br>Gmail 需开启两步验证并使用「应用专用密码」。';
+  } else if (domain === 'outlook.com' || domain === 'hotmail.com' || domain === 'live.com' || domain === 'msn.com') {
+    extra = '<br><b>Outlook 已禁用密码登录</b>，请使用下方「Microsoft 账户授权登录」按钮。';
   }
   return { name: p.name, text: '已识别为：<b>' + esc(p.name) + '</b>，服务器参数将自动填写。' + extra };
+}
+
+/* Outlook OAuth2 授权登录（Device Code Flow） */
+async function startOutlookOAuth() {
+  const email = $('#fEmail').value.trim();
+  if (!email.includes('@')) {
+    const errBox = $('#addError');
+    errBox.textContent = '请先填写有效的 Outlook 邮箱地址';
+    errBox.classList.remove('is-hidden');
+    return;
+  }
+  const displayName = $('#fName').value.trim() || email.split('@')[0];
+
+  setAddLoading(true);
+  try {
+    const { sessionId, userCode, verifyUrl, qrCode } = await api.get('/api/oauth/start');
+
+	    // 显示设备码和二维码，提示用户用手机扫码完成授权
+	    const errBox = $('#addError');
+	    errBox.innerHTML = `
+	      <div style="text-align:left;padding:16px;background:#f0f7ff;border-radius:8px">
+	        <div style="display:flex;gap:16px;align-items:flex-start">
+	          <div style="flex:1">
+	            <b style="font-size:15px">请用手机完成授权：</b><br><br>
+	            1. <b>手机扫码</b>右侧二维码，或访问 <a href="${verifyUrl}" target="_blank">${verifyUrl}</a><br>
+	            2. 输入设备码：<b style="font-size:20px;letter-spacing:3px;color:#0078d4">${userCode}</b><br>
+	            3. 登录您的 Microsoft 账号并同意授权<br><br>
+	            <span style="color:#666;font-size:13px">授权完成后此页面将自动继续…</span>
+	          </div>
+	          ${qrCode ? `<img src="${qrCode}" style="width:128px;height:128px;border:1px solid #ddd;border-radius:4px" alt="授权二维码">` : ''}
+	        </div>
+	      </div>`;
+	    errBox.classList.remove('is-hidden');
+
+    // 轮询授权结果
+    const timer = setInterval(async () => {
+      try {
+        const q = new URLSearchParams({ sessionId, email, displayName });
+        const acc = await api.get('/api/oauth/status?' + q);
+        if (acc && acc.id) {
+          clearInterval(timer);
+          state.accounts.push(acc);
+          await enterApp(acc.id);
+          toast('Outlook 账号添加成功，正在后台同步邮件', 'success');
+          setAddLoading(false);
+        }
+      } catch (e) {
+        if (e.status !== 200) {
+          clearInterval(timer);
+          setAddLoading(false);
+          errBox.textContent = e.message;
+          errBox.classList.remove('is-hidden');
+        }
+      }
+    }, 3000);
+
+    // 15 分钟超时
+    setTimeout(() => {
+      clearInterval(timer);
+      setAddLoading(false);
+    }, 15 * 60 * 1000);
+  } catch (e) {
+    const errBox = $('#addError');
+    errBox.textContent = e.message;
+    errBox.classList.remove('is-hidden');
+    setAddLoading(false);
+  }
 }
 
 async function submitAddAccount(ev) {
@@ -337,6 +404,14 @@ async function submitAddAccount(ev) {
     smtpSecurity: $('#fSmtpSec').value,
   };
 
+  // Outlook 走 OAuth2，不走密码提交
+  const domain = email.split('@')[1].toLowerCase();
+  if (['outlook.com', 'hotmail.com', 'live.com', 'msn.com'].includes(domain)) {
+    errBox.textContent = 'Outlook 已禁用密码登录，请使用下方「Microsoft 账户授权登录」按钮。';
+    errBox.classList.remove('is-hidden');
+    return;
+  }
+
   setAddLoading(true);
   try {
     const acc = await api.post('/api/accounts', body);
@@ -354,8 +429,28 @@ async function submitAddAccount(ev) {
    文件夹
    ===================================================================== */
 
+// loadFolders 刷新当前账号文件夹（并保持 foldersMap 同步）
 async function loadFolders() {
-  state.folders = await api.get('/api/accounts/' + state.current.id + '/folders');
+  if (!state.current) return;
+  const list = await api.get('/api/accounts/' + state.current.id + '/folders');
+  state.folders = list;
+  state.foldersMap[state.current.id] = list;
+  renderFolders();
+}
+
+// loadAllFolders 加载所有账号文件夹（侧栏并排显示用）
+async function loadAllFolders() {
+  const pairs = await Promise.all(state.accounts.map(async (a) => {
+    try {
+      const list = await api.get('/api/accounts/' + a.id + '/folders');
+      return [a.id, list];
+    } catch (_) {
+      return [a.id, []];
+    }
+  }));
+  state.foldersMap = {};
+  for (const [id, list] of pairs) state.foldersMap[id] = list;
+  if (state.current) state.folders = state.foldersMap[state.current.id] || [];
   renderFolders();
 }
 
@@ -373,15 +468,20 @@ function folderIcon(special) {
   return ICON[special] || ICON.folder;
 }
 
-function isActiveFolder(name) {
-  return state.view.type === 'folder' && state.view.mailbox === name;
+function isActiveFolder(accId, name) {
+  return state.view.type === 'folder' && state.view.mailbox === name &&
+    state.current && state.current.id === accId;
 }
 
-function folderItemHTML(f) {
+function isActiveStarred(accId) {
+  return state.view.type === 'starred' && state.current && state.current.id === accId;
+}
+
+function folderItemHTML(accId, f) {
   const badge = f.unread > 0
     ? `<span class="fi-badge">${f.unread > 999 ? '999+' : f.unread}</span>`
     : (f.total > 0 ? '<span class="fi-badge is-muted">' + f.total + '</span>' : '');
-  return `<button class="folder-item ${isActiveFolder(f.name) ? 'is-active' : ''}" data-folder="${esc(f.name)}">
+  return `<button class="folder-item ${isActiveFolder(accId, f.name) ? 'is-active' : ''}" data-acc="${accId}" data-folder="${esc(f.name)}">
     ${folderIcon(f.special)}
     <span class="fi-name">${esc(f.displayName)}</span>
     ${badge}
@@ -392,40 +492,59 @@ function renderFolders() {
   const nav = $('#folderNav');
   nav.innerHTML = '';
 
-  const usable = state.folders.filter((f) => !/(^|\s)\\NoSelect(\s|$)/i.test(f.attrs));
-  const inbox = usable.find((f) => f.special === 'inbox') ||
-    usable.find((f) => f.name.toUpperCase() === 'INBOX');
+  for (const a of state.accounts) {
+    const folders = state.foldersMap[a.id] || [];
+    const collapsed = state.collapsedAccs.has(a.id);
+    const isCurrent = state.current && state.current.id === a.id;
 
-  // 第一组：常用
-  const g1 = el('div', null);
-  g1.innerHTML = '<div class="folder-group-label">常用</div>';
-  g1.insertAdjacentHTML('beforeend',
-    `<button class="folder-item ${state.view.type === 'folder' && inbox && isActiveFolder(inbox.name) ? 'is-active' : ''}" data-folder="${inbox ? esc(inbox.name) : 'INBOX'}">
-      ${ICON.inbox}<span class="fi-name">收件箱</span>
-      ${inbox && inbox.unread > 0 ? '<span class="fi-badge">' + inbox.unread + '</span>' : ''}
-    </button>`);
-  g1.insertAdjacentHTML('beforeend',
-    `<button class="folder-item ${state.view.type === 'starred' ? 'is-active' : ''}" data-starred="1">
-      ${ICON.star}<span class="fi-name">星标邮件</span>
-    </button>`);
-  nav.appendChild(g1);
+    const block = el('div', 'acc-block' + (isCurrent ? ' is-current' : ''));
 
-  // 第二组：全部文件夹
-  const shown = new Set();
-  if (inbox) shown.add(inbox.name);
-  const order = { drafts: 0, sent: 1, junk: 2, trash: 3 };
-  const rest = usable
-    .filter((f) => !shown.has(f.name))
-    .sort((a, b) => {
-      const oa = order[a.special] ?? 9, ob = order[b.special] ?? 9;
-      return oa !== ob ? oa - ob : String(a.displayName).localeCompare(String(b.displayName), 'zh-CN');
-    });
+    // 账号头（点击折叠/展开）
+    const totalUnread = folders.reduce((n, f) => n + (f.unread || 0), 0);
+    block.innerHTML =
+      `<button class="acc-head" data-acc-head="${a.id}" type="button">
+        ${avatarHTML(a.remark || a.email, 'av-sm')}
+        <span class="acc-head-meta">
+          <span class="acc-head-name">${esc(a.remark || a.email)}</span>
+          ${a.remark ? `<span class="acc-head-mail">${esc(a.email)}</span>` : ''}
+        </span>
+        ${totalUnread > 0 ? `<span class="fi-badge">${totalUnread > 999 ? '999+' : totalUnread}</span>` : ''}
+        <svg class="acc-caret ${collapsed ? 'is-collapsed' : ''}" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+      </button>`;
 
-  if (rest.length) {
-    const g2 = el('div', null);
-    g2.innerHTML = '<div class="folder-group-label">文件夹</div>';
-    for (const f of rest) g2.insertAdjacentHTML('beforeend', folderItemHTML(f));
-    nav.appendChild(g2);
+    if (!collapsed) {
+      const list = el('div', 'acc-folders');
+      const usable = folders.filter((f) => !/(^|\s)\\NoSelect(\s|$)/i.test(f.attrs));
+      const inbox = usable.find((f) => f.special === 'inbox') ||
+        usable.find((f) => f.name.toUpperCase() === 'INBOX');
+
+      // 收件箱 + 星标
+      list.insertAdjacentHTML('beforeend',
+        `<button class="folder-item ${inbox && isActiveFolder(a.id, inbox.name) ? 'is-active' : ''}" data-acc="${a.id}" data-folder="${inbox ? esc(inbox.name) : 'INBOX'}">
+          ${ICON.inbox}<span class="fi-name">收件箱</span>
+          ${inbox && inbox.unread > 0 ? '<span class="fi-badge">' + (inbox.unread > 999 ? '999+' : inbox.unread) + '</span>' : ''}
+        </button>`);
+      list.insertAdjacentHTML('beforeend',
+        `<button class="folder-item ${isActiveStarred(a.id) ? 'is-active' : ''}" data-acc="${a.id}" data-starred="1">
+          ${ICON.star}<span class="fi-name">星标邮件</span>
+        </button>`);
+
+      // 其余文件夹
+      const shown = new Set();
+      if (inbox) shown.add(inbox.name);
+      const order = { drafts: 0, sent: 1, junk: 2, trash: 3 };
+      const rest = usable
+        .filter((f) => !shown.has(f.name))
+        .sort((x, y) => {
+          const ox = order[x.special] ?? 9, oy = order[y.special] ?? 9;
+          return ox !== oy ? ox - oy : String(x.displayName).localeCompare(String(y.displayName), 'zh-CN');
+        });
+      for (const f of rest) list.insertAdjacentHTML('beforeend', folderItemHTML(a.id, f));
+
+      block.appendChild(list);
+    }
+
+    nav.appendChild(block);
   }
 }
 
@@ -461,6 +580,9 @@ function updateListHeading() {
     if (f) $('#listTitle').textContent = f.displayName;
     else $('#listTitle').textContent = v.mailbox.toUpperCase() === 'INBOX' ? '收件箱' : v.mailbox;
   }
+  // 「全部已读」仅文件夹视图可用
+  const ra = $('#readAllBtn');
+  if (ra) ra.style.display = v.type === 'folder' ? '' : 'none';
 }
 
 function viewURL(reset) {
@@ -511,6 +633,8 @@ function mailItemHTML(m) {
   const checked = state.selected.has(key);
   const box = (state.view.type !== 'folder')
     ? '<span class="mi-box">' + esc(mailboxShortName(m.mailbox)) + '</span>' : '';
+  const acc = state.current
+    ? `<span class="mi-acc">${esc(state.current.remark || state.current.email)}</span>` : '';
   return `<div class="mail-item ${m.seen ? '' : 'is-unread'} ${state.openKey === key ? 'is-open' : ''}"
       data-mb="${esc(m.mailbox)}" data-uid="${m.uid}">
     <span class="mi-check"><input type="checkbox" class="item-check" ${checked ? 'checked' : ''}/></span>
@@ -522,6 +646,7 @@ function mailItemHTML(m) {
       <div class="mi-subject">${esc(m.subject || '(无主题)')}</div>
       <div class="mi-bottom">
         <span class="mi-preview">${esc(m.preview || '')}</span>
+        ${acc}
         ${box}
         ${m.hasAttach ? ATT_ICON : ''}
       </div>
@@ -1387,28 +1512,85 @@ function renderSettings() {
     '账号管理' + (state.user ? ' · ' + state.user.displayName : '');
   const body = $('#settingsBody');
   body.innerHTML = '';
-  for (const a of state.accounts) {
-    const row = el('div', 's-account');
-    row.innerHTML =
-      '<div class="s-account-head">' +
-      avatarHTML(a.displayName || a.email, 'av-sm') +
-      `<div class="s-account-meta">
-         <div class="s-account-name">${esc(a.displayName)}</div>
-         <div class="s-account-mail">${esc(a.email)}</div>
-         <div class="s-account-host">${esc(a.imapHost + ':' + a.imapPort)} · ${esc(a.smtpHost + ':' + a.smtpPort)}</div>
-       </div>
-       <button class="s-remove" data-remove-id="${a.id}">删除账号</button>
-       </div>
-       <div class="s-sig">
-         <label class="s-sig-label" for="sigInput-${a.id}">邮件签名（写邮件、回复、转发时自动插入正文）</label>
-         <textarea id="sigInput-${a.id}" class="s-sig-input" rows="3"
-           placeholder="如：&#10;王XX&#10;XX 公司 · 产品经理&#10;手机 138xxxx&#10;写好的签名会自动出现在邮件正文中">${esc(a.signature || '')}</textarea>
-         <div class="s-sig-actions"><button type="button" class="mini-btn" data-sig-save="${a.id}">保存签名</button></div>
-       </div>`;
-    body.appendChild(row);
+
+  // 左侧导航选中项：账号 id 或 'general'（通用设置）。默认当前账号。
+  if (state.settingsSel === undefined) {
+    state.settingsSel = state.current ? state.current.id : 'general';
+  }
+  const selValid = state.settingsSel === 'general' ||
+    state.accounts.some((a) => a.id === state.settingsSel);
+  if (!selValid) {
+    state.settingsSel = state.accounts.length ? state.accounts[0].id : 'general';
   }
 
-  // 数据目录
+  const layout = el('div', 's-layout');
+
+  /* 左侧导航 */
+  const nav = el('div', 's-nav');
+  for (const a of state.accounts) {
+    const item = el('button', 's-nav-item' + (a.id === state.settingsSel ? ' is-active' : ''));
+    item.type = 'button';
+    item.innerHTML =
+      avatarHTML(a.remark || a.email, 'av-sm') +
+      `<span class="s-nav-meta">
+         <span class="s-nav-name">${esc(a.remark || a.email)}</span>
+         ${a.remark ? `<span class="s-nav-mail">${esc(a.email)}</span>` : ''}
+       </span>`;
+    item.addEventListener('click', () => { state.settingsSel = a.id; renderSettings(); });
+    nav.appendChild(item);
+  }
+  const gen = el('button', 's-nav-item' + (state.settingsSel === 'general' ? ' is-active' : ''));
+  gen.type = 'button';
+  gen.innerHTML =
+    '<span class="s-nav-ico">⚙</span>' +
+    '<span class="s-nav-meta"><span class="s-nav-name">通用</span>' +
+    '<span class="s-nav-mail">数据与存储</span></span>';
+  gen.addEventListener('click', () => { state.settingsSel = 'general'; renderSettings(); });
+  nav.appendChild(gen);
+  layout.appendChild(nav);
+
+  /* 右侧内容 */
+  const panel = el('div', 's-panel');
+  if (state.settingsSel === 'general') {
+    renderGeneralSettings(panel);
+  } else {
+    const a = state.accounts.find((x) => x.id === state.settingsSel);
+    if (a) renderAccountSettings(panel, a);
+  }
+  layout.appendChild(panel);
+
+  body.appendChild(layout);
+}
+
+function renderAccountSettings(panel, a) {
+  const row = el('div', 's-account');
+  row.innerHTML =
+    '<div class="s-account-head">' +
+    avatarHTML(a.remark || a.email, 'av-sm') +
+    `<div class="s-account-meta">
+       <div class="s-account-name">${esc(a.remark || a.email)}</div>
+       ${a.remark ? `<div class="s-account-mail">${esc(a.email)}</div>` : ''}
+       <div class="s-account-host">${esc(a.imapHost + ':' + a.imapPort)} · ${esc(a.smtpHost + ':' + a.smtpPort)}</div>
+     </div>
+     <button class="s-remove" data-remove-id="${a.id}">删除账号</button>
+     </div>
+     <div class="s-naming">
+       <label class="s-sig-label" for="remarkInput-${a.id}">邮箱备注名（仅本机显示，左侧列表与设置优先显示备注名）</label>
+       <input type="text" id="remarkInput-${a.id}" class="s-sig-input" maxlength="100" placeholder="如：工作邮箱" value="${esc(a.remark || '')}">
+       <label class="s-sig-label" for="dnInput-${a.id}">发件人昵称（发邮件时收件人看到的发件人名称）</label>
+       <input type="text" id="dnInput-${a.id}" class="s-sig-input" maxlength="100" placeholder="如：张三" value="${esc(a.displayName || '')}">
+       <div class="s-sig-actions"><button type="button" class="mini-btn" data-naming-save="${a.id}">保存名称</button></div>
+     </div>
+     <div class="s-sig">
+       <label class="s-sig-label" for="sigInput-${a.id}">邮件签名（写邮件、回复、转发时自动插入正文）</label>
+       <textarea id="sigInput-${a.id}" class="s-sig-input" rows="3"
+         placeholder="如：&#10;王XX&#10;XX 公司 · 产品经理&#10;手机 138xxxx&#10;写好的签名会自动出现在邮件正文中">${esc(a.signature || '')}</textarea>
+       <div class="s-sig-actions"><button type="button" class="mini-btn" data-sig-save="${a.id}">保存签名</button></div>
+     </div>`;
+  panel.appendChild(row);
+}
+
+function renderGeneralSettings(panel) {
   const sec = el('div', 's-section');
   sec.innerHTML =
     '<div class="s-section-title">数据与存储</div>' +
@@ -1418,7 +1600,7 @@ function renderSettings() {
     '同时迁移现有邮件、账号密码和主密钥（推荐）</label>' +
     '<div class="s-datadir-actions"><button type="button" class="mini-btn" id="applyDataDir">保存并重启</button></div>' +
     '<div class="s-datadir-hint">也可通过命令行参数 -data-dir 或环境变量 VARMAIL_DATA_DIR 指定</div>';
-  body.appendChild(sec);
+  panel.appendChild(sec);
   loadDataDirInfo();
 }
 
@@ -1476,6 +1658,11 @@ async function removeAccount(id, btn) {
   try {
     await api.del('/api/accounts/' + id);
     state.accounts = state.accounts.filter((a) => a.id !== id);
+    delete state.foldersMap[id];
+    state.collapsedAccs.delete(id);
+    if (state.settingsSel === id) {
+      state.settingsSel = state.accounts.length ? state.accounts[0].id : 'general';
+    }
     if (state.current.id === id) {
       $('#settingsModal').classList.add('is-hidden');
       if (!state.accounts.length) {
@@ -1556,31 +1743,6 @@ function pickFolder(title, excludeMB) {
       });
     }, 0);
   });
-}
-
-/* =====================================================================
-   账号切换菜单
-   ===================================================================== */
-
-function renderAccountMenu() {
-  const menu = $('#accountMenu');
-  menu.innerHTML = '';
-  for (const a of state.accounts) {
-    const item = el('button', 'account-menu-item' + (a.id === state.current.id ? ' is-active' : ''));
-    item.innerHTML =
-      avatarHTML(a.displayName || a.email, 'av-sm') +
-      `<span class="am-meta">
-         <span class="am-name">${esc(a.displayName)}</span><br>
-         <span class="am-mail">${esc(a.email)}</span>
-       </span>
-       ${a.id === state.current.id ? '<span class="am-check">✓</span>' : ''}`;
-    item.addEventListener('click', async () => {
-      menu.classList.add('is-hidden');
-      closeDrawer();
-      if (a.id !== state.current.id) await enterApp(a.id);
-    });
-    menu.appendChild(item);
-  }
 }
 
 /* =====================================================================
@@ -1843,6 +2005,13 @@ async function addSenderToContacts(btn) {
    ===================================================================== */
 
 function bindEvents() {
+  // 客户端更新提示条的关闭按钮
+  $('#updateBarClose').addEventListener('click', () => {
+    const bar = $('#updateBar');
+    if (bar.dataset.latest) localStorage.setItem('notifierUpdateDismissed', bar.dataset.latest);
+    bar.classList.add('is-hidden');
+  });
+
   // 写信窗口的三个收件人字段
   rfTo = new RecipientField('rfTo');
   rfCc = new RecipientField('rfCc');
@@ -1861,10 +2030,17 @@ function bindEvents() {
   $('#fEmail').addEventListener('input', () => {
     const hint = $('#presetHint');
     const h = detectHint($('#fEmail').value.trim());
-    if (!h) { hint.classList.add('is-hidden'); return; }
-    hint.innerHTML = h.text;
-    hint.classList.remove('is-hidden');
+    if (!h) { hint.classList.add('is-hidden'); } else {
+      hint.innerHTML = h.text;
+      hint.classList.remove('is-hidden');
+    }
+    // Outlook 域名显示 OAuth 按钮，隐藏密码登录按钮
+    const domain = ($('#fEmail').value.split('@')[1] || '').toLowerCase();
+    const isOutlook = ['outlook.com', 'hotmail.com', 'live.com', 'msn.com'].includes(domain);
+    $('#outlookOAuthBtn').style.display = isOutlook ? 'block' : 'none';
+    $('#addSubmit').style.display = isOutlook ? 'none' : 'block';
   });
+  $('#outlookOAuthBtn').addEventListener('click', startOutlookOAuth);
   $('#advancedToggle').addEventListener('click', () => {
     const box = $('#advancedBox');
     const open = box.classList.toggle('is-hidden') === false;
@@ -1873,10 +2049,6 @@ function bindEvents() {
 
   /* 侧边栏 */
   $('#composeBtn').addEventListener('click', () => openCompose('new'));
-  $('#accountSwitchBtn').addEventListener('click', () => {
-    renderAccountMenu();
-    $('#accountMenu').classList.toggle('is-hidden');
-  });
   $('#settingsBtn').addEventListener('click', openSettings);
   $('#contactsBtn').addEventListener('click', openContacts);
   $('#newContactBtn').addEventListener('click', () => editContactForm(null));
@@ -1890,14 +2062,35 @@ function bindEvents() {
       loadContacts($('#searchInput').value.trim()), 200);
   });
 
-  $('#folderNav').addEventListener('click', (e) => {
+  $('#folderNav').addEventListener('click', async (e) => {
+    const head = e.target.closest('[data-acc-head]');
+    if (head) {
+      const id = parseInt(head.dataset.accHead, 10);
+      if (state.collapsedAccs.has(id)) state.collapsedAccs.delete(id);
+      else state.collapsedAccs.add(id);
+      saveCollapsedAccs();
+      renderFolders();
+      return;
+    }
     const starBtn = e.target.closest('[data-starred]');
     const folderBtn = e.target.closest('[data-folder]');
+    const btn = starBtn || folderBtn;
+    if (!btn) return;
+    closeDrawer();
+
+    // 点击的文件夹属于哪个账号？不同则先切换上下文
+    const accId = parseInt(btn.dataset.acc, 10);
+    if (state.current && accId && accId !== state.current.id) {
+      const acc = state.accounts.find((a) => a.id === accId);
+      if (acc) {
+        state.current = acc;
+        state.folders = state.foldersMap[accId] || [];
+      }
+    }
+
     if (starBtn) {
-      closeDrawer();
       switchView({ type: 'starred' });
-    } else if (folderBtn) {
-      closeDrawer();
+    } else {
       switchView({ type: 'folder', mailbox: folderBtn.dataset.folder });
     }
   });
@@ -1922,6 +2115,7 @@ function bindEvents() {
 
   /* 列表头部 */
   $('#refreshBtn').addEventListener('click', manualSync);
+  $('#readAllBtn').addEventListener('click', markAllReadFlow);
   $('#editModeBtn').addEventListener('click', () => {
     if (state.selectMode) exitSelectMode();
     else enterSelectMode();
@@ -2098,9 +2292,35 @@ function bindEvents() {
     if (apply) { applyDataDirFlow(apply); return; }
     const sig = e.target.closest('[data-sig-save]');
     if (sig) { saveSignatureFlow(parseInt(sig.dataset.sigSave, 10), sig); return; }
+    const nm = e.target.closest('[data-naming-save]');
+    if (nm) { saveNamingFlow(parseInt(nm.dataset.namingSave, 10), nm); return; }
     const b = e.target.closest('[data-remove-id]');
     if (b) removeAccount(parseInt(b.dataset.removeId, 10), b);
   });
+
+  async function saveNamingFlow(id, btn) {
+    const remarkEl = $('#remarkInput-' + id);
+    const dnEl = $('#dnInput-' + id);
+    if (!remarkEl || !dnEl) return;
+    const remark = remarkEl.value.trim();
+    const displayName = dnEl.value.trim();
+    try {
+      await api.post('/api/accounts/' + id + '/naming', { remark, displayName });
+      const acc = state.accounts.find((a) => a.id === id);
+      if (acc) { acc.remark = remark; acc.displayName = displayName; }
+      if (state.current && state.current.id === id) {
+        state.current.remark = remark;
+        state.current.displayName = displayName;
+      }
+      btn.textContent = '已保存';
+      setTimeout(() => { btn.textContent = '保存名称'; }, 1500);
+      toast('名称已保存', 'success');
+      renderFolders();
+      if (!$('#settingsModal').classList.contains('is-hidden')) renderSettings();
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+  }
 
   /* 弹窗遮罩点击关闭（写信窗口除外，防误触丢内容） */
   $('#settingsModal').addEventListener('mousedown', (e) => {
@@ -2112,7 +2332,7 @@ function bindEvents() {
 
   /* 全局点击：关闭浮层 */
   document.addEventListener('click', (e) => {
-    if (!e.target.closest('#accountSwitchBtn') && !e.target.closest('#accountMenu')) {
+    if (!e.target.closest('#accountMenu')) {
       $('#accountMenu').classList.add('is-hidden');
     }
   });
@@ -2138,6 +2358,29 @@ function bindEvents() {
       await loadView(true);
     } catch (_) { /* 忽略后台刷新错误 */ }
   }, 4 * 60 * 1000);
+
+  /* 客户端更新检查 */
+  checkNotifierUpdate();
+  setInterval(checkNotifierUpdate, 5 * 60 * 1000);
+}
+
+/* ---------------- 客户端更新检查 ---------------- */
+
+async function checkNotifierUpdate() {
+  const bar = $('#updateBar');
+  if (!bar) return;
+  try {
+    const d = await api.get('/api/notifier/client-version');
+    const latest = String(d.latest || '');
+    // client 为 0 表示未检测到客户端连接过；仅在有旧版本连接时提示
+    if (d.client > 0 && d.client < d.latest
+        && localStorage.getItem('notifierUpdateDismissed') !== latest) {
+      bar.dataset.latest = latest;
+      bar.classList.remove('is-hidden');
+    } else {
+      bar.classList.add('is-hidden');
+    }
+  } catch (_) { /* 未登录或网络错误时忽略 */ }
 }
 
 /* ---------------- 启动 ---------------- */

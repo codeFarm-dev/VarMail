@@ -14,6 +14,7 @@ import (
 	gomail "github.com/emersion/go-message/mail"
 	"github.com/emersion/go-sasl"
 	"github.com/emersion/go-smtp"
+	xoauth2 "varmail/internal/mailbox/sasl"
 	"varmail/internal/preset"
 	"varmail/internal/store"
 )
@@ -53,11 +54,11 @@ func (m *Manager) Send(a *store.Account, p *SendParams) error {
 		return err
 	}
 
-	password, err := m.password(a)
+	cred, err := m.credential(a)
 	if err != nil {
 		return err
 	}
-	if err := deliver(a, password, raw, toAddrs, ccAddrs, bccAddrs); err != nil {
+	if err := m.deliver(a, cred, raw, toAddrs, ccAddrs, bccAddrs); err != nil {
 		return err
 	}
 
@@ -192,7 +193,7 @@ func buildMIME(a *store.Account, p *SendParams, toAddrs, ccAddrs, bccAddrs []*go
 	return buf.Bytes(), nil
 }
 
-func deliver(a *store.Account, password string, raw []byte, groups ...[]*gomail.Address) error {
+func (m *Manager) deliver(a *store.Account, cred string, raw []byte, groups ...[]*gomail.Address) error {
 	addr := net.JoinHostPort(a.SMTPHost, strconv.Itoa(a.SMTPPort))
 
 	var (
@@ -216,8 +217,19 @@ func deliver(a *store.Account, password string, raw []byte, groups ...[]*gomail.
 	if username == "" {
 		username = a.Email
 	}
-	if err := c.Auth(sasl.NewPlainClient("", username, password)); err != nil {
-		return fmt.Errorf("SMTP 认证失败：%w", err)
+
+	if a.AuthMethod == "oauth2" {
+		token, err := m.ensureOAuthToken(a)
+		if err != nil {
+			return fmt.Errorf("OAuth2 令牌刷新失败：%w", err)
+		}
+		if err := c.Auth(&xoauth2.Xoauth2Client{Username: username, Token: token}); err != nil {
+			return fmt.Errorf("SMTP OAuth2 认证失败：%w", err)
+		}
+	} else {
+		if err := c.Auth(sasl.NewPlainClient("", username, cred)); err != nil {
+			return fmt.Errorf("SMTP 认证失败：%w", err)
+		}
 	}
 
 	rcptSet := map[string]bool{}

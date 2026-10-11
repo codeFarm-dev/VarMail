@@ -1,0 +1,223 @@
+//go:build windows
+
+// 与 Varmail 服务端的通信：SSE 新邮件事件流长连接（断线自动重连）、
+// 一次性自动登录令牌换取与默认浏览器打开。
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os/exec"
+	"strings"
+	"time"
+
+	"varmail/internal/version"
+)
+
+// mailMessage 是服务端 SSE 推送的新邮件事件（与 api.mailEvent 对应）。
+type mailMessage struct {
+	Type         string `json:"type"`
+	AccountID    int64  `json:"accountId"`
+	AccountEmail string `json:"accountEmail"`
+	Folder       string `json:"folder"`
+	UID          uint32 `json:"uid"`
+	From         string `json:"from"`
+	FromAddr     string `json:"fromAddr"`
+	Subject      string `json:"subject"`
+}
+
+// runStream 在 ctx 生命周期内维持 SSE 连接，断线指数退避重连。
+// onStatus(connected, detail) 汇报连接状态；onMail 处理新邮件。
+func runStream(ctx context.Context, c *Config, onStatus func(bool, string), onMail func(mailMessage)) {
+	backoff := time.Second
+
+	for {
+		ok, err := connectStream(ctx, c, onStatus, onMail)
+		if ctx.Err() != nil {
+			return
+		}
+		if ok {
+			backoff = time.Second // 正常连接过，重置退避
+		}
+		detail := "等待重连"
+		if err != nil {
+			detail = err.Error()
+		}
+		onStatus(false, detail)
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		backoff *= 2
+		if backoff > 30*time.Second {
+			backoff = 30 * time.Second
+		}
+	}
+}
+
+// connectStream 建立并读取一次 SSE 连接。
+// 返回 ok 表示曾成功连接并收到问候。
+func connectStream(ctx context.Context, c *Config, onStatus func(bool, string), onMail func(mailMessage)) (bool, error) {
+	pass, err := c.password()
+	if err != nil {
+		return false, err
+	}
+
+	endpoint := fmt.Sprintf("%s/api/notifier/stream?v=%d", strings.TrimRight(c.Server, "/"), version.Notifier)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return false, err
+	}
+	req.SetBasicAuth(c.Username, pass)
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Cache-Control", "no-cache")
+
+	resp, err := noTimeoutClient.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return false, fmt.Errorf("服务端拒绝连接（%d）：%s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+
+	// 连接已被服务端接受，进入长连接读取前先上报已连接。
+	onStatus(true, "")
+
+	return readEvents(resp.Body, onMail), nil
+}
+
+// readEvents 解析 SSE 帧；返回 true 表示至少收到一次问候（连接被服务端认可）。
+func readEvents(r io.Reader, onMail func(mailMessage)) bool {
+	scanner := bufio.NewScanner(r)
+	// 单行可能较长，放大缓冲
+	scanner.Buffer(make([]byte, 0, 1024), 1<<20)
+
+	var (
+		data   strings.Builder
+		event  string
+		heloed bool
+	)
+	dispatch := func() {
+		defer func() { data.Reset(); event = "" }()
+		if data.Len() == 0 {
+			return
+		}
+		payload := strings.TrimRight(data.String(), "\n")
+		if event == "mail" {
+			var m mailMessage
+			if err := json.Unmarshal([]byte(payload), &m); err == nil {
+				onMail(m)
+			}
+		}
+		if event == "hello" {
+			heloed = true
+		}
+	}
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		switch {
+		case line == "":
+			dispatch()
+		case strings.HasPrefix(line, ":"): // 注释/心跳
+			continue
+		default:
+			field, value, found := strings.Cut(line, ":")
+			if found {
+				value = strings.TrimPrefix(value, " ")
+			}
+			switch field {
+			case "event":
+				event = value
+			case "data":
+				if data.Len() > 0 {
+					data.WriteByte('\n')
+				}
+				data.WriteString(value)
+			}
+		}
+	}
+	dispatch()
+	return heloed
+}
+
+// openInBrowser 用账号密码换取一次性令牌，再调默认浏览器打开自动登录链接。
+func openInBrowser(c *Config) error {
+	pass, err := c.password()
+	if err != nil {
+		return err
+	}
+
+	endpoint := strings.TrimRight(c.Server, "/") + "/api/notifier/auto-login"
+	req, err := http.NewRequest(http.MethodPost, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	req.SetBasicAuth(c.Username, pass)
+
+	resp, err := defaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("无法连接服务端：%w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("服务端返回错误（%d）：%s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+
+	var out struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1024)).Decode(&out); err != nil {
+		return err
+	}
+	if out.Token == "" {
+		return fmt.Errorf("服务端未返回登录令牌")
+	}
+
+	target := strings.TrimRight(c.Server, "/") + "/auto-login?token=" + url.QueryEscape(out.Token)
+	return exec.Command("rundll32", "url.dll,FileProtocolHandler", target).Start()
+}
+
+var (
+	// noTimeoutClient 用于 SSE 长连接，不设整体超时。
+	noTimeoutClient = &http.Client{}
+	defaultClient   = &http.Client{Timeout: 15 * time.Second}
+)
+
+// testServer 用当前配置请求一次性令牌接口，验证服务器可达且账号密码正确。
+func testServer(c *Config) error {
+	pass, err := c.password()
+	if err != nil {
+		return err
+	}
+	endpoint := strings.TrimRight(c.Server, "/") + "/api/notifier/auto-login"
+	req, err := http.NewRequest(http.MethodPost, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	req.SetBasicAuth(c.Username, pass)
+
+	resp, err := defaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("无法连接服务器：%w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("服务器返回 %d：%s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	return nil
+}

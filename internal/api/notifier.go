@@ -1,0 +1,314 @@
+// 邮件提醒客户端配套接口：
+//   - GET  /api/notifier/stream      SSE 新邮件推送（HTTP Basic 认证）
+//   - POST /api/notifier/auto-login  换取一次性登录令牌（HTTP Basic 认证）
+//   - GET  /auto-login?token=xxx     消费令牌、种会话并跳转（AutoLogin 处理器，由 main 注册）
+package api
+
+import (
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"varmail/internal/mailbox"
+	"varmail/internal/store"
+	"varmail/internal/version"
+)
+
+var (
+	errBasicRequired       = errors.New("需要提醒客户端认证")
+	errBasicInvalid        = errors.New("用户名或密码错误")
+	errStreamingUnsupported = errors.New("服务器不支持流式响应")
+)
+
+// ---------------- SSE 推送 broker ----------------
+
+type sseBroker struct {
+	mu   sync.Mutex
+	subs map[int64]map[chan []byte]struct{} // userID → 订阅者集合
+}
+
+func newSSEBroker() *sseBroker {
+	return &sseBroker{subs: map[int64]map[chan []byte]struct{}{}}
+}
+
+// subscribe 订阅某用户的事件流，返回事件通道与取消函数。
+func (b *sseBroker) subscribe(userID int64) (chan []byte, func()) {
+	ch := make(chan []byte, 16)
+
+	b.mu.Lock()
+	set := b.subs[userID]
+	if set == nil {
+		set = map[chan []byte]struct{}{}
+		b.subs[userID] = set
+	}
+	set[ch] = struct{}{}
+	b.mu.Unlock()
+
+	return ch, func() {
+		b.mu.Lock()
+		if set := b.subs[userID]; set != nil {
+			delete(set, ch)
+			if len(set) == 0 {
+				delete(b.subs, userID)
+			}
+		}
+		b.mu.Unlock()
+		close(ch)
+	}
+}
+
+// publish 向某用户的全部订阅者推送一条事件（非阻塞，慢消费者丢弃）。
+func (b *sseBroker) publish(userID int64, data []byte) {
+	b.mu.Lock()
+	set := b.subs[userID]
+	chans := make([]chan []byte, 0, len(set))
+	for ch := range set {
+		chans = append(chans, ch)
+	}
+	b.mu.Unlock()
+
+	for _, ch := range chans {
+		select {
+		case ch <- data:
+		default:
+		}
+	}
+}
+
+// ---------------- 一次性自动登录令牌 ----------------
+
+const autoLoginTTL = 60 * time.Second
+
+type loginToken struct {
+	userID int64
+	exp    time.Time
+}
+
+type tokenStore struct {
+	mu     sync.Mutex
+	tokens map[string]loginToken
+}
+
+func newTokenStore() *tokenStore {
+	return &tokenStore{tokens: map[string]loginToken{}}
+}
+
+func randomToken() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+func (t *tokenStore) create(userID int64) (string, error) {
+	tok, err := randomToken()
+	if err != nil {
+		return "", err
+	}
+	t.mu.Lock()
+	t.tokens[tok] = loginToken{userID: userID, exp: time.Now().Add(autoLoginTTL)}
+	t.mu.Unlock()
+	return tok, nil
+}
+
+// consume 取出并删除令牌；过期或不存在返回 false。
+func (t *tokenStore) consume(tok string) (loginToken, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	// 顺手清理过期令牌
+	now := time.Now()
+	for k, v := range t.tokens {
+		if now.After(v.exp) {
+			delete(t.tokens, k)
+		}
+	}
+
+	v, ok := t.tokens[tok]
+	if ok {
+		delete(t.tokens, tok)
+	}
+	return v, ok
+}
+
+// ---------------- Server 集成 ----------------
+
+// mailEvent 是推送给提醒客户端的事件载荷。
+type mailEvent struct {
+	Type         string `json:"type"`
+	AccountID    int64  `json:"accountId"`
+	AccountEmail string `json:"accountEmail"`
+	Folder       string `json:"folder"`
+	UID          uint32 `json:"uid"`
+	From         string `json:"from"`
+	FromAddr     string `json:"fromAddr"`
+	Subject      string `json:"subject"`
+}
+
+// PublishNewMail 将一封新邮件推送给该用户的提醒客户端。
+func (s *Server) PublishNewMail(e mailbox.NewMailEvent) {
+	from := e.FromName
+	if from == "" {
+		from = e.FromAddr
+	}
+	var accountEmail string
+	if a, err := s.st.GetAccount(e.AccountID); err == nil {
+		accountEmail = a.Email
+	}
+	data, err := json.Marshal(mailEvent{
+		Type:         "mail",
+		AccountID:    e.AccountID,
+		AccountEmail: accountEmail,
+		Folder:    e.Folder,
+		UID:       e.UID,
+		From:      from,
+		FromAddr:  e.FromAddr,
+		Subject:   e.Subject,
+	})
+	if err != nil {
+		return
+	}
+	s.broker.publish(e.UserID, data)
+}
+
+// authBasic 用 HTTP Basic Auth 校验用户名密码，返回用户。
+func (s *Server) authBasic(w http.ResponseWriter, r *http.Request) (*store.User, bool) {
+	user, pass, ok := r.BasicAuth()
+	if !ok {
+		w.Header().Set("WWW-Authenticate", `Basic realm="Varmail"`)
+		writeError(w, http.StatusUnauthorized, errBasicRequired)
+		return nil, false
+	}
+	u, err := s.st.GetUserByUsername(user)
+	if err != nil || !verifyPassword(pass, u.PasswordHash) {
+		w.Header().Set("WWW-Authenticate", `Basic realm="Varmail"`)
+		writeError(w, http.StatusUnauthorized, errBasicInvalid)
+		return nil, false
+	}
+	return u, true
+}
+
+// notifierStream 处理 SSE 长连接。
+func (s *Server) notifierStream(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.authBasic(w, r)
+	if !ok {
+		return
+	}
+
+	// 记录客户端版本，供页面提示更新。
+	if v := parseClientVersion(r); v > 0 {
+		s.noteNotifierVersion(v)
+	}
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, errStreamingUnsupported)
+		return
+	}
+
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("Connection", "keep-alive")
+	h.Set("X-Accel-Buffering", "no")
+
+	ch, cancel := s.broker.subscribe(u.ID)
+	defer cancel()
+
+	// 连接成功问候
+	_, _ = fmt.Fprintf(w, "event: hello\ndata: {\"ok\":true}\n\n")
+	flusher.Flush()
+
+	heartbeat := time.NewTicker(25 * time.Second)
+	defer heartbeat.Stop()
+
+	ctx := r.Context()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-heartbeat.C:
+			_, _ = fmt.Fprint(w, ": ping\n\n")
+			flusher.Flush()
+		case data := <-ch:
+			_, _ = fmt.Fprintf(w, "event: mail\ndata: %s\n\n", data)
+			flusher.Flush()
+		}
+	}
+}
+
+// parseClientVersion 解析 SSE 请求中的客户端版本号（?v=），非法时返回 0。
+func parseClientVersion(r *http.Request) int32 {
+	v, err := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("v")), 10, 32)
+	if err != nil || v <= 0 {
+		return 0
+	}
+	return int32(v)
+}
+
+// noteNotifierVersion 记录见过的最小客户端版本号：
+// 只要有一台过期客户端连接过，页面就会提示更新。
+func (s *Server) noteNotifierVersion(v int32) {
+	for {
+		cur := s.notifierVer.Load()
+		if cur != 0 && cur <= v {
+			return
+		}
+		if s.notifierVer.CompareAndSwap(cur, v) {
+			return
+		}
+	}
+}
+
+// clientVersion 返回最新客户端版本与检测到的本机客户端版本（0 为未检测到）。
+func (s *Server) clientVersion(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]int32{
+		"latest": version.Notifier,
+		"client": s.notifierVer.Load(),
+	})
+}
+
+// issueAutoLoginToken 校验账号密码并签发一次性登录令牌。
+func (s *Server) issueAutoLoginToken(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.authBasic(w, r)
+	if !ok {
+		return
+	}
+	tok, err := s.loginTokens.create(u.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"token": tok})
+}
+
+// AutoLogin 消费一次性令牌：创建会话、种 cookie、跳转首页。
+// 注册在顶层 mux（GET /auto-login）。
+func (s *Server) AutoLogin(w http.ResponseWriter, r *http.Request) {
+	tok := r.URL.Query().Get("token")
+	v, ok := s.loginTokens.consume(tok)
+	if !ok {
+		http.Error(w, "登录链接已失效或已使用，请重新点击邮件提醒。", http.StatusBadRequest)
+		return
+	}
+
+	sid, err := newToken()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if err := s.st.CreateSession(sid, v.userID, sessionTTL); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.setSessionCookie(w, sid)
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
