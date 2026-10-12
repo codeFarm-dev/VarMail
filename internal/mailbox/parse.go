@@ -84,7 +84,9 @@ func readAddressHeader(h *mail.Header, key string) []store.Address {
 	}
 	out := make([]store.Address, 0, len(list))
 	for _, a := range list {
-		out = append(out, store.Address{Name: a.Name, Addr: a.Address})
+		// net/mail.ParseAddressList 不解码 RFC 2047 encoded-word，
+		// From/To/Cc 中的中文名会是 =?UTF-8?B?...?=，需手动解码。
+		out = append(out, store.Address{Name: decodeWord(a.Name), Addr: a.Address})
 	}
 	return out
 }

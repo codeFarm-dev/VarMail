@@ -83,6 +83,7 @@ func (s *Server) Routes() http.Handler {
 	// 邮件提醒客户端（Basic 认证）
 	mux.HandleFunc("GET /api/notifier/stream", s.notifierStream)
 	mux.HandleFunc("POST /api/notifier/auto-login", s.issueAutoLoginToken)
+	mux.HandleFunc("GET /api/notifier/accounts", s.notifierAccounts)
 	mux.HandleFunc("GET /api/notifier/client-version", s.requireAuth(s.clientVersion))
 
 	// 需登录
@@ -183,6 +184,7 @@ func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {
 
 type addAccountReq struct {
 	DisplayName  string `json:"displayName"`
+	Remark       string `json:"remark"`
 	Email        string `json:"email"`
 	Password     string `json:"password"`
 	Username     string `json:"username"`
@@ -233,10 +235,17 @@ func (s *Server) addAccount(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = strings.Split(email, "@")[0]
 	}
+	remark := strings.TrimSpace(req.Remark)
+	if len([]rune(remark)) > 100 {
+		writeError(w, http.StatusBadRequest, errors.New("邮箱备注不能超过 100 个字"))
+		return
+	}
 
 	a := &store.Account{
 		UserID:      userFrom(r).ID,
-		DisplayName: name, Email: email, Username: strings.TrimSpace(req.Username),
+		DisplayName: name,
+		Remark:      remark,
+		Email:       email, Username: strings.TrimSpace(req.Username),
 		IMAPHost: imapHost, IMAPPort: imapPort, IMAPSecurity: imapSec,
 		SMTPHost: smtpHost, SMTPPort: smtpPort, SMTPSecurity: smtpSec,
 		PasswordEnc: enc, CreatedAt: time.Now(),
@@ -342,11 +351,13 @@ func (s *Server) oauthStatus(w http.ResponseWriter, r *http.Request) {
 	if displayName == "" {
 		displayName = strings.Split(email, "@")[0]
 	}
+	remark := strings.TrimSpace(r.URL.Query().Get("remark"))
 
 	p := preset.Detect(email)
 	a := &store.Account{
 		UserID:      userFrom(r).ID,
 		DisplayName: displayName,
+		Remark:      remark,
 		Email:       email,
 		IMAPHost:    p.IMAPHost,
 		IMAPPort:    p.IMAPPort,
@@ -547,6 +558,9 @@ type folderView struct {
 	*store.Folder
 	DisplayName string `json:"displayName"`
 	Special     string `json:"special"`
+	// Complete 表示本地已缓存该文件夹的全部邮件元数据，
+	// 此时灰色总数才与列表条数一致；大文件夹只缓存近期邮件，不显示总数。
+	Complete bool `json:"complete"`
 }
 
 func (s *Server) listFolders(w http.ResponseWriter, r *http.Request) {
@@ -563,7 +577,10 @@ func (s *Server) listFolders(w http.ResponseWriter, r *http.Request) {
 	out := make([]folderView, 0, len(folders))
 	for _, f := range folders {
 		out = append(out, folderView{
-			Folder: f, DisplayName: mailbox.DisplayName(f.Name), Special: specialKind(f),
+			Folder:      f,
+			DisplayName: mailbox.DisplayName(f.Name),
+			Special:     specialKind(f),
+			Complete:    f.Total <= mailbox.FullMetaLimit,
 		})
 	}
 	writeJSON(w, http.StatusOK, out)

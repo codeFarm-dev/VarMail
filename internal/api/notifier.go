@@ -254,18 +254,10 @@ func parseClientVersion(r *http.Request) int32 {
 	return int32(v)
 }
 
-// noteNotifierVersion 记录见过的最小客户端版本号：
-// 只要有一台过期客户端连接过，页面就会提示更新。
+// noteNotifierVersion 记录最近一次连接的客户端版本号（覆盖式）。
+// 用户升级新客户端后，新连接会上报新版本，client 随之更新，提示条消失。
 func (s *Server) noteNotifierVersion(v int32) {
-	for {
-		cur := s.notifierVer.Load()
-		if cur != 0 && cur <= v {
-			return
-		}
-		if s.notifierVer.CompareAndSwap(cur, v) {
-			return
-		}
-	}
+	s.notifierVer.Store(v)
 }
 
 // clientVersion 返回最新客户端版本与检测到的本机客户端版本（0 为未检测到）。
@@ -288,6 +280,23 @@ func (s *Server) issueAutoLoginToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"token": tok})
+}
+
+// notifierAccounts 返回当前用户全部邮箱的备注名与未读邮件数合计，供托盘客户端菜单展示。
+func (s *Server) notifierAccounts(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.authBasic(w, r)
+	if !ok {
+		return
+	}
+	summary, err := s.st.UnreadSummaryByUser(u.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if summary == nil {
+		summary = []store.AccountUnreadSummary{}
+	}
+	writeJSON(w, http.StatusOK, summary)
 }
 
 // AutoLogin 消费一次性令牌：创建会话、种 cookie、跳转首页。

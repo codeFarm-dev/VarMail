@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"runtime"
 	"strings"
@@ -19,8 +20,10 @@ type trayApp struct {
 	mw  *walk.MainWindow
 	ni  *walk.NotifyIcon
 
-	statusAction *walk.Action
-	streamCancel context.CancelFunc
+	statusAction    *walk.Action
+	configAction   *walk.Action            // 锚点：动态邮箱项插在它之前
+	accountActions []*walk.Action         // 各邮箱动态菜单项
+	streamCancel   context.CancelFunc
 }
 
 // runTray 启动托盘程序并阻塞，直到用户退出。
@@ -80,9 +83,9 @@ func (a *trayApp) buildTray(icon *walk.Icon) error {
 	openAction.SetText("打开邮件网页")
 	openAction.Triggered().Attach(a.openWeb)
 
-	configAction := walk.NewAction()
-	configAction.SetText("服务器设置…")
-	configAction.Triggered().Attach(a.openConfig)
+	a.configAction = walk.NewAction()
+	a.configAction.SetText("服务器设置…")
+	a.configAction.Triggered().Attach(a.openConfig)
 
 	autoAction := walk.NewAction()
 	autoAction.SetText("随系统启动")
@@ -112,7 +115,7 @@ func (a *trayApp) buildTray(icon *walk.Icon) error {
 	actions.Add(a.statusAction)
 	actions.Add(walk.NewSeparatorAction())
 	actions.Add(openAction)
-	actions.Add(configAction)
+	actions.Add(a.configAction)
 	actions.Add(autoAction)
 	actions.Add(walk.NewSeparatorAction())
 	actions.Add(quitAction)
@@ -142,6 +145,8 @@ func (a *trayApp) restartStream() {
 					a.statusAction.SetText("已连接")
 					a.statusAction.SetImage(dotIcon(dotGreen))
 					a.ni.SetToolTip("万脉邮件提醒 · 已连接")
+					// 连接成功后刷新一次各邮箱未读数
+					a.refreshUnreadLabel()
 				default:
 					a.statusAction.SetText("未连接")
 					a.statusAction.SetImage(dotIcon(dotRed))
@@ -164,6 +169,8 @@ func (a *trayApp) restartStream() {
 			if err := showToast(title, body); err != nil {
 				log.Printf("show toast failed: %v", err)
 			}
+			// 收到新邮件后静默刷新菜单项未读数
+			a.refreshUnreadLabel()
 		},
 	)
 }
@@ -176,6 +183,59 @@ func (a *trayApp) openWeb() {
 	if err := openInBrowser(a.cfg); err != nil {
 		walk.MsgBox(a.mw, "打开失败", err.Error(), walk.MsgBoxIconWarning)
 	}
+}
+
+// refreshUnreadLabel 调服务端拉取各邮箱未读数，动态更新右键菜单：
+// 在"服务器设置…"项之前插入每个邮箱一项（文本为"备注名：N 封未读"），
+// 每次刷新前先删除旧动态项。无邮箱时插入"暂无邮箱账号"占位项。
+func (a *trayApp) refreshUnreadLabel() {
+	if !a.cfg.Ready() {
+		return
+	}
+	go func() {
+		summary, err := fetchAccounts(a.cfg)
+		a.mw.Synchronize(func() {
+			if err != nil {
+				return
+			}
+			actions := a.ni.ContextMenu().Actions()
+			// 删除旧动态项
+			for _, act := range a.accountActions {
+				_ = actions.Remove(act)
+			}
+			a.accountActions = nil
+			// 在 configAction 前插入新动态项
+			cfgIdx := actions.Index(a.configAction)
+			if cfgIdx < 0 {
+				return
+			}
+			if len(summary) == 0 {
+				ph := walk.NewAction()
+				ph.SetText("（暂无邮箱账号）")
+				ph.SetEnabled(false)
+				actions.Insert(cfgIdx, ph)
+				a.accountActions = []*walk.Action{ph}
+				return
+			}
+			for i, s := range summary {
+				name := s.Remark
+				if name == "" {
+					name = s.Email
+				}
+				var text string
+				if s.Unread > 0 {
+					text = fmt.Sprintf("%s：%d 封未读", name, s.Unread)
+				} else {
+					text = fmt.Sprintf("%s：无未读", name)
+				}
+				act := walk.NewAction()
+				act.SetText(text)
+				act.Triggered().Attach(a.openWeb) // 点击任意邮箱项直接打开网页
+				actions.Insert(cfgIdx+i, act)
+				a.accountActions = append(a.accountActions, act)
+			}
+		})
+	}()
 }
 
 // openConfig 打开服务器设置对话框（模态）。

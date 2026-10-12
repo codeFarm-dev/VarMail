@@ -72,6 +72,7 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
 }
 
 .welcome-card {
+  position: relative;
   width: 440px;
   max-width: 100%;
   background: #fff;
@@ -81,6 +82,25 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
   box-shadow: 0 24px 60px rgba(25, 45, 60, .10);
   animation: rise .45s cubic-bezier(.2, .8, .25, 1);
 }
+.welcome-back {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  padding: 0;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: background .15s, color .15s;
+}
+.welcome-back:hover { background: #f1f5f6; color: var(--text); }
+.welcome-back.is-hidden { display: none; }
 
 @keyframes rise { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
 
@@ -354,7 +374,7 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
 
 /* 侧栏：账号块（并排显示多邮箱） */
 .acc-block { margin-bottom: 6px; border-radius: 10px; }
-.acc-block.is-current { background: #f4f9f8; }
+.acc-block.is-current .acc-head { border-left: 3px solid var(--brand); padding-left: 5px; }
 .acc-head {
   width: 100%; display: flex; align-items: center; gap: 9px;
   padding: 8px 8px;
@@ -363,7 +383,7 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
   font-size: 13px;
 }
 .acc-head:hover { background: #eef4f7; }
-.acc-block.is-current .acc-head:hover { background: #e7f2ef; }
+.acc-block.is-current .acc-head:hover { background: #eef4f7; }
 .acc-head-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .acc-head-name {
   font-weight: 600; font-size: 13.5px;
@@ -732,7 +752,7 @@ body.select-mode .mi-check { display: flex; }
 .from-trigger {
   display: inline-flex; align-items: center; gap: 7px;
   border: 1px solid var(--border);
-  border-radius: 20px;
+  border-radius: var(--radius-sm);
   padding: 3px 12px 3px 3px;
   background: #fff;
   cursor: pointer; outline: none;
@@ -767,7 +787,7 @@ body.select-mode .mi-check { display: flex; }
   min-width: 240px; max-width: 340px;
   background: #fff;
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: var(--radius-sm);
   box-shadow: 0 10px 30px rgba(15,30,45,.14);
   overflow: hidden;
   z-index: 50;
@@ -796,33 +816,71 @@ body.select-mode .mi-check { display: flex; }
 .cc-toggle { font-size: 12.5px; color: var(--muted); flex: none; }
 .cc-toggle:hover { color: var(--brand); }
 
-.editor-toolbar {
-  display: flex; align-items: center; gap: 3px;
-  padding: 7px 14px;
+/* 附件条 */
+.attach-bar {
+  display: flex; align-items: center;
+  padding: 5px 14px;
   border-bottom: 1px solid var(--border);
 }
-.editor-toolbar button {
-  min-width: 30px; height: 29px;
+.attach-bar button {
+  display: inline-flex; align-items: center; gap: 6px;
+  min-height: 28px; padding: 2px 10px;
   border-radius: 6px;
-  display: inline-flex; align-items: center; justify-content: center;
-  color: var(--ink-2); font-size: 13.5px;
+  color: var(--ink-2); font-size: 12.5px;
 }
-.editor-toolbar button:hover { background: #eef3f5; }
-.toolbar-sep { width: 1px; height: 18px; background: var(--border); margin: 0 5px; }
-#attachBtn { gap: 6px; font-size: 13px; }
+.attach-bar button:hover { background: #eef3f5; }
 
-.editor {
+/* CKEditor 5 与写信窗融合布局 */
+.editor-shell {
   flex: 1;
   min-height: 150px;
-  padding: 16px 18px;
-  outline: none;
-  font-size: 14.5px; line-height: 1.75;
-  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
 }
-.editor:empty::before { content: attr(data-placeholder, ); color: #a6b3bf; }
-.editor blockquote {
+.editor-shell .ck.ck-editor {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+}
+.editor-shell .ck-editor__top { position: static; }
+.editor-shell .ck-sticky-panel,
+.editor-shell .ck-sticky-panel__content { flex: none; }
+.editor-shell .ck.ck-toolbar {
+  border: none;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: #fafbfc;
+  padding: 4px 10px;
+}
+.editor-shell .ck-editor__main {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.editor-shell .ck-editor__editable {
+  flex: 1;
+  min-height: 0;
+  height: auto;
+  overflow-y: auto;
+  padding: 14px 18px;
+  font-size: 14.5px;
+  line-height: 1.75;
+  border: none;
+  border-radius: 0;
+  color: var(--ink);
+}
+.editor-shell .ck-editor__editable .c-signature { color: var(--muted); }
+.editor-shell .ck-editor__editable blockquote {
   border-left: 3px solid var(--border-strong);
-  padding-left: 12px; margin: 8px 0; color: var(--muted);
+  padding-left: 12px;
+  margin: 8px 0;
+  color: var(--muted);
 }
 
 .compose-attachments {
@@ -1298,7 +1356,7 @@ body.select-mode .mail-item { cursor: default; }
   }
   .compose-header { cursor: default; }
   .compose-row { padding: 0 14px; }
-  .editor { padding: 14px; }
+  .editor-shell .ck-editor__editable { padding: 12px 14px; }
 
   /* 设置：弹窗 → 整屏 */
   #settingsModal { padding: 0; }

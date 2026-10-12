@@ -221,3 +221,42 @@ func testServer(c *Config) error {
 	}
 	return nil
 }
+
+// accountUnread 是服务端 /api/notifier/accounts 返回的单账号未读摘要。
+type accountUnread struct {
+	AccountID int64  `json:"accountId"`
+	Email     string `json:"email"`
+	Remark    string `json:"remarkName"`
+	Unread    int    `json:"unread"`
+}
+
+// fetchAccounts 拉取当前用户全部邮箱的备注名与未读数合计。
+func fetchAccounts(c *Config) ([]accountUnread, error) {
+	pass, err := c.password()
+	if err != nil {
+		return nil, err
+	}
+	endpoint := strings.TrimRight(c.Server, "/") + "/api/notifier/accounts"
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.SetBasicAuth(c.Username, pass)
+
+	resp, err := defaultClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("无法连接服务器：%w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, fmt.Errorf("服务器返回 %d：%s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+
+	var out []accountUnread
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}

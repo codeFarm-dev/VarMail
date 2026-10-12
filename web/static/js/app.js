@@ -286,9 +286,19 @@ async function logout() {
 
 function showWelcome() {
   resetAddForm();
+  // 已有账号时（从设置点“+添加邮箱”进入）显示返回按钮；
+  // 新账号初始化、名下尚无邮箱时不显示。
+  $('#welcomeBack').classList.toggle('is-hidden', !(state.accounts && state.accounts.length));
   $('#app').classList.add('is-hidden');
   $('#welcome').classList.remove('is-hidden');
   setTimeout(() => $('#fEmail').focus(), 50);
+}
+
+// 添加邮箱页返回主界面：主界面数据仍在内存，直接切回即可
+function backFromWelcome() {
+  if (!state.accounts || !state.accounts.length) return;
+  $('#welcome').classList.add('is-hidden');
+  $('#app').classList.remove('is-hidden');
 }
 
 async function enterApp(accountID, restoreView) {
@@ -399,7 +409,10 @@ async function startOutlookOAuth() {
     // 轮询授权结果
     const timer = setInterval(async () => {
       try {
-        const q = new URLSearchParams({ sessionId, email, displayName });
+        const q = new URLSearchParams({
+          sessionId, email, displayName,
+          remark: $('#fRemark').value.trim(),
+        });
         const acc = await api.get('/api/oauth/status?' + q);
         if (acc && acc.id) {
           clearInterval(timer);
@@ -446,6 +459,7 @@ async function submitAddAccount(ev) {
 
   const body = {
     displayName: $('#fName').value.trim(),
+    remark: $('#fRemark').value.trim(),
     email, password,
     username: $('#fUsername').value.trim(),
     imapHost: $('#fImapHost').value.trim(),
@@ -536,7 +550,7 @@ function isActiveStarred(accId) {
 function folderItemHTML(accId, f) {
   const badge = f.unread > 0
     ? `<span class="fi-badge">${f.unread > 999 ? '999+' : f.unread}</span>`
-    : (f.total > 0 ? '<span class="fi-badge is-muted">' + f.total + '</span>' : '');
+    : (f.complete && f.total > 0 ? '<span class="fi-badge is-muted">' + f.total + '</span>' : '');
   return `<button class="folder-item ${isActiveFolder(accId, f.name) ? 'is-active' : ''}" data-acc="${accId}" data-folder="${esc(f.name)}">
     ${folderIcon(f.special)}
     <span class="fi-name">${esc(f.displayName)}</span>
@@ -886,9 +900,27 @@ async function openMessage(mailboxName, uid) {
   // 本地同步已读状态
   const cached = state.messages.find((x) => msgKey(x.mailbox, x.uid) === key);
   if (cached && !cached.seen) cached.seen = true;
-
+  renderList(); // 立即去掉未读加粗
   renderReading(m);
-  loadFolders(); // 刷新未读数
+
+  // 标记为已读：后端同步 IMAP \Seen + messages 表 + folders 未读计数
+  if (!m.seen) {
+    m.seen = true;
+    api.post('/api/accounts/' + state.current.id + '/flags',
+      { mailbox: mailboxName, uids: [uid], op: 'read' })
+      .then(() => loadFolders())
+      .catch((e) => {
+        // 标记失败：回退本地状态，让用户看到未读仍在
+        m.seen = false;
+        if (cached) cached.seen = false;
+        renderList();
+        loadFolders();
+        toast('标记已读失败：' + e.message, 'error');
+        console.error('[openMessage] 标记已读失败：', e);
+      });
+  } else {
+    loadFolders(); // 刷新未读数
+  }
 }
 
 function renderReadingEmpty() {
@@ -1337,28 +1369,215 @@ function closeFromDropdown() {
   $('#cFromTrigger').classList.remove('open');
 }
 
+/* ---------------- CKEditor 5 富文本编辑器（写信） ---------------- */
+
+// 编辑器实例（懒创建，写信窗首次打开时初始化，之后复用）
+let ckEditor = null;
+let ckCreating = null;
+
+// ensureComposeEditor 创建（或复用）写信窗口中的 CKEditor 实例。
+function ensureComposeEditor() {
+  if (ckEditor) return Promise.resolve(ckEditor);
+  if (ckCreating) return ckCreating;
+  ckCreating = (async () => {
+    const C = window.CKEDITOR;
+    if (!C) throw new Error('编辑器组件未加载，请检查网络后刷新');
+    const editor = await C.ClassicEditor.create(document.querySelector('#editor'), {
+      licenseKey: 'GPL', // 使用 GPL 开源版本
+      plugins: [
+        C.Essentials, C.Paragraph,
+        C.Bold, C.Italic, C.Underline, C.Strikethrough, C.Font,
+        C.Alignment, C.List, C.Indent, C.IndentBlock,
+        C.Link, C.BlockQuote, C.HorizontalLine, C.RemoveFormat,
+        C.Table, C.TableToolbar, C.TableProperties, C.TableCellProperties,
+        C.PasteFromOffice, C.GeneralHtmlSupport,
+      ],
+      toolbar: {
+        items: [
+          'undo', 'redo', '|',
+          'bold', 'italic', 'underline', 'strikethrough', '|',
+          'fontFamily', 'fontSize', 'fontColor', 'fontBackgroundColor', '|',
+          'alignment', 'bulletedList', 'numberedList', 'outdent', 'indent', '|',
+          'link', 'insertTable', 'blockQuote', 'horizontalLine', '|',
+          'removeFormat',
+        ],
+        shouldNotGroupWhenFull: true, // 窄窗换行显示，不收进溢出菜单
+      },
+      table: {
+        contentToolbar: ['tableColumn', 'tableRow', 'mergeTableCells', 'toggleTableCaption'],
+      },
+      fontFamily: {
+        options: [
+          { title: '默认字体', model: undefined },
+          '宋体, SimSun, serif',
+          '微软雅黑, Microsoft YaHei, sans-serif',
+          '黑体, SimHei, sans-serif',
+          '楷体, KaiTi, serif',
+          '仿宋, FangSong, serif',
+          'Arial, Helvetica, sans-serif',
+          'Times New Roman, Times, serif',
+          'Courier New, Courier, monospace',
+        ],
+      },
+      fontSize: { options: [9, 10, 10.5, 11, 12, 14, 16, 18, 20, 24, 28] },
+      // 通用 HTML 支持：最大程度保留 Word/Excel/网页粘贴的原始标签、类名与内联样式
+      htmlSupport: {
+        allow: [{ name: /.*/, attributes: true, classes: true, styles: true }],
+      },
+    });
+
+    // 粘贴预处理（view.document clipboardInput，最早阶段，data.content 还是原始 HTML 字符串）：
+    // 把 Office <style> 里的类规则内联化，再交给 PasteFromOffice，
+    // 完整保留 Excel/WPS 表格颜色边框与 Word 字体颜色。
+    editor.editing.view.document.on('clipboardInput', (evt, data) => {
+      const html = data.content;
+      if (typeof html === 'string' && /<style/i.test(html)) {
+        data.content = inlineOfficeStyles(html);
+      }
+    }, { priority: 'highest' });
+
+    // 粘贴兜底：部分 WPS 版本剪贴板 HTML 不含 <table>，但纯文本是标准 TSV
+    // （Tab 分列、换行分行、引号包裹多行单元格），此时用 TSV 重建表格。
+    // 正常 Word/Excel（含 <table> 或富文本）走 PasteFromOffice，不受影响。
+    try {
+      editor.plugins.get('ClipboardPipeline').on('inputTransformation', (evt, data) => {
+        const dt = data.dataTransfer;
+        if (!dt) return;
+        const html = dt.getData('text/html') || '';
+        if (/<table/i.test(html)) return; // 源内容本身是表格，交给 PasteFromOffice
+        const tableHTML = buildTableFromPlainText(dt.getData('text/plain') || '');
+        if (tableHTML) data.content = editor.data.htmlProcessor.toView(tableHTML);
+      }, { priority: 'high' });
+    } catch (_) { /* 兜底失效不影响正常编辑 */ }
+
+    ckEditor = editor;
+    ckCreating = null;
+    return editor;
+  })().catch((e) => { ckCreating = null; throw e; });
+  return ckCreating;
+}
+
+// inlineOfficeStyles 把 Office 剪贴板 HTML 的 <style> 类规则内联到元素 style 属性。
+// PasteFromOffice 不解析 <style> 中的类（Excel/WPS 的颜色、Word 的直接格式多以此定义），
+// 内联后再交给 PFO 即可完整保留原始颜色与边框。返回新的 HTML 字符串。
+function inlineOfficeStyles(html) {
+  if (!/<style/i.test(html)) return html;
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const rules = [];
+  doc.querySelectorAll('style').forEach((styleEl) => {
+    const css = styleEl.textContent
+      .replace(/<!--|-->/g, '')
+      .replace(/\/\*[\s\S]*?\*\//g, '');
+    const ruleRe = /([^{}]+)\{([^{}]*)\}/g;
+    let rm;
+    while ((rm = ruleRe.exec(css)) !== null) {
+      const props = rm[2].trim();
+      if (!props) continue;
+      rm[1].split(',').forEach((selRaw) => {
+        const sel = selRaw.trim();
+        if (!sel) return;
+        // 后代/子选择器只取最后一个简单选择器（table .xl63 → .xl63）
+        const simple = sel.split(/[\s>+~]+/).pop();
+        rules.push({ simple, props: props.replace(/windowtext/gi, '#000000') });
+      });
+    }
+  });
+  if (!rules.length) return html;
+
+  const matchSimple = (sel, el) => {
+    const tag = el.tagName.toLowerCase();
+    if (/^\.[\w-]+$/.test(sel)) return el.classList.contains(sel.slice(1));
+    if (/^[a-z0-9]+\.[\w-]+$/i.test(sel)) {
+      const dot = sel.indexOf('.');
+      return tag === sel.slice(0, dot).toLowerCase() &&
+        el.classList.contains(sel.slice(dot + 1));
+    }
+    if (/^[a-z0-9]+$/i.test(sel)) return tag === sel.toLowerCase();
+    return false;
+  };
+
+  doc.querySelectorAll('*').forEach((el) => {
+    const matched = [];
+    for (const r of rules) {
+      if (matchSimple(r.simple, el)) matched.push(r.props);
+    }
+    if (matched.length) {
+      // 元素原有内联样式优先（同名属性后者覆盖）
+      const existing = el.getAttribute('style') || '';
+      el.setAttribute('style', matched.join(';') + (existing ? ';' + existing : ''));
+    }
+  });
+  return '<html>' + doc.documentElement.innerHTML + '</html>';
+}
+
+// parseTSV 解析 Excel/WPS 复制的 TSV 文本：Tab 分列、换行分行；
+// 双引号包裹的单元格内可含 Tab/换行，内部 "" 表示字面引号。返回二维数组。
+function parseTSV(text) {
+  const rows = [];
+  let row = [];
+  let field = '';
+  let inQuotes = false;
+  let s = text;
+  if (s.charCodeAt(0) === 0xFEFF) s = s.slice(1); // 去 BOM
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (s[i + 1] === '"') { field += '"'; i++; }
+        else inQuotes = false;
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === '\t') {
+      row.push(field); field = '';
+    } else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && s[i + 1] === '\n') i++;
+      row.push(field); field = '';
+      rows.push(row); row = [];
+    } else {
+      field += ch;
+    }
+  }
+  if (field.length || row.length) { row.push(field); rows.push(row); }
+  return rows.filter((r) => r.some((c) => c.trim().length));
+}
+
+// buildTableFromPlainText 用 TSV 纯文本重建表格。
+// 纯文本不含任何颜色信息，仅给中性细线边框、表头浅灰加粗（不臆造原始配色）。
+function buildTableFromPlainText(plain) {
+  const rows = parseTSV(plain);
+  if (!rows || rows.length < 1 || !rows.some((r) => r.length >= 2)) return '';
+  const ZW = new RegExp('[\\u200B-\\u200D\\uFEFF]', 'g');
+  const cellHTML = (c) => esc(c.replace(ZW, '').replace(/\r/g, '')).replace(/\n/g, '<br>');
+  const cellStyle = 'border:1px solid #b6bfc8;padding:3px 8px;vertical-align:top;';
+  const headStyle = cellStyle + 'background:#f2f4f7;font-weight:bold;text-align:center;';
+  const body = rows.map((r, i) => {
+    const tag = i === 0 ? 'th' : 'td';
+    const style = i === 0 ? headStyle : cellStyle;
+    return '<tr>' + r.map((c) =>
+      '<' + tag + ' style="' + style + '">' + cellHTML(c) + '</' + tag + '>').join('') + '</tr>';
+  }).join('');
+  return '<table style="border-collapse:collapse;margin:4px 0">' + body + '</table>';
+}
+
 // updateComposeSignature 切换发件邮箱后更新编辑器中的签名
 function updateComposeSignature() {
+  if (!ckEditor) return; // 编辑器尚未初始化时，openCompose 会直接带上新签名
   const acc = state.composeAccount;
-  const editor = $('#editor');
-  const oldSig = editor.querySelector('.c-signature');
-  const newSigContent = acc.signature && acc.signature.trim()
-    ? signatureHTML(acc.signature)
-    : '';
-
-  if (oldSig && newSigContent) {
-    oldSig.outerHTML = newSigContent;
-  } else if (oldSig && !newSigContent) {
-    let prev = oldSig.previousSibling;
-    while (prev && prev.nodeName === 'BR') {
-      const toRemove = prev;
-      prev = prev.previousSibling;
-      toRemove.remove();
-    }
-    oldSig.remove();
-  } else if (!oldSig && newSigContent) {
-    editor.innerHTML += '<br><br>' + newSigContent;
+  const newSig = acc.signature && acc.signature.trim() ? signatureHTML(acc.signature) : '';
+  let html = ckEditor.getData();
+  // 匹配签名块及其前面的最多两个换行（签名始终位于正文末尾）
+  const sigRe = /(?:<br\s*\/?>\s*){0,2}<div class="c-signature">[\s\S]*?<\/div>\s*$/i;
+  if (newSig && sigRe.test(html)) {
+    html = html.replace(sigRe, '<br><br>' + newSig);
+  } else if (newSig) {
+    html = html + '<br><br>' + newSig;
+  } else {
+    html = html.replace(sigRe, '');
   }
+  ckEditor.setData(html);
 }
 
 async function openCompose(mode, m) {
@@ -1367,8 +1586,18 @@ async function openCompose(mode, m) {
   state.composeAccount = state.current;
 
   const cw = document.querySelector('#composeModal .compose-window');
-  cw.style.right = cw.style.bottom = cw.style.left = cw.style.top = '';
-  cw.style.width = cw.style.height = '';
+  cw.style.right = cw.style.bottom = '';
+  if (window.innerWidth > 640) {
+    // 桌面：屏幕居中，宽 1/2 屏宽，高 8/10 屏高
+    cw.style.left = '25vw';
+    cw.style.top = '10vh';
+    cw.style.width = '50vw';
+    cw.style.height = '80vh';
+  } else {
+    // 移动端：交给 CSS 整屏（100vw/100vh）
+    cw.style.left = cw.style.top = '';
+    cw.style.width = cw.style.height = '';
+  }
 
   renderFromPicker();
 
@@ -1376,11 +1605,14 @@ async function openCompose(mode, m) {
   rfCc.clear();
   rfBcc.clear();
   $('#cSubject').value = '';
-  $('#editor').innerHTML = '';
   $('#ccRow').classList.add('is-hidden');
   $('#bccRow').classList.add('is-hidden');
   renderComposeAtts();
 
+  // 先显示弹窗：CKEditor 需要容器可见时初始化
+  $('#composeModal').classList.remove('is-hidden');
+
+  let bodyHTML = '';
   const self = state.current.email.toLowerCase();
   const stripSelf = (list) => list.filter((a) => a.addr.toLowerCase() !== self);
 
@@ -1390,7 +1622,7 @@ async function openCompose(mode, m) {
 
   if (mode === 'new') {
     $('#composeTitle').textContent = '写邮件';
-    $('#editor').innerHTML = sigHTML; // 正文底部自动带签名
+    bodyHTML = sigHTML; // 正文底部自动带签名
   } else if (mode === 'reply' || mode === 'replyAll') {
     $('#composeTitle').textContent = mode === 'reply' ? '回复' : '回复全部';
     rfTo.add(m.fromName, m.fromAddr);
@@ -1406,11 +1638,11 @@ async function openCompose(mode, m) {
       $('#ccRow').classList.remove('is-hidden');
     }
     $('#cSubject').value = ensurePrefix(m.subject || '', 'Re');
-    $('#editor').innerHTML = sigHTML + replyQuoteHTML(m);
+    bodyHTML = sigHTML + replyQuoteHTML(m);
   } else if (mode === 'forward') {
     $('#composeTitle').textContent = '转发';
     $('#cSubject').value = ensurePrefix(m.subject || '', 'Fw');
-    $('#editor').innerHTML = sigHTML + forwardQuoteHTML(m);
+    bodyHTML = sigHTML + forwardQuoteHTML(m);
     // 转发原附件
     if (m.attachments && m.attachments.length) {
       toast('正在附带原邮件附件…');
@@ -1428,13 +1660,24 @@ async function openCompose(mode, m) {
     }
   }
 
-  $('#composeModal').classList.remove('is-hidden');
+  let ed;
+  try {
+    ed = await ensureComposeEditor();
+  } catch (e) {
+    toast('编辑器加载失败：' + e.message, 'error');
+    return;
+  }
+  ed.setData(bodyHTML);
+
   setTimeout(() => {
     if (mode === 'new') {
       rfTo.focus();
     } else {
-      $('#editor').focus();
-      placeCursorAtStart($('#editor')); // 光标落在签名与引用原文上方
+      // 光标落在签名与引用原文上方
+      ed.model.change((writer) => {
+        writer.setSelection(ed.model.document.getRoot(), 0);
+      });
+      ed.editing.view.focus();
     }
   }, 60);
 }
@@ -1444,17 +1687,6 @@ function signatureHTML(sig) {
   sig = (sig || '').trim();
   if (!sig) return '';
   return '<div class="c-signature">' + esc(sig).replace(/\r?\n/g, '<br>') + '</div>';
-}
-
-// placeCursorAtStart 把光标放到元素内容最开头。
-function placeCursorAtStart(node) {
-  const sel = window.getSelection();
-  if (!sel.rangeCount && !node.textContent) return;
-  const range = document.createRange();
-  range.selectNodeContents(node);
-  range.collapse(true);
-  sel.removeAllRanges();
-  sel.addRange(range);
 }
 
 function replyQuoteHTML(m) {
@@ -1560,15 +1792,25 @@ function renderComposeAtts() {
   });
 }
 
+// composeText 从编辑器 HTML 提取纯文本
+function composeText(html) {
+  if (!html) return '';
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  // 块级元素之间补换行，保留表格/段落的可读性
+  doc.body.querySelectorAll('p,div,br,tr').forEach((n) => n.append('\n'));
+  return (doc.body.textContent || '').replace(/\n{3,}/g, '\n\n').trim();
+}
+
 function collectMeta() {
   [rfTo, rfCc, rfBcc].forEach((f) => f.commitRaw());
+  const html = ckEditor ? ckEditor.getData() : '';
   return {
     to: rfTo.values(),
     cc: rfCc.values(),
     bcc: rfBcc.values(),
     subject: $('#cSubject').value,
-    text: $('#editor').innerText || '',
-    html: $('#editor').innerHTML || '',
+    text: composeText(html),
+    html,
   };
 }
 
@@ -2401,12 +2643,6 @@ function bindEvents() {
     $('#bccRow').classList.toggle('is-hidden', !cc);
     if (cc) rfCc.focus();
   });
-  document.querySelectorAll('.editor-toolbar [data-cmd]').forEach((b) => {
-    b.addEventListener('click', () => {
-      document.execCommand(b.dataset.cmd, false, null);
-      $('#editor').focus();
-    });
-  });
   $('#attachBtn').addEventListener('click', () => $('#attachInput').click());
   $('#attachInput').addEventListener('change', (e) => {
     for (const f of e.target.files) state.composeFiles.push(f);
@@ -2432,6 +2668,7 @@ function bindEvents() {
     $('#settingsModal').classList.add('is-hidden');
     showWelcome();
   });
+  $('#welcomeBack').addEventListener('click', backFromWelcome);
   $('#settingsBody').addEventListener('click', (e) => {
     const apply = e.target.closest('#applyDataDir');
     if (apply) { applyDataDirFlow(apply); return; }

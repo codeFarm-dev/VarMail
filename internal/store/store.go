@@ -114,6 +114,7 @@ CREATE TABLE IF NOT EXISTS messages (
     PRIMARY KEY (account_id, mailbox, uid)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_date ON messages(account_id, mailbox, date);
+CREATE INDEX IF NOT EXISTS idx_messages_msgid ON messages(account_id, message_id);
 
 CREATE TABLE IF NOT EXISTS contacts (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -284,9 +285,9 @@ func (s *Store) CreateAccount(a *Account) error {
 		passwordEnc = []byte{}
 	}
 	res, err := s.db.Exec(`INSERT INTO accounts
-(user_id, display_name, email, username, imap_host, imap_port, imap_security, smtp_host, smtp_port, smtp_security, password_enc, created_at, auth_method, oauth_access, oauth_refresh, oauth_expiry)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		a.UserID, a.DisplayName, a.Email, a.Username, a.IMAPHost, a.IMAPPort, a.IMAPSecurity,
+(user_id, display_name, remark, email, username, imap_host, imap_port, imap_security, smtp_host, smtp_port, smtp_security, password_enc, created_at, auth_method, oauth_access, oauth_refresh, oauth_expiry)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		a.UserID, a.DisplayName, a.Remark, a.Email, a.Username, a.IMAPHost, a.IMAPPort, a.IMAPSecurity,
 		a.SMTPHost, a.SMTPPort, a.SMTPSecurity, passwordEnc, a.CreatedAt.Unix(),
 		a.AuthMethod, a.OAuthAccess, a.OAuthRefresh, a.OAuthExpiry.Unix())
 	if err != nil {
@@ -520,6 +521,43 @@ func writeMessageRow(stmt *sql.Stmt, m *Message) error {
 	return err
 }
 
+// CountMessages 返回文件夹内已缓存的邮件行数。
+func (s *Store) CountMessages(accountID int64, mailbox string) (int, error) {
+	var n int
+	err := s.db.QueryRow(
+		`SELECT COUNT(*) FROM messages WHERE account_id=? AND mailbox=?`, accountID, mailbox).Scan(&n)
+	return n, err
+}
+
+// ExistingUIDs 返回给定 UID 中已缓存的集合。
+func (s *Store) ExistingUIDs(accountID int64, mailbox string, uids []uint32) (map[uint32]bool, error) {
+	out := make(map[uint32]bool)
+	if len(uids) == 0 {
+		return out, nil
+	}
+	placeholders := strings.Repeat("?,", len(uids))
+	placeholders = placeholders[:len(placeholders)-1]
+	args := make([]any, 0, len(uids)+2)
+	args = append(args, accountID, mailbox)
+	for _, u := range uids {
+		args = append(args, u)
+	}
+	rows, err := s.db.Query(
+		`SELECT uid FROM messages WHERE account_id=? AND mailbox=? AND uid IN (`+placeholders+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var u uint32
+		if err := rows.Scan(&u); err != nil {
+			return nil, err
+		}
+		out[u] = true
+	}
+	return out, rows.Err()
+}
+
 // ListMessages 返回文件夹内的邮件列表（按日期倒序）。
 func (s *Store) ListMessages(accountID int64, mailbox string, limit, offset int) ([]*Message, error) {
 	if limit <= 0 || limit > 500 {
@@ -627,6 +665,35 @@ func (s *Store) RefreshUnread(accountID int64, mailbox string) error {
 	return err
 }
 
+// AccountUnreadSummary 是单账号未读合计摘要。
+type AccountUnreadSummary struct {
+	AccountID int64  `json:"accountId"`
+	Email     string `json:"email"`
+	Remark    string `json:"remarkName"`
+	Unread    int    `json:"unread"`
+}
+
+// UnreadSummaryByUser 返回该用户全部邮箱的未读邮件数合计（按账号汇总 folders.unread）。
+func (s *Store) UnreadSummaryByUser(userID int64) ([]AccountUnreadSummary, error) {
+	rows, err := s.db.Query(
+		`SELECT a.id, a.email, a.remark, COALESCE(SUM(f.unread), 0)
+		 FROM accounts a LEFT JOIN folders f ON f.account_id=a.id
+		 WHERE a.user_id=? GROUP BY a.id ORDER BY a.id`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AccountUnreadSummary
+	for rows.Next() {
+		var s AccountUnreadSummary
+		if err := rows.Scan(&s.AccountID, &s.Email, &s.Remark, &s.Unread); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
 // FlagUpdate 是单封邮件的标记批量更新数据。
 type FlagUpdate struct {
 	UID                            uint32
@@ -658,6 +725,20 @@ WHERE account_id=? AND mailbox=? AND uid=?`)
 		}
 	}
 	return tx.Commit()
+}
+
+// HasSeenTwin 判断同一账号下其他文件夹中是否存在相同 Message-ID 且已读的缓存邮件。
+// 用于兜底：部分 IMAP 服务器（如 Outlook.com）把邮件移动到回收站后会丢失 \Seen，
+// 而移动可能发生在其他客户端，本地只能靠 Message-ID 关联。
+func (s *Store) HasSeenTwin(accountID int64, messageID, excludeMailbox string) bool {
+	if messageID == "" {
+		return false
+	}
+	var dummy int
+	err := s.db.QueryRow(
+		`SELECT 1 FROM messages WHERE account_id=? AND message_id=? AND mailbox<>? AND seen=1 LIMIT 1`,
+		accountID, messageID, excludeMailbox).Scan(&dummy)
+	return err == nil
 }
 
 // DeleteMessages 删除指定邮件的本地缓存。

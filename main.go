@@ -26,6 +26,14 @@ var webFS embed.FS
 //go:embed assets/varmail-notifier.exe
 var notifierEXE []byte
 
+// noCache 给响应加禁止缓存头，确保反向代理与浏览器每次都拿到最新静态资源。
+func noCache(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+		h.ServeHTTP(w, r)
+	})
+}
+
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
 	log.SetPrefix("[Varmail] ")
@@ -74,7 +82,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("读取内嵌静态资源失败：%v", err)
 	}
-	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
+	mux.Handle("GET /static/", noCache(http.StripPrefix("/static/", http.FileServer(http.FS(staticFS)))))
 
 	// 首页
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
@@ -84,6 +92,7 @@ func main() {
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 		_, _ = w.Write(index)
 	})
 
@@ -147,9 +156,9 @@ func resolveDataDir(explicit string) string {
 	return appconf.DefaultDir()
 }
 
-// backgroundSync 每 4 分钟为全部账号执行一次增量同步。
+// backgroundSync 每 1 分钟为全部账号执行一次增量同步。
 func backgroundSync(st *store.Store, mgr *mailbox.Manager) {
-	ticker := time.NewTicker(4 * time.Minute)
+	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
 
 	for range ticker.C {

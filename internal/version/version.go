@@ -4,4 +4,4 @@
 package version
 
 // Notifier 是 Windows 托盘提醒客户端的版本号，每次发布新客户端时递增。
-const Notifier = 3
+const Notifier = 5

@@ -6,7 +6,8 @@
   <title>Varmail 万脉邮箱</title>
   <link rel="icon" type="image/x-icon" href="/static/img/favicon.ico" />
   <link rel="apple-touch-icon" href="/static/img/icon-256.png" />
-  <link rel="stylesheet" href="/static/css/app.css" />
+  <link rel="stylesheet" href="/static/vendor/ckeditor5/ckeditor5.css?v=48.5.2-gpl1" />
+  <link rel="stylesheet" href="/static/css/app.css?v=20261012k" />
 </head>
 <body>
 
@@ -74,6 +75,9 @@
 <!-- ============ 添加邮箱账号引导 ============ -->
 <div id="welcome" class="welcome is-hidden">
   <div class="welcome-card">
+    <button type="button" id="welcomeBack" class="welcome-back is-hidden" title="关闭并返回邮箱" aria-label="关闭">
+      <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+    </button>
     <div class="welcome-brand">
       <svg class="brand-mark" viewBox="0 0 40 40" aria-hidden="true">
         <rect width="40" height="40" rx="10" fill="#0e9f8a"/>
@@ -91,6 +95,10 @@
       <label class="field">
         <span class="field-label">发件人昵称<span class="field-hint">（选填，如：张三）</span></span>
         <input type="text" id="fName" placeholder="收件人看到的你的名字" />
+      </label>
+      <label class="field">
+        <span class="field-label">邮箱备注<span class="field-hint">（选填，仅本机显示，左侧列表优先展示）</span></span>
+        <input type="text" id="fRemark" placeholder="如：工作邮箱、私人邮箱" />
       </label>
       <label class="field">
         <span class="field-label">邮箱地址</span>
@@ -322,20 +330,17 @@
       </div>
       <div class="compose-row"><input type="text" id="cSubject" class="compose-input" placeholder="主题" /></div>
 
-      <div class="editor-toolbar">
-        <button type="button" data-cmd="bold" title="加粗"><b>B</b></button>
-        <button type="button" data-cmd="italic" title="斜体"><i>I</i></button>
-        <button type="button" data-cmd="underline" title="下划线"><u>U</u></button>
-        <button type="button" data-cmd="insertUnorderedList" title="列表">≡</button>
-        <span class="toolbar-sep"></span>
+      <div class="attach-bar">
         <button type="button" id="attachBtn" title="添加附件">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.4 8.6-9.2 9.2a5.5 5.5 0 0 1-7.8-7.8l9.2-9.2a3.7 3.7 0 0 1 5.2 5.2l-9.2 9.2a1.8 1.8 0 0 1-2.6-2.6l8.5-8.5"/></svg>
-          附件
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.4 8.6-9.2 9.2a5.5 5.5 0 0 1-7.8-7.8l9.2-9.2a3.7 3.7 0 0 1 5.2 5.2l-9.2 9.2a1.8 1.8 0 0 1-2.6-2.6l8.5-8.5"/></svg>
+          添加附件
         </button>
         <input type="file" id="attachInput" class="is-hidden" multiple />
       </div>
 
-      <div class="editor" id="editor" contenteditable="true"></div>
+      <div class="editor-shell" id="editorShell">
+        <div class="editor" id="editor"></div>
+      </div>
 
       <div class="compose-attachments" id="composeAtts"></div>
     </div>
@@ -368,6 +373,7 @@
 
 <div id="toast" class="toast is-hidden"></div>
 
-<script src="/static/js/app.js"></script>
+<script src="/static/vendor/ckeditor5/ckeditor5.umd.js?v=48.5.2-gpl1"></script>
+<script src="/static/js/app.js?v=20261012k"></script>
 </body>
 </html>

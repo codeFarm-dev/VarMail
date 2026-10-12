@@ -4,12 +4,14 @@ package mailbox
 
 import (
 	"bytes"
-	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"mime"
 	"net"
+	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,7 +20,6 @@ import (
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
 	"github.com/emersion/go-message/charset"
-	"golang.org/x/oauth2"
 
 	"varmail/internal/cryptox"
 	xoauth2 "varmail/internal/mailbox/sasl"
@@ -123,34 +124,59 @@ func (m *Manager) ensureOAuthToken(a *store.Account) (string, error) {
 		return "", fmt.Errorf("解密 refresh token 失败：%w", err)
 	}
 
-	conf := &oauth2.Config{
-		ClientID: varmailoauth2.ClientID,
-		Scopes:   strings.Split(varmailoauth2.Scopes, " "),
-		Endpoint: oauth2.Endpoint{
-			AuthURL:  "https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize",
-			TokenURL: varmailoauth2.TokenURL(),
-		},
+	// 手动 POST 刷新端点：x/oauth2 库不暴露响应里的 scope 字段，
+	// 无法校验回显 scope 是否含 IMAP.AccessAsUser.All；手动解析可
+	// 在微软缩小 scope 时给出明确错误，而非 IMAP 的模糊提示。
+	form := url.Values{
+		"client_id":     {varmailoauth2.ClientID},
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {string(refresh)},
+		"scope":         {varmailoauth2.Scopes},
 	}
-	src := conf.TokenSource(context.Background(), &oauth2.Token{
-		RefreshToken: string(refresh),
-	})
-	newTok, err := src.Token()
+	resp, err := http.PostForm(varmailoauth2.TokenURL(), form)
 	if err != nil {
-		return "", fmt.Errorf("刷新 token 失败：%w", err)
+		return "", fmt.Errorf("请求刷新 token 失败：%w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("刷新 token 失败（%d）：%s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var wire struct {
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+		TokenType    string `json:"token_type"`
+		ExpiresIn    int64  `json:"expires_in"`
+		Scope        string `json:"scope"`
+	}
+	if err := json.Unmarshal(body, &wire); err != nil {
+		return "", fmt.Errorf("解析刷新响应失败：%w", err)
+	}
+	if wire.AccessToken == "" {
+		return "", fmt.Errorf("刷新响应缺少 access_token：%s", body)
+	}
+	// 校验回显 scope 含 IMAP 权限
+	if wire.Scope != "" && !strings.Contains(wire.Scope, "IMAP.AccessAsUser.All") {
+		return "", fmt.Errorf("刷新后的 token 缺少 IMAP 权限（实际 scope：%s），请删除账号重新授权", wire.Scope)
+	}
+
+	expiry := time.Now()
+	if wire.ExpiresIn > 0 {
+		expiry = expiry.Add(time.Duration(wire.ExpiresIn) * time.Second)
 	}
 
 	// 回存新 token
-	accessEnc, _ := m.cipher.Encrypt([]byte(newTok.AccessToken))
-	refreshEnc, _ := m.cipher.Encrypt([]byte(newTok.RefreshToken))
-	if err := m.store.SetOAuthTokens(a.ID, accessEnc, refreshEnc, newTok.Expiry); err != nil {
+	accessEnc, _ := m.cipher.Encrypt([]byte(wire.AccessToken))
+	refreshEnc, _ := m.cipher.Encrypt([]byte(wire.RefreshToken))
+	if err := m.store.SetOAuthTokens(a.ID, accessEnc, refreshEnc, expiry); err != nil {
 		return "", fmt.Errorf("保存新 token 失败：%w", err)
 	}
 	// 更新内存对象
 	a.OAuthAccess = accessEnc
 	a.OAuthRefresh = refreshEnc
-	a.OAuthExpiry = newTok.Expiry
+	a.OAuthExpiry = expiry
 
-	return newTok.AccessToken, nil
+	return wire.AccessToken, nil
 }
 
 // withClient 在账号的持久连接上执行操作；出错时自动重连并重试一次。
@@ -267,6 +293,10 @@ const (
 	maxSyncFolders  = 40
 )
 
+// FullMetaLimit 为"可完整缓存元数据"的文件夹邮件数上限：
+// 不超过该值的文件夹会拉取全部邮件元数据，列表条数与服务器总数一致。
+const FullMetaLimit = metaFetchCount
+
 // SyncResult 汇总一次同步的结果。
 type SyncResult struct {
 	Fetched int
@@ -349,6 +379,23 @@ func (m *Manager) syncFolder(c *imapclient.Client, a *store.Account, rawName str
 		}
 	}
 
+	// 判断是否为回收站：同步时对移入后丢失 \Seen 的已读邮件做兜底
+	isTrash := false
+	for _, attr := range strings.Fields(f.Attrs) {
+		if strings.EqualFold(attr, string(imap.MailboxAttrTrash)) {
+			isTrash = true
+		}
+	}
+	if !isTrash {
+		d := strings.ToLower(decodeUTF7(rawName))
+		for _, n := range nameFallbacks["trash"] {
+			if d == strings.ToLower(n) {
+				isTrash = true
+				break
+			}
+		}
+	}
+
 	if f.UIDValidity != 0 && f.UIDValidity != st.UIDValidity {
 		// 服务器 UID 重置，清空本地缓存
 		if err := m.store.DeleteFolderCache(a.ID, rawName); err != nil {
@@ -367,12 +414,23 @@ func (m *Manager) syncFolder(c *imapclient.Client, a *store.Account, rawName str
 
 	f.UIDValidity = st.UIDValidity
 	f.Total = int(numMsg)
-	f.Unread = int(numUnseen)
+	// 优先用 SEARCH UNSEAN 获取真实未读数：
+	// 部分 IMAP 服务器（如阿里企业邮箱 imap.mxhichina.com）的 STATUS NumUnseen 有缓存延迟，
+	// 会导致用户已读的邮件仍计入未读数。SEARCH UNSEAN 实时查询，更准确。
+	if sd, err := c.UIDSearch(&imap.SearchCriteria{
+		NotFlag: []imap.Flag{imap.FlagSeen},
+	}, nil).Wait(); err == nil && sd != nil {
+		f.Unread = len(sd.AllUIDs())
+	} else {
+		f.Unread = int(numUnseen) // 回退到 STATUS NumUnseen
+	}
 
 	if st.UIDNext <= 1 {
 		return m.store.UpdateFolderStatus(f)
 	}
 	highest := uint32(st.UIDNext - 1)
+
+	trashFixed := 0
 
 	fullStart := uint32(1)
 	incremental := false
@@ -380,11 +438,17 @@ func (m *Manager) syncFolder(c *imapclient.Client, a *store.Account, rawName str
 	case f.LastUID == 0:
 		fullStart = maxU32(1, highest-fullFetchCount+1)
 		metaStart := maxU32(1, highest-metaFetchCount+1)
+		// 小文件夹首次同步直接拉全量元数据：UID 稀疏（如回收站）时
+		// 最近 UID 窗口可能漏掉旧邮件，导致列表条数与文件夹总数不一致。
+		if numMsg > 0 && numMsg <= metaFetchCount {
+			metaStart = 1
+		}
 		if metaStart < fullStart {
 			metas, err := m.fetchMeta(c, a, rawName, metaStart, fullStart-1)
 			if err != nil {
 				return err
 			}
+			trashFixed += m.normalizeTrashSeen(c, a.ID, rawName, metas, isTrash)
 			if err := m.store.UpsertMessages(metas); err != nil {
 				return err
 			}
@@ -405,6 +469,7 @@ func (m *Manager) syncFolder(c *imapclient.Client, a *store.Account, rawName str
 		if err != nil {
 			return err
 		}
+		trashFixed += m.normalizeTrashSeen(c, a.ID, rawName, msgs, isTrash)
 		if err := m.store.UpsertMessages(msgs); err != nil {
 			return err
 		}
@@ -424,6 +489,38 @@ func (m *Manager) syncFolder(c *imapclient.Client, a *store.Account, rawName str
 		}
 	}
 
+	// 小文件夹全量元数据补漏：只补本地缺失的邮件（不覆盖已有行，避免抹掉预览）。
+	// 解决回收站等 UID 稀疏文件夹里旧邮件从未进入最近 UID 窗口、
+	// 文件夹灰色总数与列表实际条数不一致的问题。
+	if numMsg > 0 && numMsg <= metaFetchCount {
+		if cached, cerr := m.store.CountMessages(a.ID, rawName); cerr == nil && int(numMsg) > cached {
+			if all, ferr := m.fetchMeta(c, a, rawName, 1, highest); ferr == nil {
+				uids := make([]uint32, 0, len(all))
+				for _, mm := range all {
+					uids = append(uids, mm.UID)
+				}
+				if existing, eerr := m.store.ExistingUIDs(a.ID, rawName, uids); eerr == nil {
+					missing := make([]*store.Message, 0, len(all))
+					for _, mm := range all {
+						if !existing[mm.UID] {
+							missing = append(missing, mm)
+						}
+					}
+					if len(missing) > 0 {
+						trashFixed += m.normalizeTrashSeen(c, a.ID, rawName, missing, isTrash)
+						if err := m.store.UpsertMessages(missing); err != nil {
+							return err
+						}
+						if err := m.store.CollectAuto(a.UserID, contactsFromMessages(missing, isSent)); err != nil {
+							res.Errors = append(res.Errors, rawName+": 联系人采集失败")
+						}
+						res.Fetched += len(missing)
+					}
+				}
+			}
+		}
+	}
+
 	// 已缓存邮件的标记（已读/星标）全量对齐，兼容在其他客户端的改动
 	if uids, err := m.store.FlagRefreshUIDs(a.ID, rawName); err == nil && len(uids) > 0 && len(uids) <= 500 {
 		if err := m.refreshFlags(c, a, rawName, uids); err != nil {
@@ -431,8 +528,47 @@ func (m *Manager) syncFolder(c *imapclient.Client, a *store.Account, rawName str
 		}
 	}
 
+	// 回收站兜底补设已读后，重新统计未读数
+	if trashFixed > 0 {
+		if sd, err := c.UIDSearch(&imap.SearchCriteria{
+			NotFlag: []imap.Flag{imap.FlagSeen},
+		}, nil).Wait(); err == nil && sd != nil {
+			f.Unread = len(sd.AllUIDs())
+		}
+	}
+
 	f.LastUID = highest
 	return m.store.UpdateFolderStatus(f)
+}
+
+// normalizeTrashSeen 回收站已读兜底：当邮件从其他文件夹移入回收站后 \Seen 丢失
+// （实测 Outlook.com 持续存在该行为，且移动可能发生在其他客户端），
+// 依据 Message-ID 在本地缓存中找到同邮件的已读副本时，补设 \Seen 并修正本地状态。
+// 返回被修正的邮件数。
+func (m *Manager) normalizeTrashSeen(c *imapclient.Client, accountID int64, name string, msgs []*store.Message, isTrash bool) int {
+	if !isTrash {
+		return 0
+	}
+	mark := imap.UIDSet{}
+	for _, msg := range msgs {
+		if msg.Seen || msg.MessageID == "" {
+			continue
+		}
+		if m.store.HasSeenTwin(accountID, msg.MessageID, name) {
+			msg.Seen = true
+			mark.AddNum(imap.UID(msg.UID))
+		}
+	}
+	if len(mark) == 0 {
+		return 0
+	}
+	if err := c.Store(mark, &imap.StoreFlags{
+		Op: imap.StoreFlagsAdd, Silent: true,
+		Flags: []imap.Flag{imap.FlagSeen},
+	}, nil).Close(); err != nil {
+		return 0
+	}
+	return len(mark)
 }
 
 func fullFetchOptions(withBody bool) *imap.FetchOptions {
@@ -550,9 +686,10 @@ func messageFromFetch(buf *imapclient.FetchMessageBuffer, accountID int64, name 
 		if m.Date.IsZero() {
 			m.Date = env.Date
 		}
-		m.Subject = env.Subject
+		m.Subject = decodeWord(env.Subject)
+		m.MessageID = env.MessageID
 		if len(env.From) > 0 {
-			m.FromName = env.From[0].Name
+			m.FromName = decodeWord(env.From[0].Name)
 			m.FromAddr = env.From[0].Addr()
 		}
 		m.ToList = convertAddresses(env.To)
@@ -818,8 +955,50 @@ func (m *Manager) MoveMessages(a *store.Account, mailboxName string, uids []uint
 		for _, u := range uids {
 			set.AddNum(imap.UID(u))
 		}
-		if _, err := c.Move(set, dest).Wait(); err != nil {
+
+		// 移动前记录各邮件的已读状态：部分 IMAP 服务器（实测 Outlook.com）
+		// 在 MOVE 到已删除等文件夹后会短暂甚至持续丢失 \Seen 标志，
+		// 导致已读邮件在目标文件夹显示为未读。
+		srcUIDs, srcFlat := set.Nums()
+		seenSet := map[uint32]bool{}
+		if srcFlat {
+			if bufs, ferr := c.Fetch(set, &imap.FetchOptions{UID: true, Flags: true}).Collect(); ferr == nil {
+				for _, b := range bufs {
+					for _, f := range b.Flags {
+						if f == imap.FlagSeen {
+							seenSet[uint32(b.UID)] = true
+						}
+					}
+				}
+			}
+		}
+
+		md, err := c.Move(set, dest).Wait()
+		if err != nil {
 			return err
+		}
+
+		// 移动完成后，在目标文件夹为原本已读的邮件补设 \Seen。
+		// COPYUID 响应里源/目标 UID 列表按相同顺序一一对应。
+		if srcFlat && md != nil {
+			if dstSet, ok := md.DestUIDs.(imap.UIDSet); ok {
+				if dstUIDs, dstFlat := dstSet.Nums(); dstFlat && len(dstUIDs) == len(srcUIDs) {
+					mark := imap.UIDSet{}
+					for i, su := range srcUIDs {
+						if seenSet[uint32(su)] {
+							mark.AddNum(dstUIDs[i])
+						}
+					}
+					if len(mark) > 0 {
+						if _, serr := c.Select(dest, nil).Wait(); serr == nil {
+							_ = c.Store(mark, &imap.StoreFlags{
+								Op: imap.StoreFlagsAdd, Silent: true,
+								Flags: []imap.Flag{imap.FlagSeen},
+							}, nil).Close()
+						}
+					}
+				}
+			}
 		}
 		return nil
 	})
@@ -935,7 +1114,7 @@ func applyFlags(m *store.Message, flags []imap.Flag) {
 func convertAddresses(in []imap.Address) []store.Address {
 	out := make([]store.Address, 0, len(in))
 	for _, a := range in {
-		out = append(out, store.Address{Name: a.Name, Addr: a.Addr()})
+		out = append(out, store.Address{Name: decodeWord(a.Name), Addr: a.Addr()})
 	}
 	return out
 }
