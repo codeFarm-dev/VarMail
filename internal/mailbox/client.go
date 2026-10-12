@@ -127,7 +127,7 @@ func (m *Manager) ensureOAuthToken(a *store.Account) (string, error) {
 		ClientID: varmailoauth2.ClientID,
 		Scopes:   strings.Split(varmailoauth2.Scopes, " "),
 		Endpoint: oauth2.Endpoint{
-			AuthURL:  "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+			AuthURL:  "https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize",
 			TokenURL: varmailoauth2.TokenURL(),
 		},
 	}

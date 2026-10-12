@@ -96,7 +96,7 @@
         <span class="field-label">邮箱地址</span>
         <input type="email" id="fEmail" placeholder="you@example.com" required />
       </label>
-      <label class="field">
+      <label class="field" id="fPasswordField">
         <span class="field-label">密码 / 客户端授权码</span>
         <input type="password" id="fPassword" placeholder="163/QQ 等请填写客户端授权码" required />
       </label>
@@ -151,8 +151,9 @@
         <span class="spinner is-hidden"></span>
       </button>
 
-      <button type="button" class="btn-secondary btn-block" id="outlookOAuthBtn" style="margin-top:10px;display:none">
-        使用 Microsoft 账户授权登录（Outlook）
+      <button type="button" class="btn-primary btn-block" id="outlookOAuthBtn" style="margin-top:10px;display:none">
+        <span class="btn-label">使用 Microsoft 账户授权登录（Outlook）</span>
+        <span class="spinner is-hidden"></span>
       </button>
     </form>
   </div>
@@ -295,6 +296,17 @@
       </button>
     </header>
     <div class="compose-body">
+      <div class="compose-row from-row">
+        <span class="compose-field-label">发件人</span>
+        <div class="from-picker" id="cFromPicker">
+          <button type="button" class="from-trigger" id="cFromTrigger">
+            <span class="from-avatar" id="cFromAvatar">A</span>
+            <span class="from-text" id="cFromText">account@example.com</span>
+            <svg class="from-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <div class="from-dropdown is-hidden" id="cFromDropdown"></div>
+        </div>
+      </div>
       <div class="compose-row recipient-row">
         <span class="compose-field-label">收件人</span>
         <div class="recip-field" id="rfTo"><input type="text" class="recip-input" autocomplete="off" spellcheck="false" placeholder="输入姓名或邮箱，自动匹配联系人"/></div>

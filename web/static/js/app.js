@@ -17,6 +17,35 @@ function saveCollapsedAccs() {
   } catch (_) { /* 忽略 */ }
 }
 
+// 上次选中的账号与文件夹持久化（刷新后恢复）
+function saveLastView(accountId, view) {
+  try {
+    localStorage.setItem('varmail_last_view', JSON.stringify({ accountId, view }));
+  } catch (_) { /* 忽略 */ }
+}
+function loadLastView() {
+  try {
+    return JSON.parse(localStorage.getItem('varmail_last_view') || 'null');
+  } catch (_) { return null; }
+}
+
+// 上次打开的邮件持久化（刷新后恢复邮件详情）
+function saveLastOpen(mailbox, uid) {
+  try {
+    localStorage.setItem('varmail_last_open', JSON.stringify({ mailbox, uid }));
+  } catch (_) { /* 忽略 */ }
+}
+function loadLastOpen() {
+  try {
+    return JSON.parse(localStorage.getItem('varmail_last_open') || 'null');
+  } catch (_) { return null; }
+}
+function clearLastOpen() {
+  try {
+    localStorage.removeItem('varmail_last_open');
+  } catch (_) { /* 忽略 */ }
+}
+
 const state = {
   user: null,               // 当前登录的 Varmail 账号
   accounts: [],
@@ -34,6 +63,7 @@ const state = {
   selectMode: false,        // 列表编辑模式
   composeFiles: [],
   composeMode: 'new',
+  composeAccount: null,  // 当前写信窗口选中的发件账号
   popover: null,
   // 联系人
   mode: 'mail',           // mail | contacts
@@ -172,7 +202,10 @@ async function init() {
   if (!state.accounts.length) {
     showWelcome();
   } else {
-    await enterApp(state.accounts[0].id);
+    const last = loadLastView();
+    const accId = last && state.accounts.some(a => a.id === last.accountId)
+      ? last.accountId : state.accounts[0].id;
+    await enterApp(accId, last ? last.view : null);
   }
 }
 
@@ -258,14 +291,26 @@ function showWelcome() {
   setTimeout(() => $('#fEmail').focus(), 50);
 }
 
-async function enterApp(accountID) {
+async function enterApp(accountID, restoreView) {
   const acc = state.accounts.find((a) => a.id === accountID);
   if (!acc) return;
   state.current = acc;
   $('#welcome').classList.add('is-hidden');
   $('#app').classList.remove('is-hidden');
   await loadAllFolders();
-  await switchView({ type: 'folder', mailbox: 'INBOX' });
+  // 尝试恢复上次查看的文件夹，验证文件夹是否存在
+  let view = restoreView;
+  if (!view || view.type !== 'folder' ||
+      (view.mailbox !== 'INBOX' && !state.folders.some(f => f.name === view.mailbox))) {
+    view = { type: 'folder', mailbox: 'INBOX' };
+  }
+  // switchView 会清空 varmail_last_open，先读取再恢复
+  const savedOpen = loadLastOpen();
+  await switchView(view);
+  // 恢复上次打开的邮件（仅当邮箱文件夹匹配时）
+  if (savedOpen && view.type === 'folder' && savedOpen.mailbox === view.mailbox) {
+    await openMessage(savedOpen.mailbox, savedOpen.uid);
+  }
   document.body.classList.remove('reading-active');
 }
 
@@ -286,6 +331,13 @@ function setAddLoading(on) {
   btn.disabled = on;
   btn.querySelector('.btn-label').textContent = on ? '正在验证并连接…' : '登录并同步邮件';
   btn.querySelector('.spinner').classList.toggle('is-hidden', !on);
+  // Outlook 授权按钮同样显示加载态
+  const oaBtn = $('#outlookOAuthBtn');
+  if (oaBtn) {
+    oaBtn.disabled = on;
+    oaBtn.querySelector('.btn-label').textContent = on ? '正在发起授权…' : '使用 Microsoft 账户授权登录（Outlook）';
+    oaBtn.querySelector('.spinner').classList.toggle('is-hidden', !on);
+  }
 }
 
 function detectHint(emailAddr) {
@@ -330,17 +382,17 @@ async function startOutlookOAuth() {
 	    // 显示设备码和二维码，提示用户用手机扫码完成授权
 	    const errBox = $('#addError');
 	    errBox.innerHTML = `
-	      <div style="text-align:left;padding:16px;background:#f0f7ff;border-radius:8px">
-	        <div style="display:flex;gap:16px;align-items:flex-start">
-	          <div style="flex:1">
-	            <b style="font-size:15px">请用手机完成授权：</b><br><br>
-	            1. <b>手机扫码</b>右侧二维码，或访问 <a href="${verifyUrl}" target="_blank">${verifyUrl}</a><br>
-	            2. 输入设备码：<b style="font-size:20px;letter-spacing:3px;color:#0078d4">${userCode}</b><br>
-	            3. 登录您的 Microsoft 账号并同意授权<br><br>
-	            <span style="color:#666;font-size:13px">授权完成后此页面将自动继续…</span>
-	          </div>
-	          ${qrCode ? `<img src="${qrCode}" style="width:128px;height:128px;border:1px solid #ddd;border-radius:4px" alt="授权二维码">` : ''}
+	      <div class="oauth-box">
+	        <div class="oauth-text">
+	          <b class="oauth-title">请用手机完成授权：</b>
+	          <ol class="oauth-steps">
+	            <li><b>手机扫码</b>右侧二维码，或访问 <a href="${verifyUrl}" target="_blank">${verifyUrl}</a></li>
+	            <li>输入设备码：<b class="oauth-code">${userCode}</b></li>
+	            <li>登录您的 Microsoft 账号并同意授权</li>
+	          </ol>
+	          <span class="oauth-wait">授权完成后此页面将自动继续…</span>
 	        </div>
+	        ${qrCode ? `<div class="oauth-qr"><img src="${qrCode}" alt="授权二维码"></div>` : ''}
 	      </div>`;
 	    errBox.classList.remove('is-hidden');
 
@@ -462,6 +514,10 @@ const ICON = {
   junk: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
   trash: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>',
   folder: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9L9.6 4H4a2 2 0 0 0-2 2v12c0 1.1.9 2 2 2Z"/></svg>',
+  replyAll: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m8 7-5 5 5 5"/><path d="m14 7-5 5 5 5"/><path d="M8 12h13"/></svg>',
+  forward: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 7l5 5-5 5"/><path d="M3 12h18"/></svg>',
+  unread: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-10 5L2 7"/></svg>',
+  move: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9L9.6 4H4a2 2 0 0 0-2 2v12c0 1.1.9 2 2 2Z"/><path d="M12 11v6"/><path d="m9 14 3 3 3-3"/></svg>',
 };
 
 function folderIcon(special) {
@@ -563,6 +619,8 @@ async function switchView(v) {
   state.view = v;
   state.selected.clear();
   state.openKey = null;
+  clearLastOpen();
+  saveLastView(state.current.id, v);
   renderFolders();
   updateListHeading();
   renderReadingEmpty();
@@ -808,6 +866,7 @@ async function bulkOp(kind) {
 async function openMessage(mailboxName, uid) {
   const key = msgKey(mailboxName, uid);
   state.openKey = key;
+  saveLastOpen(mailboxName, uid);
   document.body.classList.add('reading-active');
   renderList(); // 更新高亮
 
@@ -855,6 +914,7 @@ function goBackFromReading() {
     return;
   }
   state.openKey = null;
+  clearLastOpen();
   renderList();
 }
 
@@ -869,11 +929,11 @@ function renderReading(m) {
        <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
      </button>
      <button class="tool-btn" data-act="reply">${ICON.sent}<span>回复</span></button>
-     <button class="tool-btn" data-act="replyAll"><span>回复全部</span></button>
-     <button class="tool-btn" data-act="forward"><span>转发</span></button>
+     <button class="tool-btn" data-act="replyAll">${ICON.replyAll}<span>回复全部</span></button>
+     <button class="tool-btn" data-act="forward">${ICON.forward}<span>转发</span></button>
      <span class="tool-sep"></span>
-     <button class="tool-btn" data-act="unread"><span>标为未读</span></button>
-     <button class="tool-btn" data-act="move"><span>移动到</span></button>
+     <button class="tool-btn" data-act="unread">${ICON.unread}<span>标为未读</span></button>
+     <button class="tool-btn" data-act="move">${ICON.move}<span>移动到</span></button>
      <span class="tool-spacer"></span>
      <button class="tool-btn is-danger" data-act="delete">
        ${ICON.trash}<span>${specialOfFolderName(m.mailbox) === 'trash' ? '彻底删除' : '删除'}</span>
@@ -1229,14 +1289,88 @@ class RecipientField {
   focus() { this.input.focus(); }
 }
 
+// renderFromPicker 渲染发件人下拉组件
+function renderFromPicker() {
+  const acc = state.composeAccount;
+  const label = acc.remark || acc.email;
+  $('#cFromAvatar').textContent = (label.charAt(0) || '?').toUpperCase();
+  $('#cFromText').textContent = label;
+
+  const dd = $('#cFromDropdown');
+  dd.innerHTML = state.accounts.map((a) => {
+    const l = a.remark || a.email;
+    const ch = (l.charAt(0) || '?').toUpperCase();
+    const isActive = a.id === acc.id;
+    return '<div class="from-option' + (isActive ? ' active' : '') + '" data-acc="' + a.id + '">' +
+      '<span class="from-avatar">' + esc(ch) + '</span>' +
+      '<div class="from-option-info">' +
+        '<div class="from-option-name">' + esc(l) + '</div>' +
+        '<div class="from-option-email">' + esc(a.email) + '</div>' +
+      '</div>' +
+      '<svg class="from-option-check" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>' +
+    '</div>';
+  }).join('');
+}
+
+function toggleFromDropdown() {
+  const dd = $('#cFromDropdown');
+  const trigger = $('#cFromTrigger');
+  const open = dd.classList.toggle('is-hidden') === false;
+  trigger.classList.toggle('open', open);
+  if (open) {
+    dd.querySelectorAll('.from-option').forEach((opt) => {
+      opt.onclick = () => {
+        const accId = parseInt(opt.dataset.acc, 10);
+        const acc = state.accounts.find((a) => a.id === accId);
+        if (acc) {
+          state.composeAccount = acc;
+          renderFromPicker();
+          updateComposeSignature();
+        }
+        closeFromDropdown();
+      };
+    });
+  }
+}
+function closeFromDropdown() {
+  $('#cFromDropdown').classList.add('is-hidden');
+  $('#cFromTrigger').classList.remove('open');
+}
+
+// updateComposeSignature 切换发件邮箱后更新编辑器中的签名
+function updateComposeSignature() {
+  const acc = state.composeAccount;
+  const editor = $('#editor');
+  const oldSig = editor.querySelector('.c-signature');
+  const newSigContent = acc.signature && acc.signature.trim()
+    ? signatureHTML(acc.signature)
+    : '';
+
+  if (oldSig && newSigContent) {
+    oldSig.outerHTML = newSigContent;
+  } else if (oldSig && !newSigContent) {
+    let prev = oldSig.previousSibling;
+    while (prev && prev.nodeName === 'BR') {
+      const toRemove = prev;
+      prev = prev.previousSibling;
+      toRemove.remove();
+    }
+    oldSig.remove();
+  } else if (!oldSig && newSigContent) {
+    editor.innerHTML += '<br><br>' + newSigContent;
+  }
+}
+
 async function openCompose(mode, m) {
   state.composeMode = mode;
   state.composeFiles = [];
+  state.composeAccount = state.current;
 
-  // 复位悬浮窗位置与尺寸到默认（右下角）
   const cw = document.querySelector('#composeModal .compose-window');
   cw.style.right = cw.style.bottom = cw.style.left = cw.style.top = '';
   cw.style.width = cw.style.height = '';
+
+  renderFromPicker();
 
   rfTo.clear();
   rfCc.clear();
@@ -1250,8 +1384,8 @@ async function openCompose(mode, m) {
   const self = state.current.email.toLowerCase();
   const stripSelf = (list) => list.filter((a) => a.addr.toLowerCase() !== self);
 
-  const sigHTML = state.current.signature && state.current.signature.trim()
-    ? '<br><br>' + signatureHTML(state.current.signature)
+  const sigHTML = state.composeAccount.signature && state.composeAccount.signature.trim()
+    ? '<br><br>' + signatureHTML(state.composeAccount.signature)
     : '';
 
   if (mode === 'new') {
@@ -1465,7 +1599,7 @@ async function submitSend() {
   btn.querySelector('.btn-label').textContent = '发送中…';
   btn.querySelector('.spinner').classList.remove('is-hidden');
   try {
-    await request('POST', '/api/accounts/' + state.current.id + '/send', fd);
+    await request('POST', '/api/accounts/' + state.composeAccount.id + '/send', fd);
     closeCompose();
     toast('邮件发送成功', 'success');
     setTimeout(() => loadView(true), 1500);
@@ -1489,7 +1623,7 @@ async function submitDraft() {
   for (const f of state.composeFiles) fd.append('attachment', f, f.name);
 
   try {
-    await request('POST', '/api/accounts/' + state.current.id + '/draft', fd);
+    await request('POST', '/api/accounts/' + state.composeAccount.id + '/draft', fd);
     closeCompose();
     toast('已保存到草稿箱', 'success');
   } catch (e) {
@@ -2034,11 +2168,18 @@ function bindEvents() {
       hint.innerHTML = h.text;
       hint.classList.remove('is-hidden');
     }
-    // Outlook 域名显示 OAuth 按钮，隐藏密码登录按钮
+    // Outlook 域名：隐藏密码输入框与密码登录按钮，改为 Microsoft 授权按钮
     const domain = ($('#fEmail').value.split('@')[1] || '').toLowerCase();
     const isOutlook = ['outlook.com', 'hotmail.com', 'live.com', 'msn.com'].includes(domain);
-    $('#outlookOAuthBtn').style.display = isOutlook ? 'block' : 'none';
-    $('#addSubmit').style.display = isOutlook ? 'none' : 'block';
+    $('#outlookOAuthBtn').style.display = isOutlook ? 'flex' : 'none';
+    $('#addSubmit').style.display = isOutlook ? 'none' : 'flex';
+    $('#fPasswordField').style.display = isOutlook ? 'none' : '';
+    if (isOutlook) {
+      $('#fPassword').required = false;
+      $('#fPassword').value = '';
+    } else {
+      $('#fPassword').required = true;
+    }
   });
   $('#outlookOAuthBtn').addEventListener('click', startOutlookOAuth);
   $('#advancedToggle').addEventListener('click', () => {
@@ -2250,6 +2391,10 @@ function bindEvents() {
   /* 写信 */
   $('#composeClose').addEventListener('click', closeCompose);
   $('#composeBtn').addEventListener('click', closeDrawer);
+  $('#cFromTrigger').addEventListener('click', toggleFromDropdown);
+  document.addEventListener('click', (e) => {
+    if (!$('#cFromPicker').contains(e.target)) closeFromDropdown();
+  });
   enableComposeDrag();
   $('#ccToggle').addEventListener('click', () => {
     const cc = $('#ccRow').classList.toggle('is-hidden') === false;

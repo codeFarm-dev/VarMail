@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -22,8 +23,8 @@ const (
 )
 
 var (
-	deviceCodeURL = "https://login.microsoftonline.com/common/oauth2/v2.0/devicecode"
-	tokenURL      = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+	deviceCodeURL = "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode"
+	tokenURL      = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
 )
 
 // TokenURL 返回 token 端点（供刷新 token 使用）。
@@ -122,11 +123,36 @@ func (f *Flow) tryToken() (*oauth2.Token, bool, error) {
 
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode == http.StatusOK {
-		var tok oauth2.Token
-		if err := json.Unmarshal(body, &tok); err != nil {
+		// 注意：x/oauth2 v0.37.0 的 Token 不再把 expires_in 自动换算为 Expiry
+		// （新增独立 ExpiresIn 字段，由调用方自行换算）。直接 Unmarshal 到
+		// oauth2.Token 会导致 Expiry 零值、每次使用都被误判过期而强制刷新。
+		var wire struct {
+			AccessToken  string `json:"access_token"`
+			RefreshToken string `json:"refresh_token"`
+			TokenType    string `json:"token_type"`
+			ExpiresIn    int64  `json:"expires_in"`
+			Scope        string `json:"scope"`
+		}
+		if err := json.Unmarshal(body, &wire); err != nil {
 			return nil, false, fmt.Errorf("解析 token 失败：%w", err)
 		}
-		return &tok, true, nil
+		if wire.AccessToken == "" {
+			return nil, false, fmt.Errorf("token 响应缺少 access_token：%s", body)
+		}
+		tok := &oauth2.Token{
+			AccessToken:  wire.AccessToken,
+			RefreshToken: wire.RefreshToken,
+			TokenType:    wire.TokenType,
+		}
+		if wire.ExpiresIn > 0 {
+			tok.Expiry = time.Now().Add(time.Duration(wire.ExpiresIn) * time.Second)
+		}
+		// 微软会在响应中回显实际授予的 scope；缺少 IMAP 权限时快速失败，
+		// 避免后续 IMAP 登录才报含义模糊的 "User is authenticated but not connected"。
+		if wire.Scope != "" && !strings.Contains(wire.Scope, "IMAP.AccessAsUser.All") {
+			return nil, false, fmt.Errorf("授权响应缺少 IMAP 权限（实际 scope：%s），请在 Azure 应用中确认已授予 IMAP.AccessAsUser.All 并重新授权", wire.Scope)
+		}
+		return tok, true, nil
 	}
 
 	// 400 系列错误：authorization_pending / slow_down / expired_token 等
