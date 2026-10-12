@@ -550,7 +550,7 @@ function isActiveStarred(accId) {
 function folderItemHTML(accId, f) {
   const badge = f.unread > 0
     ? `<span class="fi-badge">${f.unread > 999 ? '999+' : f.unread}</span>`
-    : (f.complete && f.total > 0 ? '<span class="fi-badge is-muted">' + f.total + '</span>' : '');
+    : '';
   return `<button class="folder-item ${isActiveFolder(accId, f.name) ? 'is-active' : ''}" data-acc="${accId}" data-folder="${esc(f.name)}">
     ${folderIcon(f.special)}
     <span class="fi-name">${esc(f.displayName)}</span>
