@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     smtp_port     INTEGER NOT NULL,
     smtp_security TEXT NOT NULL DEFAULT 'ssl',
     signature     TEXT NOT NULL DEFAULT '',
+    sync_range    TEXT NOT NULL DEFAULT 'all',
     password_enc  BLOB NOT NULL,
     created_at    INTEGER NOT NULL
 );
@@ -156,6 +157,12 @@ CREATE TABLE IF NOT EXISTS app_meta (
 	// 旧库迁移：accounts 表补充 remark 列（邮箱备注名）
 	if !s.hasColumn("accounts", "remark") {
 		if _, err := s.db.Exec(`ALTER TABLE accounts ADD COLUMN remark TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	// 旧库迁移：accounts 表补充 sync_range 列（首次收取历史邮件范围）
+	if !s.hasColumn("accounts", "sync_range") {
+		if _, err := s.db.Exec(`ALTER TABLE accounts ADD COLUMN sync_range TEXT NOT NULL DEFAULT 'all'`); err != nil {
 			return err
 		}
 	}
@@ -284,12 +291,16 @@ func (s *Store) CreateAccount(a *Account) error {
 	if passwordEnc == nil {
 		passwordEnc = []byte{}
 	}
+	syncRange := a.SyncRange
+	if syncRange == "" {
+		syncRange = SyncRangeAll
+	}
 	res, err := s.db.Exec(`INSERT INTO accounts
-(user_id, display_name, remark, email, username, imap_host, imap_port, imap_security, smtp_host, smtp_port, smtp_security, password_enc, created_at, auth_method, oauth_access, oauth_refresh, oauth_expiry)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+(user_id, display_name, remark, email, username, imap_host, imap_port, imap_security, smtp_host, smtp_port, smtp_security, password_enc, created_at, auth_method, oauth_access, oauth_refresh, oauth_expiry, sync_range)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		a.UserID, a.DisplayName, a.Remark, a.Email, a.Username, a.IMAPHost, a.IMAPPort, a.IMAPSecurity,
 		a.SMTPHost, a.SMTPPort, a.SMTPSecurity, passwordEnc, a.CreatedAt.Unix(),
-		a.AuthMethod, a.OAuthAccess, a.OAuthRefresh, a.OAuthExpiry.Unix())
+		a.AuthMethod, a.OAuthAccess, a.OAuthRefresh, a.OAuthExpiry.Unix(), syncRange)
 	if err != nil {
 		return err
 	}
@@ -319,13 +330,13 @@ func (s *Store) SetOAuthTokens(id int64, accessEnc, refreshEnc []byte, expiry ti
 // ListAccounts 返回指定用户的全部邮箱账号（按添加顺序）。
 func (s *Store) ListAccounts(userID int64) ([]*Account, error) {
 	return s.queryAccounts(`SELECT id, user_id, display_name, remark, email, username, imap_host, imap_port, imap_security,
-smtp_host, smtp_port, smtp_security, signature, password_enc, created_at, auth_method, oauth_access, oauth_refresh, oauth_expiry FROM accounts WHERE user_id=? ORDER BY id`, userID)
+smtp_host, smtp_port, smtp_security, signature, sync_range, password_enc, created_at, auth_method, oauth_access, oauth_refresh, oauth_expiry FROM accounts WHERE user_id=? ORDER BY id`, userID)
 }
 
 // ListAllAccounts 返回全部账号（后台同步等系统任务使用）。
 func (s *Store) ListAllAccounts() ([]*Account, error) {
 	return s.queryAccounts(`SELECT id, user_id, display_name, remark, email, username, imap_host, imap_port, imap_security,
-smtp_host, smtp_port, smtp_security, signature, password_enc, created_at, auth_method, oauth_access, oauth_refresh, oauth_expiry FROM accounts ORDER BY id`)
+smtp_host, smtp_port, smtp_security, signature, sync_range, password_enc, created_at, auth_method, oauth_access, oauth_refresh, oauth_expiry FROM accounts ORDER BY id`)
 }
 
 func (s *Store) queryAccounts(q string, args ...any) ([]*Account, error) {
@@ -340,7 +351,7 @@ func (s *Store) queryAccounts(q string, args ...any) ([]*Account, error) {
 		a := &Account{}
 		var ts, oauthExpiry int64
 		if err := rows.Scan(&a.ID, &a.UserID, &a.DisplayName, &a.Remark, &a.Email, &a.Username, &a.IMAPHost, &a.IMAPPort,
-			&a.IMAPSecurity, &a.SMTPHost, &a.SMTPPort, &a.SMTPSecurity, &a.Signature, &a.PasswordEnc, &ts,
+			&a.IMAPSecurity, &a.SMTPHost, &a.SMTPPort, &a.SMTPSecurity, &a.Signature, &a.SyncRange, &a.PasswordEnc, &ts,
 			&a.AuthMethod, &a.OAuthAccess, &a.OAuthRefresh, &oauthExpiry); err != nil {
 			return nil, err
 		}
@@ -356,9 +367,9 @@ func (s *Store) GetAccount(id int64) (*Account, error) {
 	a := &Account{}
 	var ts, oauthExpiry int64
 	err := s.db.QueryRow(`SELECT id, user_id, display_name, remark, email, username, imap_host, imap_port, imap_security,
-smtp_host, smtp_port, smtp_security, signature, password_enc, created_at, auth_method, oauth_access, oauth_refresh, oauth_expiry FROM accounts WHERE id=?`, id).
+smtp_host, smtp_port, smtp_security, signature, sync_range, password_enc, created_at, auth_method, oauth_access, oauth_refresh, oauth_expiry FROM accounts WHERE id=?`, id).
 		Scan(&a.ID, &a.UserID, &a.DisplayName, &a.Remark, &a.Email, &a.Username, &a.IMAPHost, &a.IMAPPort,
-			&a.IMAPSecurity, &a.SMTPHost, &a.SMTPPort, &a.SMTPSecurity, &a.Signature, &a.PasswordEnc, &ts,
+			&a.IMAPSecurity, &a.SMTPHost, &a.SMTPPort, &a.SMTPSecurity, &a.Signature, &a.SyncRange, &a.PasswordEnc, &ts,
 			&a.AuthMethod, &a.OAuthAccess, &a.OAuthRefresh, &oauthExpiry)
 	if err != nil {
 		return nil, err
@@ -372,7 +383,7 @@ smtp_host, smtp_port, smtp_security, signature, password_enc, created_at, auth_m
 func (s *Store) GetAccountByEmail(email string) (*Account, error) {
 	rows, err := s.queryAccounts(
 		`SELECT id, user_id, display_name, remark, email, username, imap_host, imap_port, imap_security,
-smtp_host, smtp_port, smtp_security, signature, password_enc, created_at, auth_method, oauth_access, oauth_refresh, oauth_expiry FROM accounts WHERE email=?`, email)
+smtp_host, smtp_port, smtp_security, signature, sync_range, password_enc, created_at, auth_method, oauth_access, oauth_refresh, oauth_expiry FROM accounts WHERE email=?`, email)
 	if err != nil {
 		return nil, err
 	}

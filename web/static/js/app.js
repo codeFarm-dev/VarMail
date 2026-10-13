@@ -412,6 +412,7 @@ async function startOutlookOAuth() {
         const q = new URLSearchParams({
           sessionId, email, displayName,
           remark: $('#fRemark').value.trim(),
+          range: $('#fRange').value,
         });
         const acc = await api.get('/api/oauth/status?' + q);
         if (acc && acc.id) {
@@ -460,6 +461,7 @@ async function submitAddAccount(ev) {
   const body = {
     displayName: $('#fName').value.trim(),
     remark: $('#fRemark').value.trim(),
+    syncRange: $('#fRange').value,
     email, password,
     username: $('#fUsername').value.trim(),
     imapHost: $('#fImapHost').value.trim(),
@@ -1801,9 +1803,78 @@ function composeText(html) {
   return (doc.body.textContent || '').replace(/\n{3,}/g, '\n\n').trim();
 }
 
+// fixPastedTables 修复 CKEditor 粘贴 Office 表格时丢失的边框宽度/样式：
+// border-style:solid 但缺 border-*-width 时浏览器按 medium(~3px) 渲染（边框过粗）；
+// 只有 border-*-color 而无 style 的边则完全不显示（边框缺失）。
+// 按单元格残留的 style/color 补回每边 0.5pt 宽度与 solid 样式，还原 Office 原始细线表格。
+function fixPastedTables(html) {
+  if (!/<table/i.test(html)) return html;
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const cells = doc.querySelectorAll('table td, table th');
+  if (!cells.length) return html;
+  const STYLE_KW = new Set(['none', 'hidden', 'dotted', 'dashed', 'solid', 'double', 'groove', 'ridge', 'inset', 'outset']);
+  const isLen = (t) => t === '0' || /^-?\d+(\.\d+)?(px|pt|em|rem|%|ex|ch|vw|vh|cm|mm|in|pc)$/i.test(t);
+  // 展开 1-4 值 shorthand 到 [top,right,bottom,left]
+  const expand4 = (v) => {
+    const p = v.trim().split(/\s+/);
+    if (p.length === 1) return [p[0], p[0], p[0], p[0]];
+    if (p.length === 2) return [p[0], p[1], p[0], p[1]];
+    if (p.length === 3) return [p[0], p[1], p[2], p[1]];
+    return [p[0], p[1], p[2], p[3]];
+  };
+  cells.forEach((el) => {
+    const style = el.getAttribute('style') || '';
+    if (!/border/i.test(style)) return;
+    const decls = [];
+    style.split(';').forEach((d) => {
+      const i = d.indexOf(':');
+      if (i > 0) decls.push([d.slice(0, i).trim().toLowerCase(), d.slice(i + 1).trim()]);
+    });
+    const get = (name) => {
+      for (let k = decls.length - 1; k >= 0; k--) if (decls[k][0] === name) return decls[k][1];
+      return '';
+    };
+    // 每边的 style/width/color：显式 per-edge > border-style/width/color shorthand > border shorthand
+    const edgeStyle = ['', '', '', ''];
+    const edgeWidth = ['', '', '', ''];
+    const edgeColor = ['', '', '', ''];
+    const names = ['top', 'right', 'bottom', 'left'];
+    names.forEach((n, idx) => {
+      let s = get('border-' + n + '-style');
+      let w = get('border-' + n + '-width');
+      let c = get('border-' + n + '-color');
+      if (!s && get('border-style')) s = expand4(get('border-style'))[idx];
+      if (!w && get('border-width')) w = expand4(get('border-width'))[idx];
+      if (!c && get('border-color')) c = expand4(get('border-color'))[idx];
+      const bs = get('border');
+      if (bs && (!s || !w || !c)) {
+        bs.split(/\s+/).forEach((t) => {
+          if (!t) return;
+          if (STYLE_KW.has(t.toLowerCase())) { if (!s) s = t; }
+          else if (isLen(t)) { if (!w) w = t; }
+          else if (!c) c = t;
+        });
+      }
+      edgeStyle[idx] = s; edgeWidth[idx] = w; edgeColor[idx] = c;
+    });
+    const add = [];
+    names.forEach((n, idx) => {
+      const s = edgeStyle[idx], w = edgeWidth[idx], c = edgeColor[idx];
+      const shown = s && s.toLowerCase() !== 'none' && s.toLowerCase() !== 'hidden';
+      if (shown && !w) add.push('border-' + n + '-width:0.5pt');
+      if (!s && c) {
+        add.push('border-' + n + '-style:solid');
+        if (!w) add.push('border-' + n + '-width:0.5pt');
+      }
+    });
+    if (add.length) el.setAttribute('style', style.replace(/;?\s*$/, ';') + add.join(';'));
+  });
+  return doc.body.innerHTML;
+}
+
 function collectMeta() {
   [rfTo, rfCc, rfBcc].forEach((f) => f.commitRaw());
-  const html = ckEditor ? ckEditor.getData() : '';
+  const html = ckEditor ? fixPastedTables(ckEditor.getData()) : '';
   return {
     to: rfTo.values(),
     cc: rfCc.values(),
@@ -1884,6 +1955,8 @@ function openSettings() {
 }
 
 function renderSettings() {
+  // 重建设置面板前，停掉旧的首收进度轮询
+  stopSyncProgressTimer();
   $('#settingsTitle').textContent =
     '账号管理' + (state.user ? ' · ' + state.user.displayName : '');
   const body = $('#settingsBody');
@@ -1931,7 +2004,10 @@ function renderSettings() {
     renderGeneralSettings(panel);
   } else {
     const a = state.accounts.find((x) => x.id === state.settingsSel);
-    if (a) renderAccountSettings(panel, a);
+    if (a) {
+      renderAccountSettings(panel, a);
+      startSyncProgressTimer(a);
+    }
   }
   layout.appendChild(panel);
 
@@ -1950,6 +2026,15 @@ function renderAccountSettings(panel, a) {
      </div>
      <button class="s-remove" data-remove-id="${a.id}">删除账号</button>
      </div>
+     <div class="s-syncprog is-hidden" id="syncProg-${a.id}">
+       <div class="s-syncprog-head">
+         <span class="s-syncprog-label">正在收取历史邮件…</span>
+         <span class="s-syncprog-pct" id="syncProgPct-${a.id}">0%</span>
+       </div>
+       <div class="s-syncprog-track"><div class="s-syncprog-fill" id="syncProgFill-${a.id}"></div></div>
+       <div class="s-syncprog-detail" id="syncProgDetail-${a.id}"></div>
+       <div class="s-syncprog-err" id="syncProgErr-${a.id}"></div>
+     </div>
      <div class="s-naming">
        <label class="s-sig-label" for="remarkInput-${a.id}">邮箱备注名（仅本机显示，左侧列表与设置优先显示备注名）</label>
        <input type="text" id="remarkInput-${a.id}" class="s-sig-input" maxlength="100" placeholder="如：工作邮箱" value="${esc(a.remark || '')}">
@@ -1964,6 +2049,71 @@ function renderAccountSettings(panel, a) {
        <div class="s-sig-actions"><button type="button" class="mini-btn" data-sig-save="${a.id}">保存签名</button></div>
      </div>`;
   panel.appendChild(row);
+}
+
+/* 后台首收进度轮询：仅在设置界面的账号面板打开时运行，收取完成自动隐藏 */
+function stopSyncProgressTimer() {
+  state.syncProgToken = null;
+  if (state.syncProgTimer) {
+    clearInterval(state.syncProgTimer);
+    state.syncProgTimer = null;
+  }
+}
+
+function startSyncProgressTimer(a) {
+  stopSyncProgressTimer();
+  const token = {};
+  state.syncProgToken = token;
+
+  const tick = async () => {
+    let p;
+    try {
+      p = await api.get('/api/accounts/' + a.id + '/sync-progress');
+    } catch (_) { return; }
+    // 面板已切换或设置已关闭：丢弃过期回调，避免误停新轮询
+    if (state.syncProgToken !== token) return;
+    const box = document.getElementById('syncProg-' + a.id);
+    if (!box) { stopSyncProgressTimer(); return; }
+    const pctEl = document.getElementById('syncProgPct-' + a.id);
+    const fillEl = document.getElementById('syncProgFill-' + a.id);
+    const detailEl = document.getElementById('syncProgDetail-' + a.id);
+    const errEl = document.getElementById('syncProgErr-' + a.id);
+
+    if (p && p.running) {
+      token.wasRunning = true;
+      box.classList.remove('is-hidden');
+      errEl.textContent = '';
+      const pct = Math.max(0, Math.min(100, p.percent || 0));
+      pctEl.textContent = pct + '%';
+      fillEl.style.width = pct + '%';
+      const parts = [];
+      if (p.total > 0) parts.push('已收 ' + p.done + ' / 共 ' + p.total + ' 封');
+      if (p.foldersTotal > 0) parts.push('文件夹 ' + p.foldersDone + '/' + p.foldersTotal);
+      detailEl.textContent = parts.join(' · ');
+      return;
+    }
+
+    // 已不在运行
+    if (token.wasRunning && p && p.error) {
+      // 收取失败：保留进度条区域并展示错误
+      box.classList.remove('is-hidden');
+      errEl.textContent = '收取出错：' + p.error;
+    } else {
+      box.classList.add('is-hidden');
+      if (token.wasRunning) {
+        toast('历史邮件收取完成', 'success');
+        loadAllFolders().catch(() => {});
+        const modalHidden = $('#settingsModal').classList.contains('is-hidden');
+        if (!modalHidden && state.current && state.current.id === a.id) {
+          loadView(true).catch(() => {});
+        }
+      }
+    }
+    stopSyncProgressTimer();
+  };
+
+  tick();
+  state.syncProgTimer = setInterval(tick, 2000);
 }
 
 function renderGeneralSettings(panel) {
@@ -2041,6 +2191,7 @@ async function removeAccount(id, btn) {
     }
     if (state.current.id === id) {
       $('#settingsModal').classList.add('is-hidden');
+      stopSyncProgressTimer();
       if (!state.accounts.length) {
         state.current = null;
         showWelcome();
@@ -2662,10 +2813,12 @@ function bindEvents() {
   /* 设置 */
   $('#settingsClose').addEventListener('click', () => {
     $('#settingsModal').classList.add('is-hidden');
+    stopSyncProgressTimer();
     syncActiveTab();
   });
   $('#addAnotherBtn').addEventListener('click', () => {
     $('#settingsModal').classList.add('is-hidden');
+    stopSyncProgressTimer();
     showWelcome();
   });
   $('#welcomeBack').addEventListener('click', backFromWelcome);
@@ -2708,6 +2861,7 @@ function bindEvents() {
   $('#settingsModal').addEventListener('mousedown', (e) => {
     if (e.target === $('#settingsModal')) {
       $('#settingsModal').classList.add('is-hidden');
+      stopSyncProgressTimer();
       syncActiveTab();
     }
   });
@@ -2726,6 +2880,7 @@ function bindEvents() {
       if (!$('#composeModal').classList.contains('is-hidden')) closeCompose();
       if (!$('#settingsModal').classList.contains('is-hidden')) {
         $('#settingsModal').classList.add('is-hidden');
+        stopSyncProgressTimer();
         syncActiveTab();
       }
       closePopover();

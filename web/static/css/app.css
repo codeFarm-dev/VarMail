@@ -963,6 +963,30 @@ body.select-mode .mi-check { display: flex; }
 }
 .s-remove:hover { color: var(--danger); border-color: var(--danger); }
 
+/* 后台首收邮件进度条 */
+.s-syncprog {
+  margin: 12px 0 2px;
+  padding: 11px 13px;
+  background: #f1f8f6;
+  border: 1px solid #cfe7e1;
+  border-radius: 8px;
+}
+.s-syncprog-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.s-syncprog-label { font-size: 12.5px; font-weight: 600; color: #0b7a6b; }
+.s-syncprog-pct { font-size: 12.5px; font-weight: 700; color: var(--brand); }
+.s-syncprog-track {
+  height: 8px; border-radius: 6px;
+  background: #dcebe7; overflow: hidden;
+}
+.s-syncprog-fill {
+  height: 100%; width: 0;
+  border-radius: 6px;
+  background: var(--brand);
+  transition: width .35s ease;
+}
+.s-syncprog-detail { font-size: 11.5px; color: var(--faint); margin-top: 7px; }
+.s-syncprog-err { font-size: 12px; color: var(--danger); margin-top: 7px; }
+
 /* 数据目录设置 */
 .s-section {
   margin: 6px 4px 10px;

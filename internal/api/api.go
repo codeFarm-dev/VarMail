@@ -94,6 +94,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/oauth/status", s.requireAuth(s.oauthStatus))
 	mux.HandleFunc("DELETE /api/accounts/{id}", s.requireAuth(s.deleteAccount))
 	mux.HandleFunc("POST /api/accounts/{id}/sync", s.requireAuth(s.syncAccount))
+	mux.HandleFunc("GET /api/accounts/{id}/sync-progress", s.requireAuth(s.syncProgress))
 	mux.HandleFunc("GET /api/accounts/{id}/folders", s.requireAuth(s.listFolders))
 	mux.HandleFunc("GET /api/accounts/{id}/messages", s.requireAuth(s.listMessages))
 	mux.HandleFunc("GET /api/accounts/{id}/message", s.requireAuth(s.getMessage))
@@ -185,6 +186,7 @@ func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {
 type addAccountReq struct {
 	DisplayName  string `json:"displayName"`
 	Remark       string `json:"remark"`
+	SyncRange    string `json:"syncRange"`
 	Email        string `json:"email"`
 	Password     string `json:"password"`
 	Username     string `json:"username"`
@@ -194,6 +196,16 @@ type addAccountReq struct {
 	SMTPHost     string `json:"smtpHost"`
 	SMTPPort     int    `json:"smtpPort"`
 	SMTPSecurity string `json:"smtpSecurity"`
+}
+
+// normalizeSyncRange 校验首次收取历史邮件的范围，非法值默认最近一个月。
+func normalizeSyncRange(v string) string {
+	switch strings.TrimSpace(v) {
+	case store.SyncRange1Week, store.SyncRange1Month, store.SyncRange3Month, store.SyncRangeAll:
+		return v
+	default:
+		return store.SyncRange1Month
+	}
 }
 
 func (s *Server) addAccount(w http.ResponseWriter, r *http.Request) {
@@ -245,6 +257,7 @@ func (s *Server) addAccount(w http.ResponseWriter, r *http.Request) {
 		UserID:      userFrom(r).ID,
 		DisplayName: name,
 		Remark:      remark,
+		SyncRange:   normalizeSyncRange(req.SyncRange),
 		Email:       email, Username: strings.TrimSpace(req.Username),
 		IMAPHost: imapHost, IMAPPort: imapPort, IMAPSecurity: imapSec,
 		SMTPHost: smtpHost, SMTPPort: smtpPort, SMTPSecurity: smtpSec,
@@ -266,11 +279,11 @@ func (s *Server) addAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 后台开始首次同步
-	go func() {
+	// 后台开始首次收取（按选择的时间范围，进度可查询）
+	go func(acc *store.Account) {
 		defer func() { _ = recover() }()
-		_, _ = s.mgr.SyncAccount(a)
-	}()
+		_, _ = s.mgr.InitialSync(acc)
+	}(a)
 
 	writeJSON(w, http.StatusCreated, a)
 }
@@ -352,12 +365,14 @@ func (s *Server) oauthStatus(w http.ResponseWriter, r *http.Request) {
 		displayName = strings.Split(email, "@")[0]
 	}
 	remark := strings.TrimSpace(r.URL.Query().Get("remark"))
+	syncRange := normalizeSyncRange(r.URL.Query().Get("range"))
 
 	p := preset.Detect(email)
 	a := &store.Account{
 		UserID:      userFrom(r).ID,
 		DisplayName: displayName,
 		Remark:      remark,
+		SyncRange:   syncRange,
 		Email:       email,
 		IMAPHost:    p.IMAPHost,
 		IMAPPort:    p.IMAPPort,
@@ -398,11 +413,11 @@ func (s *Server) oauthStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 后台首次同步
-	go func() {
+	// 后台开始首次收取（按选择的时间范围，进度可查询）
+	go func(acc *store.Account) {
 		defer func() { _ = recover() }()
-		_, _ = s.mgr.SyncAccount(a)
-	}()
+		_, _ = s.mgr.InitialSync(acc)
+	}(a)
 
 	writeJSON(w, http.StatusCreated, a)
 }
@@ -540,12 +555,25 @@ func (s *Server) syncAccount(w http.ResponseWriter, r *http.Request) {
 	if a == nil {
 		return
 	}
+	if s.mgr.IsSyncing(a.ID) {
+		writeError(w, http.StatusConflict, errors.New("该邮箱正在后台收取邮件，请稍后再试"))
+		return
+	}
 	res, err := s.mgr.SyncAccount(a)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+// syncProgress 返回账号当前后台收取进度（设置界面进度条用）。
+func (s *Server) syncProgress(w http.ResponseWriter, r *http.Request) {
+	a := s.accountFromRequest(w, r)
+	if a == nil {
+		return
+	}
+	writeJSON(w, http.StatusOK, s.mgr.GetSyncProgress(a.ID))
 }
 
 func (s *Server) listPresets(w http.ResponseWriter, r *http.Request) {

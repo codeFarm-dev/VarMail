@@ -169,7 +169,10 @@ func backgroundSync(st *store.Store, mgr *mailbox.Manager) {
 		for _, a := range accounts {
 			func() {
 				defer func() { _ = recover() }()
-				if _, err := mgr.SyncAccount(a); err != nil {
+				// 账号正在执行首次收取（可能持续数分钟）时跳过本轮，避免并发同步。
+				if _, ok, err := mgr.TrySyncAccount(a); !ok {
+					return
+				} else if err != nil {
 					log.Printf("账号 %s 自动同步失败：%v", a.Email, err)
 				}
 			}()

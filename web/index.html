@@ -7,7 +7,7 @@
   <link rel="icon" type="image/x-icon" href="/static/img/favicon.ico" />
   <link rel="apple-touch-icon" href="/static/img/icon-256.png" />
   <link rel="stylesheet" href="/static/vendor/ckeditor5/ckeditor5.css?v=48.5.2-gpl1" />
-  <link rel="stylesheet" href="/static/css/app.css?v=20261012k" />
+  <link rel="stylesheet" href="/static/css/app.css?v=20261013b" />
 </head>
 <body>
 
@@ -109,6 +109,16 @@
         <input type="password" id="fPassword" placeholder="163/QQ 等请填写客户端授权码" required />
       </label>
       <div id="presetHint" class="preset-hint is-hidden"></div>
+
+      <label class="field">
+        <span class="field-label">收取历史邮件<span class="field-hint">（首次从服务器收取的时间范围）</span></span>
+        <select id="fRange">
+          <option value="1w">最近一周</option>
+          <option value="1m" selected>最近一个月</option>
+          <option value="3m">最近三个月</option>
+          <option value="all">所有邮件</option>
+        </select>
+      </label>
 
       <button type="button" id="advancedToggle" class="link-btn">手动设置服务器参数 ▾</button>
       <div id="advancedBox" class="advanced is-hidden">
@@ -374,6 +384,6 @@
 <div id="toast" class="toast is-hidden"></div>
 
 <script src="/static/vendor/ckeditor5/ckeditor5.umd.js?v=48.5.2-gpl1"></script>
-<script src="/static/js/app.js?v=20261012l"></script>
+<script src="/static/js/app.js?v=20261013b"></script>
 </body>
 </html>

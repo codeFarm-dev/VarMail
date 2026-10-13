@@ -11,6 +11,14 @@ type User struct {
 	CreatedAt    time.Time `json:"createdAt"`
 }
 
+// 首次收取历史邮件的范围枚举（accounts.sync_range）。
+const (
+	SyncRange1Week  = "1w"  // 最近一周
+	SyncRange1Month = "1m"  // 最近一个月
+	SyncRange3Month = "3m"  // 最近三个月
+	SyncRangeAll    = "all" // 所有邮件
+)
+
 // Account 是用户名下添加的一个邮箱账号。
 type Account struct {
 	ID           int64     `json:"id"`
@@ -26,6 +34,8 @@ type Account struct {
 	SMTPPort     int       `json:"smtpPort"`
 	SMTPSecurity string    `json:"smtpSecurity"`
 	Signature    string    `json:"signature"`
+	// SyncRange 为添加账号时选择的首次收取历史邮件范围：1w | 1m | 3m | all。
+	SyncRange    string    `json:"syncRange"`
 	PasswordEnc  []byte    `json:"-"`
 	// AuthMethod 为 "password"（密码/授权码）或 "oauth2"（XOAUTH2，仅 Outlook 等支持）。
 	AuthMethod   string    `json:"authMethod"`

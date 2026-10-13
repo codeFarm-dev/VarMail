@@ -4,6 +4,7 @@ package mailbox
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,6 +38,13 @@ type Manager struct {
 	mu      sync.Mutex
 	entries map[int64]*connEntry
 
+	// 每账号同步锁：首次收取可能持续数分钟，期间后台定时同步/手动同步需跳过，
+	// 避免两个连接并发写同一账号。
+	lockMu   sync.Mutex
+	locks    map[int64]*sync.Mutex
+	progMu   sync.Mutex
+	progress map[int64]*SyncProgress
+
 	// OnNewMail 在增量同步发现新邮件时触发（由上层注入，可为 nil）。
 	// 仅在常规增量同步（非首次/非异常回退）时、针对未读邮件触发。
 	OnNewMail func(NewMailEvent)
@@ -54,7 +63,13 @@ type NewMailEvent struct {
 
 // NewManager 创建 Manager。
 func NewManager(st *store.Store, c *cryptox.Cipher) *Manager {
-	return &Manager{store: st, cipher: c, entries: map[int64]*connEntry{}}
+	return &Manager{
+		store:    st,
+		cipher:   c,
+		entries:  map[int64]*connEntry{},
+		locks:    map[int64]*sync.Mutex{},
+		progress: map[int64]*SyncProgress{},
+	}
 }
 
 // emitNewMail 安全地触发新邮件回调。
@@ -78,6 +93,38 @@ func (m *Manager) emitNewMail(a *store.Account, folder string, msg *store.Messag
 type connEntry struct {
 	mu sync.Mutex
 	c  *imapclient.Client
+}
+
+const (
+	// imapDialTimeout  建立 TCP/TLS 连接的超时。
+	imapDialTimeout = 20 * time.Second
+	// imapIdleTimeout：连接上两次成功读/写之间允许的最大静默时长。
+	// 每次收到/发出数据都会续期，持续传输中的 FETCH 不受影响；
+	// 仅当连接被中间设备或服务器静默丢弃（无 FIN、命令永不返回）时，
+	// 等待中的操作会因 deadline 失败，从而触发关闭与重连。
+	imapIdleTimeout = 120 * time.Second
+	// syncOpTimeout 限制一轮后台同步（LIST + 全部文件夹）的墙钟时长。
+	syncOpTimeout = 5 * time.Minute
+	// initialSyncTimeout 限制添加账号后的首次历史邮件收取（邮件可能很多）。
+	initialSyncTimeout = 20 * time.Minute
+	// userOpTimeout 限制单次用户操作（打开邮件/附件/标记/移动/发信）。
+	userOpTimeout = 90 * time.Second
+)
+
+// idleTimeoutConn 在每次读/写前刷新 socket deadline，把“静默无响应”
+// 转化为可恢复的 I/O 超时错误，避免命令永久挂起、账号锁被长期占用。
+type idleTimeoutConn struct {
+	net.Conn
+}
+
+func (c *idleTimeoutConn) Read(b []byte) (int, error) {
+	_ = c.Conn.SetReadDeadline(time.Now().Add(imapIdleTimeout))
+	return c.Conn.Read(b)
+}
+
+func (c *idleTimeoutConn) Write(b []byte) (int, error) {
+	_ = c.Conn.SetWriteDeadline(time.Now().Add(imapIdleTimeout))
+	return c.Conn.Write(b)
 }
 
 func (m *Manager) getEntry(id int64) *connEntry {
@@ -180,10 +227,37 @@ func (m *Manager) ensureOAuthToken(a *store.Account) (string, error) {
 }
 
 // withClient 在账号的持久连接上执行操作；出错时自动重连并重试一次。
+// 不设墙钟超时（仅限内部确信会快速返回的场景）。
 func (m *Manager) withClient(a *store.Account, fn func(c *imapclient.Client) error) error {
+	return m.withClientTimeout(a, 0, fn)
+}
+
+// withClientTimeout 与 withClient 相同，但整段操作（含等待连接锁）最长耗时
+// 不超过 total（total<=0 表示不限）。超时后强制关闭连接、中断卡住的命令，
+// 让重连逻辑在下一轮恢复，避免永久占用账号锁。
+func (m *Manager) withClientTimeout(a *store.Account, total time.Duration, fn func(c *imapclient.Client) error) error {
 	e := m.getEntry(a.ID)
 	e.mu.Lock()
 	defer e.mu.Unlock()
+
+	run := func(c *imapclient.Client) error {
+		if total <= 0 {
+			return fn(c)
+		}
+		done := make(chan error, 1)
+		go func() { done <- fn(c) }()
+		t := time.NewTimer(total)
+		defer t.Stop()
+		select {
+		case err := <-done:
+			return err
+		case <-t.C:
+			// 强断连接会解除所有等待中的命令，工作 goroutine 随即退出。
+			c.Close()
+			<-done
+			return fmt.Errorf("邮箱服务器响应超时（%v），连接已重置，请稍后重试", total)
+		}
+	}
 
 	if e.c == nil {
 		cred, err := m.credential(a)
@@ -194,7 +268,7 @@ func (m *Manager) withClient(a *store.Account, fn func(c *imapclient.Client) err
 			return err
 		}
 	}
-	if err := fn(e.c); err != nil {
+	if err := run(e.c); err != nil {
 		// 连接可能已中断：关闭、重连、重试一次
 		if e.c != nil {
 			e.c.Close()
@@ -207,7 +281,7 @@ func (m *Manager) withClient(a *store.Account, fn func(c *imapclient.Client) err
 		if err := e.connect(a, cred); err != nil {
 			return err
 		}
-		return fn(e.c)
+		return run(e.c)
 	}
 	return nil
 }
@@ -215,25 +289,44 @@ func (m *Manager) withClient(a *store.Account, fn func(c *imapclient.Client) err
 // connect 建立 IMAP 连接并完成登录。
 func (e *connEntry) connect(a *store.Account, password string) error {
 	opts := &imapclient.Options{
-		Dialer:      &net.Dialer{Timeout: 20 * time.Second},
 		WordDecoder: &mime.WordDecoder{CharsetReader: charset.Reader},
 	}
 	addr := net.JoinHostPort(a.IMAPHost, strconv.Itoa(a.IMAPPort))
+	host := a.IMAPHost
 
-	var (
-		c   *imapclient.Client
-		err error
-	)
-	switch preset.Security(a.IMAPSecurity) {
-	case preset.SecuritySSL:
-		c, err = imapclient.DialTLS(addr, opts)
-	case preset.SecurityStartTLS:
-		c, err = imapclient.DialStartTLS(addr, opts)
-	default:
-		c, err = imapclient.DialInsecure(addr, opts)
-	}
+	dialer := &net.Dialer{Timeout: imapDialTimeout}
+	rawConn, err := dialer.Dial("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("连接邮件服务器失败（%s）：%w", addr, err)
+	}
+
+	var c *imapclient.Client
+	switch preset.Security(a.IMAPSecurity) {
+	case preset.SecuritySSL:
+		// 自建 TLS 以便把连接包进 idleTimeoutConn：go-imap 的 DialTLS
+		// 不接受外部 net.Conn。
+		tlsConn := tls.Client(rawConn, &tls.Config{
+			ServerName: host, NextProtos: []string{"imap"}, MinVersion: tls.VersionTLS12,
+		})
+		_ = rawConn.SetDeadline(time.Now().Add(imapDialTimeout))
+		if err := tlsConn.Handshake(); err != nil {
+			rawConn.Close()
+			return fmt.Errorf("与邮件服务器建立加密连接失败（%s）：%w", addr, err)
+		}
+		_ = tlsConn.SetDeadline(time.Time{})
+		c = imapclient.New(&idleTimeoutConn{Conn: tlsConn}, opts)
+	case preset.SecurityStartTLS:
+		opts.TLSConfig = &tls.Config{
+			ServerName: host, MinVersion: tls.VersionTLS12,
+		}
+		// STARTTLS 升级后 TLS 层仍包在 idleTimeoutConn 之外，超时继续生效。
+		c, err = imapclient.NewStartTLS(&idleTimeoutConn{Conn: rawConn}, opts)
+		if err != nil {
+			rawConn.Close()
+			return fmt.Errorf("连接邮件服务器失败（%s）：%w", addr, err)
+		}
+	default:
+		c = imapclient.New(&idleTimeoutConn{Conn: rawConn}, opts)
 	}
 
 	username := a.Username
@@ -253,8 +346,34 @@ func (e *connEntry) connect(a *store.Account, password string) error {
 			return fmt.Errorf("登录失败，请检查邮箱地址与授权码/密码：%w", err)
 		}
 	}
+
+	// 网易系（163/126/yeah/188）风控：登录后必须先发送 IMAP ID（RFC 2971）
+	// 声明客户端身份，否则后续任何 SELECT/EXAMINE 都会被拒：
+	// "SELECT Unsafe Login. Please contact kefu@188.com for help"。
+	if needsIMAPID(a.IMAPHost) {
+		if _, err := c.ID(&imap.IDData{
+			Name:    "Varmail",
+			Version: "1.0",
+			Vendor:  "Varmail",
+		}).Wait(); err != nil {
+			c.Close()
+			return fmt.Errorf("IMAP 身份注册失败：%w", err)
+		}
+	}
+
 	e.c = c
 	return nil
+}
+
+// needsIMAPID 判断 IMAP 主机是否要求登录后先发 IMAP ID（网易系邮箱的风控策略）。
+func needsIMAPID(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	for _, suffix := range []string{"163.com", "126.com", "yeah.net", "188.com"} {
+		if strings.HasSuffix(h, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 // TestConnection 测试账号的 IMAP 连接参数是否可用（用于添加账号时校验）。
@@ -303,10 +422,13 @@ type SyncResult struct {
 	Errors  []string
 }
 
-// SyncAccount 同步账号：刷新文件夹列表、各文件夹邮件与未读数。
-func (m *Manager) SyncAccount(a *store.Account) (*SyncResult, error) {
+// syncAccountLocked 同步账号：刷新文件夹列表、各文件夹邮件与未读数。
+// prog 非 nil 时按文件夹维度汇报进度（用于“收取所有”的首次同步）。
+// opTimeout 限制整轮同步的墙钟时长。
+// 调用方必须持有该账号的同步锁。
+func (m *Manager) syncAccountLocked(a *store.Account, prog *SyncProgress, opTimeout time.Duration) (*SyncResult, error) {
 	res := &SyncResult{}
-	err := m.withClient(a, func(c *imapclient.Client) error {
+	err := m.withClientTimeout(a, opTimeout, func(c *imapclient.Client) error {
 		mailboxes, err := c.List("", "*", nil).Collect()
 		if err != nil {
 			return fmt.Errorf("获取文件夹列表失败：%w", err)
@@ -326,17 +448,30 @@ func (m *Manager) SyncAccount(a *store.Account) (*SyncResult, error) {
 			}
 		}
 
-		count := 0
+		syncable := make([]*imap.ListData, 0, len(mailboxes))
 		for _, mb := range mailboxes {
 			if hasAttr(mb.Attrs, imap.MailboxAttrNoSelect) {
 				continue
 			}
-			count++
-			if count > maxSyncFolders {
+			syncable = append(syncable, mb)
+			if len(syncable) >= maxSyncFolders {
 				break
 			}
+		}
+		if prog != nil {
+			m.progMu.Lock()
+			prog.setTotals(0, len(syncable))
+			m.progMu.Unlock()
+		}
+
+		for _, mb := range syncable {
 			if err := m.syncFolder(c, a, mb.Mailbox, res); err != nil {
 				res.Errors = append(res.Errors, decodeUTF7(mb.Mailbox)+": "+err.Error())
+			}
+			if prog != nil {
+				m.progMu.Lock()
+				prog.folderDone()
+				m.progMu.Unlock()
 			}
 		}
 		return nil
@@ -404,6 +539,28 @@ func (m *Manager) syncFolder(c *imapclient.Client, a *store.Account, rawName str
 		f.LastUID = 0
 	}
 
+	// 选择了时间范围的账号：从未同步过的文件夹（含首收失败后的后台重试）
+	// 必须按 SINCE 时间范围拉取，不能走下面的最近 UID 窗口，否则会绕过范围限制。
+	// 注意不能用 STATUS UIDNEXT 判空：网易 Coremail 的 STATUS 不返回 UIDNEXT，
+	// 需要用 highestFromStatus（内部 UID SEARCH ALL 兜底）得到真实最高 UID。
+	rangeLimited := a.SyncRange != "" && a.SyncRange != store.SyncRangeAll
+	if rangeLimited && f.LastUID == 0 {
+		highest := highestFromStatus(c, st)
+		if highest == 0 {
+			// 空文件夹：仅更新统计信息后结束。
+			f.UIDValidity = st.UIDValidity
+			f.Total = 0
+			f.Unread = 0
+			return m.store.UpdateFolderStatus(f)
+		}
+		cutoff, _ := SyncCutoff(a.SyncRange)
+		uids, serr := m.searchSince(c, rawName, cutoff)
+		if serr != nil {
+			return serr
+		}
+		return m.initialSyncFolderRange(c, a, rawName, uids, res, nil, highest)
+	}
+
 	var numMsg, numUnseen uint32
 	if st.NumMessages != nil {
 		numMsg = *st.NumMessages
@@ -425,10 +582,23 @@ func (m *Manager) syncFolder(c *imapclient.Client, a *store.Account, rawName str
 		f.Unread = int(numUnseen) // 回退到 STATUS NumUnseen
 	}
 
-	if st.UIDNext <= 1 {
+	// 最高 UID：优先 UIDNEXT-1；网易等不返回 UIDNEXT 的服务器用 SEARCH ALL 兜底。
+	highest := uint32(0)
+	if st.UIDNext > 1 {
+		highest = uint32(st.UIDNext - 1)
+	} else {
+		if all, aerr := c.UIDSearch(&imap.SearchCriteria{}, nil).Wait(); aerr == nil && all != nil {
+			allUIDs := all.AllUIDs()
+			if len(allUIDs) > 0 {
+				sort.Slice(allUIDs, func(i, j int) bool { return allUIDs[i] < allUIDs[j] })
+				highest = uint32(allUIDs[len(allUIDs)-1])
+			}
+		}
+	}
+	if highest == 0 {
+		// 空文件夹：仅落统计信息。
 		return m.store.UpdateFolderStatus(f)
 	}
-	highest := uint32(st.UIDNext - 1)
 
 	trashFixed := 0
 
@@ -492,7 +662,8 @@ func (m *Manager) syncFolder(c *imapclient.Client, a *store.Account, rawName str
 	// 小文件夹全量元数据补漏：只补本地缺失的邮件（不覆盖已有行，避免抹掉预览）。
 	// 解决回收站等 UID 稀疏文件夹里旧邮件从未进入最近 UID 窗口、
 	// 文件夹灰色总数与列表实际条数不一致的问题。
-	if numMsg > 0 && numMsg <= metaFetchCount {
+	// 选择了时间范围的账号不补漏，避免把范围外的历史邮件拉回本地。
+	if !rangeLimited && numMsg > 0 && numMsg <= metaFetchCount {
 		if cached, cerr := m.store.CountMessages(a.ID, rawName); cerr == nil && int(numMsg) > cached {
 			if all, ferr := m.fetchMeta(c, a, rawName, 1, highest); ferr == nil {
 				uids := make([]uint32, 0, len(all))
@@ -763,7 +934,7 @@ func (m *Manager) OpenMessage(a *store.Account, mailboxName string, uid uint32) 
 	}
 
 	var parsed *store.Message
-	err := m.withClient(a, func(c *imapclient.Client) error {
+	err := m.withClientTimeout(a, userOpTimeout, func(c *imapclient.Client) error {
 		if _, err := c.Select(mailboxName, nil).Wait(); err != nil {
 			return err
 		}
@@ -807,7 +978,7 @@ func (m *Manager) FetchAttachment(a *store.Account, mailboxName string, uid uint
 	}
 
 	var data []byte
-	err = m.withClient(a, func(c *imapclient.Client) error {
+	err = m.withClientTimeout(a, 5*time.Minute, func(c *imapclient.Client) error {
 		if _, err := c.Select(mailboxName, nil).Wait(); err != nil {
 			return err
 		}
@@ -875,7 +1046,7 @@ func (m *Manager) SetMessageFlags(a *store.Account, mailboxName string, uids []u
 		storeOp = imap.StoreFlagsDel
 	}
 
-	err := m.withClient(a, func(c *imapclient.Client) error {
+	err := m.withClientTimeout(a, userOpTimeout, func(c *imapclient.Client) error {
 		if _, err := c.Select(mailboxName, nil).Wait(); err != nil {
 			return err
 		}
@@ -902,7 +1073,7 @@ func (m *Manager) SetMessageFlags(a *store.Account, mailboxName string, uids []u
 // MarkAllRead 把指定文件夹中的全部未读邮件标为已读，返回被标记的邮件数。
 func (m *Manager) MarkAllRead(a *store.Account, mailboxName string) (int, error) {
 	var uids []uint32
-	err := m.withClient(a, func(c *imapclient.Client) error {
+	err := m.withClientTimeout(a, userOpTimeout, func(c *imapclient.Client) error {
 		if _, err := c.Select(mailboxName, nil).Wait(); err != nil {
 			return err
 		}
@@ -947,7 +1118,7 @@ func (m *Manager) MoveMessages(a *store.Account, mailboxName string, uids []uint
 	if strings.TrimSpace(dest) == "" {
 		return errors.New("目标文件夹不能为空")
 	}
-	err := m.withClient(a, func(c *imapclient.Client) error {
+	err := m.withClientTimeout(a, userOpTimeout, func(c *imapclient.Client) error {
 		if _, err := c.Select(mailboxName, nil).Wait(); err != nil {
 			return err
 		}
@@ -1017,7 +1188,7 @@ func (m *Manager) DeleteMessages(a *store.Account, mailboxName string, uids []ui
 		return m.MoveMessages(a, mailboxName, uids, trash)
 	}
 
-	err := m.withClient(a, func(c *imapclient.Client) error {
+	err := m.withClientTimeout(a, userOpTimeout, func(c *imapclient.Client) error {
 		if _, err := c.Select(mailboxName, nil).Wait(); err != nil {
 			return err
 		}
@@ -1051,7 +1222,7 @@ func (m *Manager) AppendMessage(a *store.Account, folderName string, raw []byte,
 }
 
 func (m *Manager) appendFlags(a *store.Account, folderName string, raw []byte, flags []imap.Flag) error {
-	return m.withClient(a, func(c *imapclient.Client) error {
+	return m.withClientTimeout(a, userOpTimeout, func(c *imapclient.Client) error {
 		cmd := c.Append(folderName, int64(len(raw)), &imap.AppendOptions{
 			Time: time.Now(), Flags: flags,
 		})
