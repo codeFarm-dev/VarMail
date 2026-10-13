@@ -19,6 +19,21 @@ const (
 	SyncRangeAll    = "all" // 所有邮件
 )
 
+// RangeRank 返回范围枚举的相对大小（1w<1m<3m<all），未知值为 0。
+func RangeRank(r string) int {
+	switch r {
+	case SyncRange1Week:
+		return 1
+	case SyncRange1Month:
+		return 2
+	case SyncRange3Month:
+		return 3
+	case SyncRangeAll:
+		return 4
+	}
+	return 0
+}
+
 // Account 是用户名下添加的一个邮箱账号。
 type Account struct {
 	ID           int64     `json:"id"`
@@ -36,6 +51,9 @@ type Account struct {
 	Signature    string    `json:"signature"`
 	// SyncRange 为添加账号时选择的首次收取历史邮件范围：1w | 1m | 3m | all。
 	SyncRange    string    `json:"syncRange"`
+	// MaxSyncedRange 为实际已成功收取到的最大历史范围（只增不减）。
+	// 设置里扩大范围时据此判断是否需要重新收取（new <= max 则不再收取）。
+	MaxSyncedRange string  `json:"maxSyncedRange"`
 	PasswordEnc  []byte    `json:"-"`
 	// AuthMethod 为 "password"（密码/授权码）或 "oauth2"（XOAUTH2，仅 Outlook 等支持）。
 	AuthMethod   string    `json:"authMethod"`

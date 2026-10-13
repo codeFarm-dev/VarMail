@@ -94,6 +94,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/oauth/status", s.requireAuth(s.oauthStatus))
 	mux.HandleFunc("DELETE /api/accounts/{id}", s.requireAuth(s.deleteAccount))
 	mux.HandleFunc("POST /api/accounts/{id}/sync", s.requireAuth(s.syncAccount))
+	mux.HandleFunc("POST /api/accounts/{id}/history-sync", s.requireAuth(s.historySync))
 	mux.HandleFunc("GET /api/accounts/{id}/sync-progress", s.requireAuth(s.syncProgress))
 	mux.HandleFunc("GET /api/accounts/{id}/folders", s.requireAuth(s.listFolders))
 	mux.HandleFunc("GET /api/accounts/{id}/messages", s.requireAuth(s.listMessages))
@@ -574,6 +575,53 @@ func (s *Server) syncProgress(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.mgr.GetSyncProgress(a.ID))
+}
+
+type historySyncReq struct {
+	Range string `json:"range"`
+}
+
+// historySync 设置界面「收取历史邮件」：按所选时间段后台补收。
+// 若账号实际已收取的范围已覆盖所选范围（maxSyncedRange >= range）则不再收取。
+func (s *Server) historySync(w http.ResponseWriter, r *http.Request) {
+	a := s.accountFromRequest(w, r)
+	if a == nil {
+		return
+	}
+	var req historySyncReq
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("请求数据无效：%w", err))
+		return
+	}
+	rang := normalizeSyncRange(req.Range)
+
+	// 已收取范围覆盖所选范围：无需重复收取（只更新期望范围，便于补漏过滤）。
+	if store.RangeRank(a.MaxSyncedRange) >= store.RangeRank(rang) {
+		if a.SyncRange != rang {
+			_ = s.st.SetAccountSyncRange(a.ID, rang)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"started": false, "reason": "covered", "maxSyncedRange": a.MaxSyncedRange,
+		})
+		return
+	}
+	if s.mgr.IsSyncing(a.ID) {
+		writeError(w, http.StatusConflict, errors.New("该邮箱正在后台收取邮件，请稍后再试"))
+		return
+	}
+	if err := s.st.SetAccountSyncRange(a.ID, rang); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	a.SyncRange = rang
+
+	// 后台按新范围收取（范围账号走 SINCE 差集补漏；all 走全量补漏）
+	go func(acc *store.Account) {
+		defer func() { _ = recover() }()
+		_, _ = s.mgr.InitialSync(acc)
+	}(a)
+
+	writeJSON(w, http.StatusOK, map[string]any{"started": true})
 }
 
 func (s *Server) listPresets(w http.ResponseWriter, r *http.Request) {

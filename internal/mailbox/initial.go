@@ -105,6 +105,11 @@ func (m *Manager) InitialSync(a *store.Account) (res *SyncResult, err error) {
 	prog := m.startProgress(a.ID)
 	defer func() {
 		m.finishProgress(a.ID, err)
+		if err == nil {
+			// 收取成功后提升「实际已收取的最大范围」（只增不减），
+			// 供设置界面判断所选范围是否已被覆盖、无需重复收取。
+			_ = m.store.RaiseMaxSyncedRange(a.ID, a.SyncRange)
+		}
 	}()
 
 	if !limited {
@@ -218,6 +223,7 @@ func (m *Manager) initialSyncLimited(a *store.Account, cutoff time.Time, prog *S
 		}
 
 		// 第一轮：统计每个文件夹范围内的 UID，汇总待收取总数。
+		// 过滤本地已缓存的 UID：设置里扩大范围补收时只拉增量，不重复拉取已有邮件。
 		targets := make(map[string][]uint32, len(syncable))
 		total := 0
 		for _, mb := range syncable {
@@ -225,6 +231,15 @@ func (m *Manager) initialSyncLimited(a *store.Account, cutoff time.Time, prog *S
 			if err != nil {
 				res.Errors = append(res.Errors, decodeUTF7(mb.Mailbox)+": "+err.Error())
 				continue
+			}
+			if cached, cerr := m.store.CachedUIDSet(a.ID, mb.Mailbox); cerr == nil && len(cached) > 0 {
+				filtered := uids[:0]
+				for _, u := range uids {
+					if !cached[u] {
+						filtered = append(filtered, u)
+					}
+				}
+				uids = filtered
 			}
 			targets[mb.Mailbox] = uids
 			total += len(uids)

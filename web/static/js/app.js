@@ -58,6 +58,8 @@ const state = {
   messages: [],
   offset: 0,
   hasMore: false,
+  loadingMore: false,   // 滚动到底自动加载更多时防并发
+  noMoreTipShown: false, // 到底且无更多时的提示只弹一次
   pageSize: 50,
   openKey: null,            // "mailbox uid"
   selected: new Map(),      // key -> { mailbox, uid }
@@ -681,6 +683,7 @@ async function loadView(reset) {
   if (reset) {
     state.messages = [];
     state.offset = 0;
+    state.noMoreTipShown = false;
   }
   const url = viewURL(reset);
   let msgs = await api.get(url);
@@ -797,6 +800,22 @@ function renderList() {
 
   updateSelectBar();
 }
+
+/* 滚动到底自动加载更多邮件（仅当前已收取的邮件，不触发服务器拉取）；
+   本地已无更多时提示去设置里收取更多历史邮件。 */
+$('#listScroll').addEventListener('scroll', () => {
+  if (state.mode === 'contacts' || state.view.type !== 'folder') return;
+  const box = $('#listScroll');
+  if (box.scrollTop + box.clientHeight < box.scrollHeight - 60) return;
+  if (state.loadingMore) return;
+  if (state.hasMore) {
+    state.loadingMore = true;
+    loadView(false).catch(() => {}).finally(() => { state.loadingMore = false; });
+  } else if (state.messages.length && !state.noMoreTipShown) {
+    state.noMoreTipShown = true;
+    toast('没有更多邮件了，可在设置中收取更多历史邮件');
+  }
+});
 
 /* ---------------- 多选 / 批量 ---------------- */
 
@@ -2055,6 +2074,19 @@ function renderAccountSettings(panel, a) {
        <div class="s-syncprog-detail" id="syncProgDetail-${a.id}"></div>
        <div class="s-syncprog-err" id="syncProgErr-${a.id}"></div>
      </div>
+     <div class="s-range">
+       <label class="s-sig-label" for="rangeSel-${a.id}">收取历史邮件（扩大范围时后台补收，已收取的不会重复拉取）</label>
+       <div class="s-range-row">
+         <select id="rangeSel-${a.id}" class="s-sig-input s-range-sel">
+           <option value="1w">最近一周</option>
+           <option value="1m">最近一个月</option>
+           <option value="3m">最近三个月</option>
+           <option value="all">全部邮件</option>
+         </select>
+         <button type="button" class="mini-btn" data-range-sync="${a.id}">立即收取</button>
+       </div>
+       <div class="s-range-hint" id="rangeHint-${a.id}"></div>
+     </div>
      <div class="s-naming">
        <label class="s-sig-label" for="remarkInput-${a.id}">邮箱备注名（仅本机显示，左侧列表与设置优先显示备注名）</label>
        <input type="text" id="remarkInput-${a.id}" class="s-sig-input" maxlength="100" placeholder="如：工作邮箱" value="${esc(a.remark || '')}">
@@ -2069,6 +2101,25 @@ function renderAccountSettings(panel, a) {
        <div class="s-sig-actions"><button type="button" class="mini-btn" data-sig-save="${a.id}">保存签名</button></div>
      </div>`;
   panel.appendChild(row);
+
+  // 收取范围下拉默认选中账号当前设置，并显示已收取范围提示
+  const sel = row.querySelector('#rangeSel-' + a.id);
+  if (sel) sel.value = a.syncRange || '1m';
+  updateRangeHint(a);
+}
+
+// 收取范围显示名
+const RANGE_NAMES = { '1w': '最近一周', '1m': '最近一个月', '3m': '最近三个月', 'all': '全部邮件' };
+function rangeName(r) { return RANGE_NAMES[r] || r || '未设置'; }
+
+// 更新设置面板中的「已收取范围」提示
+function updateRangeHint(a) {
+  const hint = document.getElementById('rangeHint-' + a.id);
+  if (!hint) return;
+  const max = a.maxSyncedRange;
+  hint.textContent = max
+    ? '已收取范围：' + rangeName(max) + '；选择更大的范围并点击「立即收取」可后台补收'
+    : '尚未收取过历史邮件，选择范围后点击「立即收取」开始收取';
 }
 
 /* 后台首收进度轮询：仅在设置界面的账号面板打开时运行，收取完成自动隐藏 */
@@ -2889,6 +2940,8 @@ function bindEvents() {
     if (apply) { applyDataDirFlow(apply); return; }
     const sig = e.target.closest('[data-sig-save]');
     if (sig) { saveSignatureFlow(parseInt(sig.dataset.sigSave, 10), sig); return; }
+    const rs = e.target.closest('[data-range-sync]');
+    if (rs) { historySyncFlow(parseInt(rs.dataset.rangeSync, 10), rs); return; }
     const nm = e.target.closest('[data-naming-save]');
     if (nm) { saveNamingFlow(parseInt(nm.dataset.namingSave, 10), nm); return; }
     const b = e.target.closest('[data-remove-id]');
@@ -2916,6 +2969,35 @@ function bindEvents() {
       if (!$('#settingsModal').classList.contains('is-hidden')) renderSettings();
     } catch (e) {
       toast(e.message, 'error');
+    }
+  }
+
+  /* 设置界面「收取历史邮件」：按所选时间段后台补收 */
+  async function historySyncFlow(id, btn) {
+    const sel = document.getElementById('rangeSel-' + id);
+    if (!sel) return;
+    const rang = sel.value;
+    btn.disabled = true;
+    btn.textContent = '处理中…';
+    try {
+      const r = await api.post('/api/accounts/' + id + '/history-sync', { range: rang });
+      const acc = state.accounts.find((a) => a.id === id);
+      if (r.started) {
+        if (acc) { acc.syncRange = rang; }
+        toast('已开始收取' + rangeName(rang) + '的邮件，请稍候', 'success');
+        // 重启进度轮询（打开面板时若无收取任务轮询已停）
+        if (acc) startSyncProgressTimer(acc);
+      } else {
+        // reason=covered：已收取范围已覆盖所选范围，无需重复收取
+        if (acc) { acc.syncRange = rang; }
+        updateRangeHint(acc || { maxSyncedRange: r.maxSyncedRange });
+        toast('该邮箱已收取过' + rangeName(rang) + '范围的邮件，无需重复收取');
+      }
+    } catch (e) {
+      toast(e.message, 'error');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '立即收取';
     }
   }
 

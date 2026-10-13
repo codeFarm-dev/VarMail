@@ -166,6 +166,16 @@ CREATE TABLE IF NOT EXISTS app_meta (
 			return err
 		}
 	}
+	// 旧库迁移：accounts 表补充 max_synced_range 列（实际已收取的最大历史范围）。
+	// 老账号视为已达到其选择的 sync_range，避免升级后点「立即收取」重复全量拉取。
+	if !s.hasColumn("accounts", "max_synced_range") {
+		if _, err := s.db.Exec(`ALTER TABLE accounts ADD COLUMN max_synced_range TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+		if _, err := s.db.Exec(`UPDATE accounts SET max_synced_range=sync_range WHERE max_synced_range=''`); err != nil {
+			return err
+		}
+	}
 	// 旧库迁移：accounts 表补充 OAuth2 认证相关列
 	if !s.hasColumn("accounts", "auth_method") {
 		if _, err := s.db.Exec(`ALTER TABLE accounts ADD COLUMN auth_method TEXT NOT NULL DEFAULT 'password'`); err != nil {
@@ -320,6 +330,30 @@ func (s *Store) SetAccountNaming(id int64, remark, displayName string) error {
 	return err
 }
 
+// SetAccountSyncRange 更新账号的收取历史邮件范围（设置界面使用）。
+func (s *Store) SetAccountSyncRange(id int64, rang string) error {
+	_, err := s.db.Exec(`UPDATE accounts SET sync_range=? WHERE id=?`, rang, id)
+	return err
+}
+
+// RaiseMaxSyncedRange 提升账号实际已收取的最大历史范围（只增不减）。
+// 收取任务成功完成后调用，用于设置界面判断「已收取范围是否已覆盖所选范围」。
+func (s *Store) RaiseMaxSyncedRange(id int64, rang string) error {
+	newRank := RangeRank(rang)
+	if newRank == 0 {
+		return nil
+	}
+	var cur string
+	if err := s.db.QueryRow(`SELECT max_synced_range FROM accounts WHERE id=?`, id).Scan(&cur); err != nil {
+		return err
+	}
+	if RangeRank(cur) >= newRank {
+		return nil
+	}
+	_, err := s.db.Exec(`UPDATE accounts SET max_synced_range=? WHERE id=?`, rang, id)
+	return err
+}
+
 // SetOAuthTokens 更新账号的 OAuth2 令牌（加密后存储）。
 func (s *Store) SetOAuthTokens(id int64, accessEnc, refreshEnc []byte, expiry time.Time) error {
 	_, err := s.db.Exec(`UPDATE accounts SET auth_method='oauth2', oauth_access=?, oauth_refresh=?, oauth_expiry=? WHERE id=?`,
@@ -330,13 +364,13 @@ func (s *Store) SetOAuthTokens(id int64, accessEnc, refreshEnc []byte, expiry ti
 // ListAccounts 返回指定用户的全部邮箱账号（按添加顺序）。
 func (s *Store) ListAccounts(userID int64) ([]*Account, error) {
 	return s.queryAccounts(`SELECT id, user_id, display_name, remark, email, username, imap_host, imap_port, imap_security,
-smtp_host, smtp_port, smtp_security, signature, sync_range, password_enc, created_at, auth_method, oauth_access, oauth_refresh, oauth_expiry FROM accounts WHERE user_id=? ORDER BY id`, userID)
+smtp_host, smtp_port, smtp_security, signature, sync_range, max_synced_range, password_enc, created_at, auth_method, oauth_access, oauth_refresh, oauth_expiry FROM accounts WHERE user_id=? ORDER BY id`, userID)
 }
 
 // ListAllAccounts 返回全部账号（后台同步等系统任务使用）。
 func (s *Store) ListAllAccounts() ([]*Account, error) {
 	return s.queryAccounts(`SELECT id, user_id, display_name, remark, email, username, imap_host, imap_port, imap_security,
-smtp_host, smtp_port, smtp_security, signature, sync_range, password_enc, created_at, auth_method, oauth_access, oauth_refresh, oauth_expiry FROM accounts ORDER BY id`)
+smtp_host, smtp_port, smtp_security, signature, sync_range, max_synced_range, password_enc, created_at, auth_method, oauth_access, oauth_refresh, oauth_expiry FROM accounts ORDER BY id`)
 }
 
 func (s *Store) queryAccounts(q string, args ...any) ([]*Account, error) {
@@ -351,7 +385,7 @@ func (s *Store) queryAccounts(q string, args ...any) ([]*Account, error) {
 		a := &Account{}
 		var ts, oauthExpiry int64
 		if err := rows.Scan(&a.ID, &a.UserID, &a.DisplayName, &a.Remark, &a.Email, &a.Username, &a.IMAPHost, &a.IMAPPort,
-			&a.IMAPSecurity, &a.SMTPHost, &a.SMTPPort, &a.SMTPSecurity, &a.Signature, &a.SyncRange, &a.PasswordEnc, &ts,
+			&a.IMAPSecurity, &a.SMTPHost, &a.SMTPPort, &a.SMTPSecurity, &a.Signature, &a.SyncRange, &a.MaxSyncedRange, &a.PasswordEnc, &ts,
 			&a.AuthMethod, &a.OAuthAccess, &a.OAuthRefresh, &oauthExpiry); err != nil {
 			return nil, err
 		}
@@ -367,9 +401,9 @@ func (s *Store) GetAccount(id int64) (*Account, error) {
 	a := &Account{}
 	var ts, oauthExpiry int64
 	err := s.db.QueryRow(`SELECT id, user_id, display_name, remark, email, username, imap_host, imap_port, imap_security,
-smtp_host, smtp_port, smtp_security, signature, sync_range, password_enc, created_at, auth_method, oauth_access, oauth_refresh, oauth_expiry FROM accounts WHERE id=?`, id).
+smtp_host, smtp_port, smtp_security, signature, sync_range, max_synced_range, password_enc, created_at, auth_method, oauth_access, oauth_refresh, oauth_expiry FROM accounts WHERE id=?`, id).
 		Scan(&a.ID, &a.UserID, &a.DisplayName, &a.Remark, &a.Email, &a.Username, &a.IMAPHost, &a.IMAPPort,
-			&a.IMAPSecurity, &a.SMTPHost, &a.SMTPPort, &a.SMTPSecurity, &a.Signature, &a.SyncRange, &a.PasswordEnc, &ts,
+			&a.IMAPSecurity, &a.SMTPHost, &a.SMTPPort, &a.SMTPSecurity, &a.Signature, &a.SyncRange, &a.MaxSyncedRange, &a.PasswordEnc, &ts,
 			&a.AuthMethod, &a.OAuthAccess, &a.OAuthRefresh, &oauthExpiry)
 	if err != nil {
 		return nil, err
@@ -383,7 +417,7 @@ smtp_host, smtp_port, smtp_security, signature, sync_range, password_enc, create
 func (s *Store) GetAccountByEmail(email string) (*Account, error) {
 	rows, err := s.queryAccounts(
 		`SELECT id, user_id, display_name, remark, email, username, imap_host, imap_port, imap_security,
-smtp_host, smtp_port, smtp_security, signature, sync_range, password_enc, created_at, auth_method, oauth_access, oauth_refresh, oauth_expiry FROM accounts WHERE email=?`, email)
+smtp_host, smtp_port, smtp_security, signature, sync_range, max_synced_range, password_enc, created_at, auth_method, oauth_access, oauth_refresh, oauth_expiry FROM accounts WHERE email=?`, email)
 	if err != nil {
 		return nil, err
 	}

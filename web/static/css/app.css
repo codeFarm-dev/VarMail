@@ -503,6 +503,17 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
   cursor: pointer; white-space: nowrap;
 }
 .search-modal-scopes input { accent-color: var(--brand); }
+/* 设置：收取历史邮件 */
+.s-range { display: flex; flex-direction: column; gap: 8px; }
+.s-range-row { display: flex; gap: 10px; align-items: center; }
+.s-range-sel {
+  flex: 1; min-width: 0; height: 34px; padding: 0 10px;
+  font-size: 13px; color: var(--ink);
+  background: var(--surface); border: 1.5px solid var(--border); border-radius: 8px;
+  appearance: auto;
+}
+.s-range-sel:focus { outline: none; border-color: var(--brand); }
+.s-range-hint { font-size: 12px; color: var(--faint); line-height: 1.5; }
 .icon-btn {
   flex: none;
   width: 32px; height: 32px;
@@ -560,6 +571,7 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
   position: relative;
   display: flex; gap: 9px;
   padding: 10px 8px 10px 10px;
+  margin-bottom: 5px;
   border-radius: 10px;
   cursor: pointer;
   transition: background .13s;
