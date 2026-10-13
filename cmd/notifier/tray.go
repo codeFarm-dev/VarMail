@@ -9,10 +9,14 @@ import (
 	"log"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/lxn/walk"
 	. "github.com/lxn/walk/declarative"
 )
+
+// unreadPollInterval 是托盘菜单未读数的轮询间隔。
+const unreadPollInterval = 30 * time.Second
 
 // trayApp 持有托盘运行期状态。
 type trayApp struct {
@@ -54,6 +58,7 @@ func runTray(cfg *Config) error {
 
 	app.ni.SetVisible(true)
 	app.restartStream()
+	app.startUnreadPoll()
 
 	// 首次运行（无有效配置）：直接弹出配置窗口。
 	if !cfg.Ready() {
@@ -235,6 +240,19 @@ func (a *trayApp) refreshUnreadLabel() {
 				a.accountActions = append(a.accountActions, act)
 			}
 		})
+	}()
+}
+
+// startUnreadPoll 定时校准菜单未读数。
+// 菜单项只在「连接成功」与「收到新邮件」两个时点刷新，用户在网页里读完邮件后
+// 服务端未读数已归零，而菜单项仍停在旧值，因此需要按固定间隔重新拉取。
+func (a *trayApp) startUnreadPoll() {
+	go func() {
+		t := time.NewTicker(unreadPollInterval)
+		defer t.Stop()
+		for range t.C {
+			a.refreshUnreadLabel()
+		}
 	}()
 }
 
