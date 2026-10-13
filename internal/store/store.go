@@ -664,10 +664,11 @@ func searchScopeWhere(scope string) string {
 	return ""
 }
 
-// SearchMessages 在全部文件夹中按关键词搜索。
+// SearchMessages 在用户名下全部邮箱账号的全部文件夹中按关键词搜索。
 // scopes 为空时搜索全部范围（主题/发件人/收件人/正文/附件名）；
-// 否则仅在指定范围内匹配。返回结果的 Hits 标记每条邮件命中的范围。
-func (s *Store) SearchMessages(accountID int64, q string, scopes []string, limit int) ([]*Message, error) {
+// 否则仅在指定范围内匹配。返回结果的 Hits 标记每条邮件命中的范围，
+// AccountID 标识邮件所属账号（跨账号结果需据此区分）。
+func (s *Store) SearchMessages(userID int64, q string, scopes []string, limit int) ([]*Message, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
@@ -693,7 +694,7 @@ func (s *Store) SearchMessages(accountID int64, q string, scopes []string, limit
 	}
 
 	// 参数顺序必须与 SQL 文本中 ? 出现顺序一致：
-	// SELECT 的 CASE 标记列在前，其次 WHERE（account_id + 各条件），最后 LIMIT。
+	// SELECT 的 CASE 标记列在前，其次 WHERE（user 子查询 + 各条件），最后 LIMIT。
 	likesPerScope := func(sc string) int {
 		switch sc {
 		case ScopeFrom, ScopeTo, ScopeBody:
@@ -707,7 +708,7 @@ func (s *Store) SearchMessages(accountID int64, q string, scopes []string, limit
 			args = append(args, like)
 		}
 	}
-	args = append(args, accountID)
+	args = append(args, userID)
 	for _, sc := range scopes { // WHERE 参数
 		for i := 0; i < likesPerScope(sc); i++ {
 			args = append(args, like)
@@ -719,7 +720,7 @@ func (s *Store) SearchMessages(accountID int64, q string, scopes []string, limit
  date, size, seen, flagged, answered, draft, preview, COALESCE(LENGTH(body_html),0)+COALESCE(LENGTH(body_text),0),
  attachments, has_attach, in_reply_to, message_id, body_loaded, updated_at,
  ` + strings.Join(marks, ", ") + `
-FROM messages WHERE account_id=?
+FROM messages WHERE account_id IN (SELECT id FROM accounts WHERE user_id=?)
  AND (` + strings.Join(conds, " OR ") + `)
 ORDER BY date DESC, uid DESC LIMIT ?`
 

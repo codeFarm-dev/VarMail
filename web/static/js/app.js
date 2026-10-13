@@ -189,7 +189,22 @@ function addrName(m) {
   return (m.fromName && m.fromName.trim()) || (m.fromAddr ? m.fromAddr.split('@')[0] : '(无发件人)');
 }
 
-function msgKey(mb, uid) { return mb + ' ' + uid; }
+// 邮件唯一键：跨账号搜索时不同账号可能有相同 mailbox+uid，故键中带上账号 ID。
+function msgKey(mb, uid, acc) {
+  return (acc || (state.current ? state.current.id : 0)) + '|' + mb + ' ' + uid;
+}
+
+// 解析 openKey（"acc|mailbox uid" 形式），返回 {acc, mb, uid}。
+function parseOpenKey() {
+  if (!state.openKey) return null;
+  const [accMb, uidStr] = state.openKey.split(' ');
+  const bar = accMb.indexOf('|');
+  return {
+    acc: parseInt(accMb.slice(0, bar), 10),
+    mb: accMb.slice(bar + 1),
+    uid: parseInt(uidStr, 10),
+  };
+}
 
 /* =====================================================================
    初始化
@@ -670,7 +685,8 @@ function viewURL(reset) {
   const base = '/api/accounts/' + state.current.id;
   if (v.type === 'starred') return base + '/starred';
   if (v.type === 'search') {
-    let u = base + '/search?q=' + encodeURIComponent(v.q);
+    // 跨账号全局搜索：不带账号前缀，结果覆盖用户名下所有邮箱
+    let u = '/api/search?q=' + encodeURIComponent(v.q);
     for (const sc of state.searchScopes) u += '&scope=' + encodeURIComponent(sc);
     return u;
   }
@@ -725,14 +741,15 @@ function listSender(m) {
 }
 
 function mailItemHTML(m) {
-  const key = msgKey(m.mailbox, m.uid);
+  const key = msgKey(m.mailbox, m.uid, m.accountId);
   const checked = state.selected.has(key);
   const box = (state.view.type !== 'folder')
     ? '<span class="mi-box">' + esc(mailboxShortName(m.mailbox)) + '</span>' : '';
-  const acc = state.current
-    ? `<span class="mi-acc">${esc(state.current.remark || state.current.email)}</span>` : '';
+  // 账号标签：跨账号搜索时显示邮件自己的账号（而非当前选中账号）
+  const own = state.accounts.find((a) => a.id === m.accountId) || state.current;
+  const acc = own ? `<span class="mi-acc">${esc(own.remark || own.email)}</span>` : '';
   return `<div class="mail-item ${m.seen ? '' : 'is-unread'} ${state.openKey === key ? 'is-open' : ''}"
-      data-mb="${esc(m.mailbox)}" data-uid="${m.uid}">
+      data-mb="${esc(m.mailbox)}" data-uid="${m.uid}" data-acc="${m.accountId || ''}">
     <span class="mi-check"><input type="checkbox" class="item-check" ${checked ? 'checked' : ''}/></span>
     <div class="mi-body">
       <div class="mi-top">
@@ -880,29 +897,31 @@ async function bulkOp(kind) {
     if (inTrash && !window.confirm('选中邮件将被彻底删除，无法恢复。确定继续吗？')) return;
   }
 
-  // 按源文件夹分组
+  // 按账号 + 源文件夹分组（跨账号搜索结果可能选中不同账号的邮件）
   const groups = new Map();
   for (const i of items) {
-    if (!groups.has(i.mailbox)) groups.set(i.mailbox, []);
-    groups.get(i.mailbox).push(i.uid);
+    const acc = i.acc || (state.current ? state.current.id : 0);
+    const k = acc + '|' + i.mailbox;
+    if (!groups.has(k)) groups.set(k, { acc, mailbox: i.mailbox, uids: [] });
+    groups.get(k).uids.push(i.uid);
   }
 
   try {
     if (kind === 'read') {
-      for (const [mb, uids] of groups) {
-        await api.post('/api/accounts/' + state.current.id + '/flags', { mailbox: mb, uids, op: 'read' });
+      for (const g of groups.values()) {
+        await api.post('/api/accounts/' + g.acc + '/flags', { mailbox: g.mailbox, uids: g.uids, op: 'read' });
       }
       toast('已标为已读', 'success');
     } else if (kind === 'delete') {
-      for (const [mb, uids] of groups) {
-        await api.post('/api/accounts/' + state.current.id + '/delete', { mailbox: mb, uids });
+      for (const g of groups.values()) {
+        await api.post('/api/accounts/' + g.acc + '/delete', { mailbox: g.mailbox, uids: g.uids });
       }
       toast('已删除 ' + items.length + ' 封邮件', 'success');
     } else if (kind === 'move') {
       const dest = await pickFolder('移动到哪个文件夹？', null);
       if (!dest) return;
-      for (const [mb, uids] of groups) {
-        await api.post('/api/accounts/' + state.current.id + '/move', { mailbox: mb, uids, dest });
+      for (const g of groups.values()) {
+        await api.post('/api/accounts/' + g.acc + '/move', { mailbox: g.mailbox, uids: g.uids, dest });
       }
       toast('已移动到「' + mailboxShortName(dest) + '」', 'success');
     }
@@ -918,8 +937,11 @@ async function bulkOp(kind) {
    阅读邮件
    ===================================================================== */
 
-async function openMessage(mailboxName, uid) {
-  const key = msgKey(mailboxName, uid);
+// 打开邮件。accId 用于跨账号搜索结果（该邮件可能不属于当前选中账号），
+// 不传时默认当前账号。
+async function openMessage(mailboxName, uid, accId) {
+  const acc = accId || (state.current ? state.current.id : 0);
+  const key = msgKey(mailboxName, uid, acc);
   state.openKey = key;
   saveLastOpen(mailboxName, uid);
   document.body.classList.add('reading-active');
@@ -931,7 +953,7 @@ async function openMessage(mailboxName, uid) {
   let m;
   try {
     const q = '?mailbox=' + encodeURIComponent(mailboxName) + '&uid=' + uid;
-    m = await api.get('/api/accounts/' + state.current.id + '/message' + q);
+    m = await api.get('/api/accounts/' + acc + '/message' + q);
   } catch (e) {
     toast('打开邮件失败：' + e.message, 'error');
     renderReadingEmpty();
@@ -939,7 +961,7 @@ async function openMessage(mailboxName, uid) {
   }
 
   // 本地同步已读状态
-  const cached = state.messages.find((x) => msgKey(x.mailbox, x.uid) === key);
+  const cached = state.messages.find((x) => msgKey(x.mailbox, x.uid, x.accountId) === key);
   if (cached && !cached.seen) cached.seen = true;
   renderList(); // 立即去掉未读加粗
   renderReading(m);
@@ -947,7 +969,7 @@ async function openMessage(mailboxName, uid) {
   // 标记为已读：后端同步 IMAP \Seen + messages 表 + folders 未读计数
   if (!m.seen) {
     m.seen = true;
-    api.post('/api/accounts/' + state.current.id + '/flags',
+    api.post('/api/accounts/' + acc + '/flags',
       { mailbox: mailboxName, uids: [uid], op: 'read' })
       .then(() => loadFolders())
       .catch((e) => {
@@ -1108,7 +1130,9 @@ async function toggleStar(mailboxName, uid, on) {
   try {
     await api.post('/api/accounts/' + state.current.id + '/flags',
       { mailbox: mailboxName, uids: [uid], op: on ? 'unstar' : 'star' });
-    const cached = state.messages.find((x) => x.mailbox === mailboxName && x.uid === uid);
+    const curId = state.current ? state.current.id : 0;
+    const cached = state.messages.find(
+      (x) => (x.accountId || curId) === curId && x.mailbox === mailboxName && x.uid === uid);
     if (cached) cached.flagged = !on;
     renderList();
   } catch (e) {
@@ -1117,10 +1141,11 @@ async function toggleStar(mailboxName, uid, on) {
 }
 
 async function readingAct(act) {
-  if (!state.openKey) return;
-  const [mb, uidStr] = state.openKey.split(' ');
-  const uid = parseInt(uidStr, 10);
-  const m = state.messages.find((x) => x.mailbox === mb && x.uid === uid);
+  const k = parseOpenKey();
+  if (!k) return;
+  const { acc, mb, uid } = k;
+  const m = state.messages.find(
+    (x) => x.accountId === acc && x.mailbox === mb && x.uid === uid);
 
   try {
     if (act === 'reply') {
@@ -1130,7 +1155,7 @@ async function readingAct(act) {
     } else if (act === 'forward') {
       await openCompose('forward', m);
     } else if (act === 'unread') {
-      await api.post('/api/accounts/' + state.current.id + '/flags',
+      await api.post('/api/accounts/' + acc + '/flags',
         { mailbox: mb, uids: [uid], op: 'unread' });
       if (m) m.seen = false;
       renderList();
@@ -1140,9 +1165,10 @@ async function readingAct(act) {
     } else if (act === 'move') {
       const dest = await pickFolder('移动到哪个文件夹？', mb);
       if (!dest) return;
-      await api.post('/api/accounts/' + state.current.id + '/move',
+      await api.post('/api/accounts/' + acc + '/move',
         { mailbox: mb, uids: [uid], dest });
-      state.messages = state.messages.filter((x) => !(x.mailbox === mb && x.uid === uid));
+      state.messages = state.messages.filter(
+        (x) => !(x.accountId === acc && x.mailbox === mb && x.uid === uid));
       renderList();
       renderReadingEmpty();
       loadFolders();
@@ -1151,9 +1177,10 @@ async function readingAct(act) {
       if (specialOfFolderName(mb) === 'trash') {
         if (!window.confirm('邮件将被彻底删除，无法恢复。确定删除吗？')) return;
       }
-      await api.post('/api/accounts/' + state.current.id + '/delete',
+      await api.post('/api/accounts/' + acc + '/delete',
         { mailbox: mb, uids: [uid] });
-      state.messages = state.messages.filter((x) => !(x.mailbox === mb && x.uid === uid));
+      state.messages = state.messages.filter(
+        (x) => !(x.accountId === acc && x.mailbox === mb && x.uid === uid));
       renderList();
       renderReadingEmpty();
       loadFolders();
@@ -1932,10 +1959,10 @@ async function submitSend() {
     return;
   }
   // 回复时带上邮件线索
-  const key = state.openKey;
-  if (key && (state.composeMode === 'reply' || state.composeMode === 'replyAll')) {
-    const [mb, uidStr] = key.split(' ');
-    const orig = state.messages.find((x) => x.mailbox === mb && x.uid === Number(uidStr));
+  const k = parseOpenKey();
+  if (k && (state.composeMode === 'reply' || state.composeMode === 'replyAll')) {
+    const orig = state.messages.find(
+      (x) => x.accountId === k.acc && x.mailbox === k.mb && x.uid === k.uid);
     if (orig && orig.messageId) {
       meta.inReplyTo = orig.messageId;
       meta.references = [orig.messageId];
@@ -2197,8 +2224,25 @@ function renderGeneralSettings(panel) {
     '同时迁移现有邮件、账号密码和主密钥（推荐）</label>' +
     '<div class="s-datadir-actions"><button type="button" class="mini-btn" id="applyDataDir">保存并重启</button></div>' +
     '<div class="s-datadir-hint">也可通过命令行参数 -data-dir 或环境变量 VARMAIL_DATA_DIR 指定</div>';
-  panel.appendChild(sec);
+  panel.appendChild(sec2);
   loadDataDirInfo();
+
+  // 外观：高亮当前主题
+  const cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+  sec.querySelectorAll('[data-theme-set]').forEach((b) => {
+    if (b.dataset.themeSet === cur) b.classList.add('is-active');
+    b.addEventListener('click', () => {
+      setTheme(b.dataset.themeSet);
+      sec.querySelectorAll('[data-theme-set]').forEach((x) =>
+        x.classList.toggle('is-active', x.dataset.themeSet === b.dataset.themeSet));
+    });
+  });
+}
+
+/* 主题切换：写入 <html data-theme> 并持久化到 localStorage */
+function setTheme(mode) {
+  document.documentElement.setAttribute('data-theme', mode);
+  try { localStorage.setItem('varmail-theme', mode); } catch (e) { /* 忽略 */ }
 }
 
 async function loadDataDirInfo() {
@@ -2588,9 +2632,10 @@ async function syncServerContacts() {
 
 // 把当前邮件的发件人加入通讯录
 async function addSenderToContacts(btn) {
-  if (!state.openKey) return;
-  const [mb, uidStr] = state.openKey.split(' ');
-  const m = state.messages.find((x) => x.mailbox === mb && x.uid === Number(uidStr));
+  const k = parseOpenKey();
+  if (!k) return;
+  const m = state.messages.find(
+    (x) => x.accountId === k.acc && x.mailbox === k.mb && x.uid === k.uid);
   if (!m || !m.fromAddr) return;
   try {
     await api.post('/api/contacts', { name: m.fromName || '', email: m.fromAddr });
@@ -2791,11 +2836,12 @@ function bindEvents() {
     if (!item) return;
     const mb = item.dataset.mb;
     const uid = parseInt(item.dataset.uid, 10);
+    const acc = parseInt(item.dataset.acc, 10) || (state.current ? state.current.id : 0);
 
     const check = e.target.closest('.item-check');
     if (check) {
-      const key = msgKey(mb, uid);
-      if (check.checked) state.selected.set(key, { mailbox: mb, uid });
+      const key = msgKey(mb, uid, acc);
+      if (check.checked) state.selected.set(key, { mailbox: mb, uid, acc });
       else state.selected.delete(key);
       updateSelectBar();
       return;
@@ -2803,21 +2849,32 @@ function bindEvents() {
 
     // 编辑模式：点击邮件行任意位置切换勾选（星标按钮除外）
     if (state.selectMode && !e.target.closest('[data-star]')) {
-      const key = msgKey(mb, uid);
+      const key = msgKey(mb, uid, acc);
       if (state.selected.has(key)) state.selected.delete(key);
-      else state.selected.set(key, { mailbox: mb, uid });
+      else state.selected.set(key, { mailbox: mb, uid, acc });
       renderList();
       return;
     }
 
+    // 跨账号搜索结果：点击前先把上下文切到邮件所属账号，
+    // 后续星标/移动/删除等操作都以该账号为准（与点文件夹切换一致）。
+    if (state.current && acc && acc !== state.current.id) {
+      const target = state.accounts.find((a) => a.id === acc);
+      if (target) {
+        state.current = target;
+        state.folders = state.foldersMap[acc] || [];
+      }
+    }
+
     const star = e.target.closest('[data-star]');
     if (star) {
-      const cached = state.messages.find((x) => x.mailbox === mb && x.uid === uid);
+      const cached = state.messages.find(
+        (x) => x.accountId === acc && x.mailbox === mb && x.uid === uid);
       toggleStar(mb, uid, cached ? cached.flagged : false);
       return;
     }
 
-    if (!check) await openMessage(mb, uid);
+    if (!check) await openMessage(mb, uid, acc);
   });
 
   /* 全选 */
@@ -2826,7 +2883,8 @@ function bindEvents() {
     state.selected.clear();
     if (on) {
       for (const m of state.messages) {
-        state.selected.set(msgKey(m.mailbox, m.uid), { mailbox: m.mailbox, uid: m.uid });
+        state.selected.set(msgKey(m.mailbox, m.uid, m.accountId),
+          { mailbox: m.mailbox, uid: m.uid, acc: m.accountId });
       }
     }
     renderList();
@@ -2879,10 +2937,12 @@ function bindEvents() {
     if (act) { readingAct(act.dataset.act); return; }
     const star = e.target.closest('[data-star]');
     if (star && state.openKey) {
-      const [mb, uidStr] = state.openKey.split(' ');
-      const uid = parseInt(uidStr, 10);
-      const cached = state.messages.find((x) => x.mailbox === mb && x.uid === uid);
-      toggleStar(mb, uid, cached ? cached.flagged : false);
+      const k = parseOpenKey();
+      if (k) {
+        const cached = state.messages.find(
+          (x) => x.accountId === k.acc && x.mailbox === k.mb && x.uid === k.uid);
+        toggleStar(k.mb, k.uid, cached ? cached.flagged : false);
+      }
     }
   });
 

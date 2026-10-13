@@ -108,7 +108,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/accounts/{id}/delete", s.requireAuth(s.deleteMessages))
 	mux.HandleFunc("POST /api/accounts/{id}/send", s.requireAuth(s.send))
 	mux.HandleFunc("POST /api/accounts/{id}/draft", s.requireAuth(s.saveDraft))
-	mux.HandleFunc("GET /api/accounts/{id}/search", s.requireAuth(s.search))
+	mux.HandleFunc("GET /api/search", s.requireAuth(s.search))
 	mux.HandleFunc("GET /api/accounts/{id}/starred", s.requireAuth(s.starred))
 	mux.HandleFunc("GET /api/proxy", s.requireAuth(s.proxyImage))
 
@@ -851,11 +851,8 @@ func (s *Server) starred(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, msgs)
 }
 
+// search 跨账号全局搜索：在当前用户名下所有邮箱账号的全部文件夹中按关键词搜索。
 func (s *Server) search(w http.ResponseWriter, r *http.Request) {
-	a := s.accountFromRequest(w, r)
-	if a == nil {
-		return
-	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	if q == "" {
 		writeJSON(w, http.StatusOK, []*store.Message{})
@@ -870,7 +867,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 			scopes = append(scopes, sc)
 		}
 	}
-	msgs, err := s.st.SearchMessages(a.ID, q, scopes, 50)
+	msgs, err := s.st.SearchMessages(userFrom(r).ID, q, scopes, 100)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
