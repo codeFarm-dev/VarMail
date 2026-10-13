@@ -724,6 +724,31 @@ func (m *Manager) syncFolder(c *imapclient.Client, a *store.Account, rawName str
 		}
 	}
 
+	// 删除检测：本地有、服务器已没有的 UID 从本地缓存清掉。
+	// 场景：用户在其他客户端删除/移出该文件夹的邮件后，Varmail 只向上补漏
+	// 而从不向下清理，导致被删邮件一直留在列表里。
+	// 注意：一定要等「补漏」执行完再删——cached 在补漏前是旧值，
+	// 直接按旧 cached 删会把刚补进来的邮件又删掉（等价于白补）。
+	if cached, cerr := m.store.CachedUIDSet(a.ID, rawName); cerr == nil && len(cached) > 0 {
+		if all, aerr := allUIDs(); aerr == nil {
+			server := make(map[uint32]bool, len(all))
+			for _, u := range all {
+				server[u] = true
+			}
+			extra := make([]uint32, 0, 8)
+			for u := range cached {
+				if !server[u] {
+					extra = append(extra, u)
+				}
+			}
+			if len(extra) > 0 {
+				if err := m.store.DeleteMessages(a.ID, rawName, extra); err != nil {
+					res.Errors = append(res.Errors, decodeUTF7(rawName)+": 清理已删邮件失败")
+				}
+			}
+		}
+	}
+
 	// 已缓存邮件的标记（已读/星标）全量对齐，兼容在其他客户端的改动
 	if uids, err := m.store.FlagRefreshUIDs(a.ID, rawName); err == nil && len(uids) > 0 && len(uids) <= 500 {
 		if err := m.refreshFlags(c, a, rawName, uids); err != nil {
