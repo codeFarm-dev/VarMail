@@ -3118,6 +3118,7 @@ function bindEvents() {
   }, 4 * 60 * 1000);
 
   /* 客户端更新检查 */
+  loadServerVer();
   checkNotifierUpdate();
   setInterval(checkNotifierUpdate, 5 * 60 * 1000);
 }
@@ -3140,11 +3141,26 @@ function semverLt(a, b) {
   return false;
 }
 
+/* 单独拉服务端版本号写进侧边栏底部。
+   登录后立即调用一次；失败时启动 5s 重试，避免首屏显示占位符「—」。
+   与 checkNotifierUpdate 解耦，避免该函数的网络异常影响版本号展示。 */
+async function loadServerVer() {
+  const sv = $('#serverVer');
+  if (!sv) return;
+  try {
+    const d = await api.get('/api/notifier/client-version');
+    if (d && d.server) sv.textContent = String(d.server);
+  } catch (_) {
+    // 第一次登录时偶发 401/网络未就绪：5 秒后重试一次
+    setTimeout(loadServerVer, 5000);
+  }
+}
+
 async function checkNotifierUpdate() {
   const bar = $('#updateBar');
   try {
     const d = await api.get('/api/notifier/client-version');
-    // 侧边栏底部展示服务端版本号
+    // 侧边栏底部展示服务端版本号（loadServerVer 已处理，这里做兜底同步）
     const sv = $('#serverVer');
     if (sv && d.server) sv.textContent = String(d.server);
     if (!bar) return;
