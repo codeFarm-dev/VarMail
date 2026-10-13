@@ -2422,10 +2422,10 @@ async function manualSync() {
 
 const CONTACT_ICON = '<svg viewBox="0 0 24 24" width="64" height="64" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>';
 
-// 同步复选框勾选状态（范围按钮文案已去掉，仅同步 checkbox）
+// 同步范围标签的选中态（.is-on）与 state.searchScopes 一致
 function syncScopeUI() {
-  $('#scopePop').querySelectorAll('input').forEach((i) => {
-    i.checked = state.searchScopes.includes(i.value);
+  $('#scopePop').querySelectorAll('.scope-tag').forEach((t) => {
+    t.classList.toggle('is-on', state.searchScopes.includes(t.dataset.scope));
   });
 }
 
@@ -2766,8 +2766,14 @@ function bindEvents() {
     $('#searchModal').hidden = true;
   }
 
-  $('#scopePop').addEventListener('change', () => {
-    state.searchScopes = [...$('#scopePop').querySelectorAll('input:checked')].map((i) => i.value);
+  // 范围标签：点击选中，再点击取消
+  $('#scopePop').addEventListener('click', (e) => {
+    const tag = e.target.closest('.scope-tag');
+    if (!tag) return;
+    const sc = tag.dataset.scope;
+    const i = state.searchScopes.indexOf(sc);
+    if (i >= 0) state.searchScopes.splice(i, 1);
+    else state.searchScopes.push(sc);
     syncScopeUI();
     updateListHeading();
     if (state.view.type === 'search') loadView(true);

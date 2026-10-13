@@ -540,17 +540,30 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
 }
 .search-go:active { opacity: .8; }
 .search-modal-scopes {
-  display: flex; align-items: center; gap: 4px 12px;
+  display: flex; align-items: center; gap: 8px;
   flex-wrap: wrap;
   font-size: 13px; color: var(--ink-2);
 }
 .search-modal-scopes .scope-label { font-weight: 600; color: var(--ink); flex: none; }
 .search-modal-scopes .scope-hint { font-size: 11px; color: var(--faint); flex: none; margin-left: auto; }
-.search-modal-scopes label {
-  display: inline-flex; align-items: center; gap: 5px;
-  cursor: pointer; white-space: nowrap;
+/* 范围标签：点击切换选中态的胶囊样式 */
+.scope-tag {
+  flex: none;
+  padding: 4px 13px;
+  font-size: 12.5px; color: var(--ink-2);
+  background: var(--surface);
+  border: 1.5px solid var(--border); border-radius: 999px;
+  cursor: pointer; user-select: none;
+  transition: background .15s, border-color .15s, color .15s, transform .1s;
 }
-.search-modal-scopes input { accent-color: var(--brand); }
+.scope-tag:hover { border-color: var(--brand); color: var(--brand-active); }
+.scope-tag:active { transform: scale(.95); }
+.scope-tag.is-on {
+  background: var(--brand); border-color: var(--brand);
+  color: #fff; font-weight: 600;
+  box-shadow: 0 2px 8px rgba(14, 159, 138, .35);
+}
+.scope-tag.is-on:hover { color: #fff; }
 /* 设置：收取历史邮件 */
 .s-range { display: flex; flex-direction: column; gap: 8px; }
 .s-range-row { display: flex; gap: 10px; align-items: center; }

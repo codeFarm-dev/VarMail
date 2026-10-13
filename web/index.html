@@ -7,7 +7,7 @@
   <link rel="icon" type="image/x-icon" href="/static/img/favicon.ico?v=20261013i" />
   <link rel="apple-touch-icon" href="/static/img/icon-256.png?v=20261013i" />
   <link rel="stylesheet" href="/static/vendor/ckeditor5/ckeditor5.css?v=48.5.2-gpl1" />
-  <link rel="stylesheet" href="/static/css/app.css?v=20261013i" />
+  <link rel="stylesheet" href="/static/css/app.css?v=20261013k" />
   <script>
     // 主题预应用：在首帧渲染前设置 data-theme，避免暗色模式闪白
     try {
@@ -281,12 +281,12 @@
               <button class="search-go" id="searchGo">搜索</button>
             </div>
             <div class="search-modal-scopes" id="scopePop">
-              <span class="scope-label">范围：</span>
-              <label><input type="checkbox" value="subject" />主题</label>
-              <label><input type="checkbox" value="from" />发件人</label>
-              <label><input type="checkbox" value="to" />收件人</label>
-              <label><input type="checkbox" value="body" />正文</label>
-              <label><input type="checkbox" value="attachment" />附件名</label>
+              <span class="scope-label">范围</span>
+              <button type="button" class="scope-tag" data-scope="subject">主题</button>
+              <button type="button" class="scope-tag" data-scope="from">发件人</button>
+              <button type="button" class="scope-tag" data-scope="to">收件人</button>
+              <button type="button" class="scope-tag" data-scope="body">正文</button>
+              <button type="button" class="scope-tag" data-scope="attachment">附件名</button>
               <span class="scope-hint">不选=全部范围</span>
             </div>
           </div>
@@ -435,6 +435,6 @@
 <div id="toast" class="toast is-hidden"></div>
 
 <script src="/static/vendor/ckeditor5/ckeditor5.umd.js?v=48.5.2-gpl1"></script>
-<script src="/static/js/app.js?v=20261013j"></script>
+<script src="/static/js/app.js?v=20261013k"></script>
 </body>
 </html>
