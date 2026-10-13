@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -204,7 +203,7 @@ func (s *Server) notifierStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 记录客户端版本，供页面提示更新。
-	if v := parseClientVersion(r); v > 0 {
+	if v := parseClientVersion(r); v != "" {
 		s.noteNotifierVersion(v)
 	}
 
@@ -245,26 +244,38 @@ func (s *Server) notifierStream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// parseClientVersion 解析 SSE 请求中的客户端版本号（?v=），非法时返回 0。
-func parseClientVersion(r *http.Request) int32 {
-	v, err := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("v")), 10, 32)
-	if err != nil || v <= 0 {
-		return 0
+// parseClientVersion 解析 SSE 请求中的客户端版本号（?v=x.y.z）。
+// 仅接受数字与点号构成的版本串（兼容旧版单数字格式），非法时返回空串。
+func parseClientVersion(r *http.Request) string {
+	v := strings.TrimSpace(r.URL.Query().Get("v"))
+	if v == "" || len(v) > 16 {
+		return ""
 	}
-	return int32(v)
+	for _, c := range v {
+		if (c < '0' || c > '9') && c != '.' {
+			return ""
+		}
+	}
+	return v
 }
 
 // noteNotifierVersion 记录最近一次连接的客户端版本号（覆盖式）。
 // 用户升级新客户端后，新连接会上报新版本，client 随之更新，提示条消失。
-func (s *Server) noteNotifierVersion(v int32) {
+func (s *Server) noteNotifierVersion(v string) {
 	s.notifierVer.Store(v)
 }
 
-// clientVersion 返回最新客户端版本与检测到的本机客户端版本（0 为未检测到）。
+// clientVersion 返回服务端版本、最新客户端版本与检测到的本机客户端版本
+// （client 为空串表示未检测到客户端连接过）。
 func (s *Server) clientVersion(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]int32{
+	client := ""
+	if v, ok := s.notifierVer.Load().(string); ok {
+		client = v
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"server": version.Server,
 		"latest": version.Notifier,
-		"client": s.notifierVer.Load(),
+		"client": client,
 	})
 }
 

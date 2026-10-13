@@ -3124,14 +3124,34 @@ function bindEvents() {
 
 /* ---------------- 客户端更新检查 ---------------- */
 
+/* 三段式版本号转数组。旧版客户端上报单个数字（如 "8"），按 0.0.8 处理，
+   以便切换到三段式编号后旧客户端仍能被判定为需要更新。 */
+function semverTuple(s) {
+  const parts = String(s || '').split('.');
+  if (parts.length === 1) return [0, 0, parseInt(parts[0], 10) || 0];
+  const n = parts.map((x) => parseInt(x, 10) || 0);
+  return [n[0] || 0, n[1] || 0, n[2] || 0];
+}
+
+// semverLt 判断 a 是否低于 b。
+function semverLt(a, b) {
+  const x = semverTuple(a), y = semverTuple(b);
+  for (let i = 0; i < 3; i += 1) if (x[i] !== y[i]) return x[i] < y[i];
+  return false;
+}
+
 async function checkNotifierUpdate() {
   const bar = $('#updateBar');
-  if (!bar) return;
   try {
     const d = await api.get('/api/notifier/client-version');
+    // 侧边栏底部展示服务端版本号
+    const sv = $('#serverVer');
+    if (sv && d.server) sv.textContent = String(d.server);
+    if (!bar) return;
     const latest = String(d.latest || '');
-    // client 为 0 表示未检测到客户端连接过；仅在有旧版本连接时提示
-    if (d.client > 0 && d.client < d.latest
+    const client = String(d.client || '');
+    // client 为空表示未检测到客户端连接过；仅在有旧版本连接时提示
+    if (client && semverLt(client, latest)
         && localStorage.getItem('notifierUpdateDismissed') !== latest) {
       bar.dataset.latest = latest;
       bar.classList.remove('is-hidden');

@@ -70,7 +70,7 @@ func connectStream(ctx context.Context, c *Config, onStatus func(bool, string), 
 		return false, err
 	}
 
-	endpoint := fmt.Sprintf("%s/api/notifier/stream?v=%d", strings.TrimRight(c.Server, "/"), version.Notifier)
+	endpoint := fmt.Sprintf("%s/api/notifier/stream?v=%s", strings.TrimRight(c.Server, "/"), url.QueryEscape(version.Notifier))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return false, err

@@ -13,6 +13,8 @@ import (
 
 	"github.com/lxn/walk"
 	. "github.com/lxn/walk/declarative"
+
+	"varmail/internal/version"
 )
 
 // unreadPollInterval 是托盘菜单未读数的轮询间隔。
@@ -76,13 +78,17 @@ func (a *trayApp) buildTray(icon *walk.Icon) error {
 	}
 	a.ni = ni
 	ni.SetIcon(icon)
-	ni.SetToolTip("万脉邮件提醒")
+	ni.SetToolTip("万脉邮件提醒 " + version.Notifier)
 
 	a.statusAction = walk.NewAction()
 	a.statusAction.SetText("连接中…")
 	a.statusAction.SetImage(dotIcon(dotAmber))
 	// 注意：不要 SetEnabled(false)——Windows 会把禁用菜单项的图标和文字
 	// 整体灰度化，彩色状态圆点会显示成灰色。状态项无点击动作，保持启用。
+
+	// 版本信息项：与状态项一样仅作展示，不挂点击动作，保持文字颜色正常。
+	verAction := walk.NewAction()
+	verAction.SetText("版本 " + version.Notifier)
 
 	openAction := walk.NewAction()
 	openAction.SetText("打开邮件网页")
@@ -118,6 +124,7 @@ func (a *trayApp) buildTray(icon *walk.Icon) error {
 
 	actions := ni.ContextMenu().Actions()
 	actions.Add(a.statusAction)
+	actions.Add(verAction)
 	actions.Add(walk.NewSeparatorAction())
 	actions.Add(openAction)
 	actions.Add(a.configAction)
@@ -149,13 +156,13 @@ func (a *trayApp) restartStream() {
 				case connected:
 					a.statusAction.SetText("已连接")
 					a.statusAction.SetImage(dotIcon(dotGreen))
-					a.ni.SetToolTip("万脉邮件提醒 · 已连接")
+					a.ni.SetToolTip("万脉邮件提醒 " + version.Notifier + " · 已连接")
 					// 连接成功后刷新一次各邮箱未读数
 					a.refreshUnreadLabel()
 				default:
 					a.statusAction.SetText("未连接")
 					a.statusAction.SetImage(dotIcon(dotRed))
-					a.ni.SetToolTip("万脉邮件提醒 · 未连接")
+					a.ni.SetToolTip("万脉邮件提醒 " + version.Notifier + " · 未连接")
 				}
 			})
 		},

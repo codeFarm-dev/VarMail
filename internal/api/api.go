@@ -43,9 +43,9 @@ type Server struct {
 	// notifierEXE 内嵌的 Windows 托盘提醒客户端，供 /download/notifier 下载。
 	notifierEXE []byte
 
-	// notifierVer 记录连接过的提醒客户端中最小的版本号（0 表示未检测到），
+	// notifierVer 记录最近连接的提醒客户端上报的版本号（空串表示未检测到），
 	// 用于页面提示客户端有更新。
-	notifierVer atomic.Int32
+	notifierVer atomic.Value // string
 
 	broker      *sseBroker
 	loginTokens *tokenStore
