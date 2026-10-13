@@ -15,5 +15,4 @@ package version
 const Server = "1.1.1"
 
 // Notifier 是 Windows 托盘提醒客户端版本号。
-// 沿用客户端历史发布次数（此前为 8）并叠加本次版本展示功能。
-const Notifier = "1.1.9"
+const Notifier = "1.2.0"

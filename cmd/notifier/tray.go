@@ -29,6 +29,7 @@ type trayApp struct {
 	statusAction    *walk.Action
 	configAction   *walk.Action            // 锚点：动态邮箱项插在它之前
 	accountActions []*walk.Action         // 各邮箱动态菜单项
+	accSepAction   *walk.Action           // 邮箱分类与操作分类之间的分隔线
 	streamCancel   context.CancelFunc
 }
 
@@ -126,6 +127,9 @@ func (a *trayApp) buildTray(icon *walk.Icon) error {
 	actions.Add(a.statusAction)
 	actions.Add(verAction)
 	actions.Add(walk.NewSeparatorAction())
+	// 邮箱未读分类（动态项插入点）与「打开网页/设置/启动」操作分类之间用分隔线隔开
+	a.accSepAction = walk.NewSeparatorAction()
+	actions.Add(a.accSepAction)
 	actions.Add(openAction)
 	actions.Add(a.configAction)
 	actions.Add(autoAction)
@@ -198,8 +202,9 @@ func (a *trayApp) openWeb() {
 }
 
 // refreshUnreadLabel 调服务端拉取各邮箱未读数，动态更新右键菜单：
-// 在"服务器设置…"项之前插入每个邮箱一项（文本为"备注名：N 封未读"），
-// 每次刷新前先删除旧动态项。无邮箱时插入"暂无邮箱账号"占位项。
+// 在邮箱分类与操作分类之间的分隔线之前插入每个邮箱一项
+// （文本为"备注名：N 封未读"），每次刷新前先删除旧动态项。
+// 无邮箱时插入"暂无邮箱账号"占位项。
 func (a *trayApp) refreshUnreadLabel() {
 	if !a.cfg.Ready() {
 		return
@@ -216,16 +221,16 @@ func (a *trayApp) refreshUnreadLabel() {
 				_ = actions.Remove(act)
 			}
 			a.accountActions = nil
-			// 在 configAction 前插入新动态项
-			cfgIdx := actions.Index(a.configAction)
-			if cfgIdx < 0 {
+			// 在邮箱/操作分类分隔线之前插入新动态项
+			sepIdx := actions.Index(a.accSepAction)
+			if sepIdx < 0 {
 				return
 			}
 			if len(summary) == 0 {
 				ph := walk.NewAction()
 				ph.SetText("（暂无邮箱账号）")
 				ph.SetEnabled(false)
-				actions.Insert(cfgIdx, ph)
+				actions.Insert(sepIdx, ph)
 				a.accountActions = []*walk.Action{ph}
 				return
 			}
@@ -243,7 +248,7 @@ func (a *trayApp) refreshUnreadLabel() {
 				act := walk.NewAction()
 				act.SetText(text)
 				act.Triggered().Attach(a.openWeb) // 点击任意邮箱项直接打开网页
-				actions.Insert(cfgIdx+i, act)
+				actions.Insert(sepIdx+i, act)
 				a.accountActions = append(a.accountActions, act)
 			}
 		})
