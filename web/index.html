@@ -8,6 +8,13 @@
   <link rel="apple-touch-icon" href="/static/img/icon-256.png" />
   <link rel="stylesheet" href="/static/vendor/ckeditor5/ckeditor5.css?v=48.5.2-gpl1" />
   <link rel="stylesheet" href="/static/css/app.css?v=20261013e" />
+  <script>
+    // 主题预应用：在首帧渲染前设置 data-theme，避免暗色模式闪白
+    try {
+      var t = localStorage.getItem('varmail-theme');
+      if (t === 'dark' || t === 'light') document.documentElement.setAttribute('data-theme', t);
+    } catch (e) {}
+  </script>
 </head>
 <body>
 

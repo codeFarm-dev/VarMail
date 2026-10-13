@@ -2217,6 +2217,17 @@ function startSyncProgressTimer(a) {
 function renderGeneralSettings(panel) {
   const sec = el('div', 's-section');
   sec.innerHTML =
+    '<div class="s-section-title">外观</div>' +
+    '<div class="theme-row">' +
+    '<button type="button" class="theme-opt" data-theme-set="light">' +
+    '<span class="theme-preview theme-preview-light"></span><span>亮色</span></button>' +
+    '<button type="button" class="theme-opt" data-theme-set="dark">' +
+    '<span class="theme-preview theme-preview-dark"></span><span>暗色</span></button>' +
+    '</div>';
+  panel.appendChild(sec);
+
+  const sec2 = el('div', 's-section');
+  sec2.innerHTML =
     '<div class="s-section-title">数据与存储</div>' +
     '<div class="s-datadir-current">当前数据目录：<span id="dataDirNow">读取中…</span></div>' +
     '<input type="text" id="newDataDir" class="s-datadir-input" placeholder="新目录完整路径，如 D:\\VarmailData">' +
