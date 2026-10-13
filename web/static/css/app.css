@@ -153,7 +153,7 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
 @keyframes rise { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
 
 .welcome-brand { display: flex; align-items: center; gap: 12px; }
-.brand-mark { width: 44px; height: 44px; flex: none; }
+.brand-mark { width: 44px; height: 44px; flex: none; filter: drop-shadow(0 3px 8px rgba(10, 120, 100, .32)); }
 .brand-en { font-size: 20px; font-weight: 700; letter-spacing: .2px; }
 .brand-zh { font-size: 13px; color: var(--muted); margin-top: 1px; }
 
@@ -332,7 +332,7 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
   display: flex; align-items: center; gap: 9px;
   padding: 16px 18px 12px;
 }
-.brand-mark-sm { width: 30px; height: 30px; }
+.brand-mark-sm { width: 30px; height: 30px; filter: drop-shadow(0 2px 5px rgba(10, 120, 100, .3)); }
 .sidebar-brand-name { font-size: 16px; font-weight: 700; letter-spacing: .3px; }
 
 .compose-btn {

@@ -4,10 +4,10 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Varmail 万脉邮箱</title>
-  <link rel="icon" type="image/x-icon" href="/static/img/favicon.ico" />
-  <link rel="apple-touch-icon" href="/static/img/icon-256.png" />
+  <link rel="icon" type="image/x-icon" href="/static/img/favicon.ico?v=20261013i" />
+  <link rel="apple-touch-icon" href="/static/img/icon-256.png?v=20261013i" />
   <link rel="stylesheet" href="/static/vendor/ckeditor5/ckeditor5.css?v=48.5.2-gpl1" />
-  <link rel="stylesheet" href="/static/css/app.css?v=20261013e" />
+  <link rel="stylesheet" href="/static/css/app.css?v=20261013i" />
   <script>
     // 主题预应用：在首帧渲染前设置 data-theme，避免暗色模式闪白
     try {
@@ -23,7 +23,16 @@
   <div class="welcome-card auth-card">
     <div class="welcome-brand">
       <svg class="brand-mark" viewBox="0 0 40 40" aria-hidden="true">
-        <rect width="40" height="40" rx="10" fill="#0e9f8a"/>
+        <defs>
+          <linearGradient id="bm1bg" x1="0" y1="0" x2=".9" y2="1">
+            <stop offset="0" stop-color="#18B9A0"/><stop offset="1" stop-color="#0B8472"/>
+          </linearGradient>
+          <linearGradient id="bm1hl" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#fff" stop-opacity=".22"/><stop offset=".45" stop-color="#fff" stop-opacity="0"/>
+          </linearGradient>
+        </defs>
+        <rect width="40" height="40" rx="10" fill="url(#bm1bg)"/>
+        <rect width="40" height="40" rx="10" fill="url(#bm1hl)"/>
         <path d="M8 14l12 9 12-9" stroke="#fff" stroke-width="2.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
       <div>
@@ -87,7 +96,16 @@
     </button>
     <div class="welcome-brand">
       <svg class="brand-mark" viewBox="0 0 40 40" aria-hidden="true">
-        <rect width="40" height="40" rx="10" fill="#0e9f8a"/>
+        <defs>
+          <linearGradient id="bm2bg" x1="0" y1="0" x2=".9" y2="1">
+            <stop offset="0" stop-color="#18B9A0"/><stop offset="1" stop-color="#0B8472"/>
+          </linearGradient>
+          <linearGradient id="bm2hl" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#fff" stop-opacity=".22"/><stop offset=".45" stop-color="#fff" stop-opacity="0"/>
+          </linearGradient>
+        </defs>
+        <rect width="40" height="40" rx="10" fill="url(#bm2bg)"/>
+        <rect width="40" height="40" rx="10" fill="url(#bm2hl)"/>
         <path d="M8 14l12 9 12-9" stroke="#fff" stroke-width="2.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
       <div>
@@ -196,7 +214,16 @@
   <aside class="sidebar">
     <div class="sidebar-brand">
       <svg class="brand-mark-sm" viewBox="0 0 40 40" aria-hidden="true">
-        <rect width="40" height="40" rx="10" fill="#0e9f8a"/>
+        <defs>
+          <linearGradient id="bm3bg" x1="0" y1="0" x2=".9" y2="1">
+            <stop offset="0" stop-color="#18B9A0"/><stop offset="1" stop-color="#0B8472"/>
+          </linearGradient>
+          <linearGradient id="bm3hl" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stop-color="#fff" stop-opacity=".22"/><stop offset=".45" stop-color="#fff" stop-opacity="0"/>
+          </linearGradient>
+        </defs>
+        <rect width="40" height="40" rx="10" fill="url(#bm3bg)"/>
+        <rect width="40" height="40" rx="10" fill="url(#bm3hl)"/>
         <path d="M8 14l12 9 12-9" stroke="#fff" stroke-width="2.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
       <span class="sidebar-brand-name">Varmail</span>
@@ -408,6 +435,6 @@
 <div id="toast" class="toast is-hidden"></div>
 
 <script src="/static/vendor/ckeditor5/ckeditor5.umd.js?v=48.5.2-gpl1"></script>
-<script src="/static/js/app.js?v=20261013e"></script>
+<script src="/static/js/app.js?v=20261013j"></script>
 </body>
 </html>

@@ -1,7 +1,7 @@
 //go:build windows
 
-// 托盘图标在运行时用标准库绘制，与网页 favicon 同一几何：
-// 32 视框，品牌青绿圆角底（rx=8，#0e9f8a）+ 白色 V 折线（线宽 2.4 圆帽）。
+// 托盘图标在运行时用标准库绘制，与网页 logo 同一几何与质感（B 方案）：
+// 32 视框，对角渐变圆角底（#18B9A0→#0B8472）+ 顶部内高光 + 白色 V 折线（线宽 2.4 圆帽）。
 package main
 
 import (
@@ -16,10 +16,15 @@ const iconSize = 32
 
 // favicon 同款几何常量（SVG 视框 32 坐标系）
 const (
-	brandR, brandG, brandB = 0x0e, 0x9f, 0x8a
-	cornerR                = 8.0
-	strokeW                = 2.4
-	viewBox                = 32.0
+	cornerR = 8.0
+	strokeW = 2.4
+	viewBox = 32.0
+)
+
+// 渐变端点与高光参数（与网页 logo 一致）
+var (
+	grad0 = [3]float64{0x18, 0xB9, 0xA0} // 左上
+	grad1 = [3]float64{0x0B, 0x84, 0x72} // 右下
 )
 
 func makeTrayIcon() (*walk.Icon, error) {
@@ -49,9 +54,25 @@ func renderBrandIcon(size int) *image.RGBA {
 			)*s - half*s
 			aLine := clamp01(0.5 - dLine)
 
-			r := float64(brandR) + (255-float64(brandR))*aLine
-			g := float64(brandG) + (255-float64(brandG))*aLine
-			b := float64(brandB) + (255-float64(brandB))*aLine
+			// 对角渐变底色（方向同网页版：左上→右下，投影归一化）
+			u, v := ux/viewBox, uy/viewBox
+			t := clamp01((0.9*u + v) / 1.81)
+			br := grad0[0] + (grad1[0]-grad0[0])*t
+			bg := grad0[1] + (grad1[1]-grad0[1])*t
+			bb := grad0[2] + (grad1[2]-grad0[2])*t
+
+			// 顶部内高光：上 45% 区域白 22%→0
+			if v < 0.45 {
+				hl := 0.22 * (1 - v/0.45)
+				br += (255 - br) * hl
+				bg += (255 - bg) * hl
+				bb += (255 - bb) * hl
+			}
+
+			// 白色 V 折线叠加
+			r := br + (255-br)*aLine
+			g := bg + (255-bg)*aLine
+			b := bb + (255-bb)*aLine
 			img.SetRGBA(x, y, color.RGBA{
 				R: uint8(r + 0.5), G: uint8(g + 0.5), B: uint8(b + 0.5),
 				A: uint8(aRect*255 + 0.5),
