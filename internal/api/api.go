@@ -813,7 +813,16 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, []*store.Message{})
 		return
 	}
-	msgs, err := s.st.SearchMessages(a.ID, q, 50)
+	// scope 可重复传参（?scope=subject&scope=body）；不传=全部范围。
+	var scopes []string
+	for _, sc := range r.URL.Query()["scope"] {
+		sc = strings.TrimSpace(sc)
+		switch sc {
+		case store.ScopeSubject, store.ScopeFrom, store.ScopeTo, store.ScopeBody, store.ScopeAttach:
+			scopes = append(scopes, sc)
+		}
+	}
+	msgs, err := s.st.SearchMessages(a.ID, q, scopes, 50)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return

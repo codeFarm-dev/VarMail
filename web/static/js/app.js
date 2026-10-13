@@ -54,6 +54,7 @@ const state = {
   foldersMap: {},           // 所有账号的文件夹 { accountId: [...] }
   collapsedAccs: loadCollapsedAccs(), // 侧栏中折叠的账号 id
   view: { type: 'folder', mailbox: 'INBOX' }, // folder | starred | search
+  searchScopes: [],         // 搜索范围：空=全部；元素取 subject/from/to/body/attachment
   messages: [],
   offset: 0,
   hasMore: false,
@@ -648,7 +649,10 @@ function updateListHeading() {
   if (v.type === 'starred') {
     $('#listTitle').textContent = '星标邮件';
   } else if (v.type === 'search') {
-    $('#listTitle').textContent = '搜索：' + v.q;
+    const scopeTxt = state.searchScopes.length
+      ? '（' + state.searchScopes.map(scopeLabel).join('/') + '）'
+      : '';
+    $('#listTitle').textContent = '搜索：' + v.q + scopeTxt;
   } else {
     const f = state.folders.find((x) => x.name === v.mailbox);
     if (f) $('#listTitle').textContent = f.displayName;
@@ -663,7 +667,11 @@ function viewURL(reset) {
   const v = state.view;
   const base = '/api/accounts/' + state.current.id;
   if (v.type === 'starred') return base + '/starred';
-  if (v.type === 'search') return base + '/search?q=' + encodeURIComponent(v.q);
+  if (v.type === 'search') {
+    let u = base + '/search?q=' + encodeURIComponent(v.q);
+    for (const sc of state.searchScopes) u += '&scope=' + encodeURIComponent(sc);
+    return u;
+  }
   if (reset) state.offset = 0;
   return base + '/messages?mailbox=' + encodeURIComponent(v.mailbox) +
     '&limit=' + (state.pageSize + 1) + '&offset=' + state.offset;
@@ -691,6 +699,17 @@ async function loadView(reset) {
 }
 
 const ATT_ICON = '<svg class="mi-attach-ic" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.4 8.6-9.2 9.2a5.5 5.5 0 0 1-7.8-7.8l9.2-9.2a3.7 3.7 0 0 1 5.2 5.2l-9.2 9.2a1.8 1.8 0 0 1-2.6-2.6l8.5-8.5"/></svg>';
+
+// 搜索范围显示名
+const SCOPE_LABELS = { subject: '主题', from: '发件人', to: '收件人', body: '正文', attachment: '附件名' };
+function scopeLabel(sc) { return SCOPE_LABELS[sc] || sc; }
+
+// 搜索结果命中范围标签
+function hitsHTML(m) {
+  if (state.view.type !== 'search' || !m.hits || !m.hits.length) return '';
+  return '<span class="mi-hits">' + m.hits.map((h) =>
+    '<span class="mi-hit">' + esc(scopeLabel(h)) + '</span>').join('') + '</span>';
+}
 
 function listSender(m) {
   if (state.view.type === 'folder' && specialOfFolderName(state.view.mailbox) === 'sent') {
@@ -720,6 +739,7 @@ function mailItemHTML(m) {
       <div class="mi-subject">${esc(m.subject || '(无主题)')}</div>
       <div class="mi-bottom">
         <span class="mi-preview">${esc(m.preview || '')}</span>
+        ${hitsHTML(m)}
         ${acc}
         ${box}
         ${m.hasAttach ? ATT_ICON : ''}
@@ -2296,6 +2316,13 @@ async function manualSync() {
 
 const CONTACT_ICON = '<svg viewBox="0 0 24 24" width="64" height="64" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>';
 
+// 同步复选框勾选状态（范围按钮文案已去掉，仅同步 checkbox）
+function syncScopeUI() {
+  $('#scopePop').querySelectorAll('input').forEach((i) => {
+    i.checked = state.searchScopes.includes(i.value);
+  });
+}
+
 async function openContacts() {
   exitSelectMode();
   state.mode = 'contacts';
@@ -2587,13 +2614,56 @@ function bindEvents() {
   $('#contactsBtn').addEventListener('click', openContacts);
   $('#newContactBtn').addEventListener('click', () => editContactForm(null));
 
-  // 通讯录模式下，顶部搜索框实时过滤联系人
   let contactSearchTimer = null;
-  $('#searchInput').addEventListener('input', () => {
-    if (state.mode !== 'contacts') return;
-    clearTimeout(contactSearchTimer);
-    contactSearchTimer = setTimeout(() =>
-      loadContacts($('#searchInput').value.trim()), 200);
+
+  /* 搜索按钮：点击展开/收起搜索面板 */
+  $('#searchBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    const modal = $('#searchModal');
+    const isOpen = !modal.hidden;
+    if (isOpen) { modal.hidden = true; return; }
+    modal.hidden = false;
+    if (state.mode === 'contacts') {
+      $('#searchInput').placeholder = '输入姓名或邮箱…';
+      $('#scopePop').style.display = 'none';
+    } else {
+      $('#searchInput').placeholder = '输入关键字…';
+      $('#scopePop').style.display = '';
+    }
+    setTimeout(() => $('#searchInput').focus(), 50);
+  });
+  // 点击面板外部关闭
+  document.addEventListener('click', (e) => {
+    const modal = $('#searchModal');
+    if (modal.hidden) return;
+    if (modal.contains(e.target) || e.target.closest('#searchBtn')) return;
+    modal.hidden = true;
+  });
+  // 面板内点击不冒泡触发关闭
+  $('#searchModal').addEventListener('click', (e) => e.stopPropagation());
+
+  $('#searchInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') doSearch();
+  });
+  $('#searchGo').addEventListener('click', doSearch);
+
+  function doSearch() {
+    const q = $('#searchInput').value.trim();
+    if (state.mode === 'contacts') {
+      loadContacts(q);
+    } else if (q) {
+      switchView({ type: 'search', q });
+    } else {
+      switchView({ type: 'folder', mailbox: state.view.type === 'folder' ? state.view.mailbox : 'INBOX' });
+    }
+    $('#searchModal').hidden = true;
+  }
+
+  $('#scopePop').addEventListener('change', () => {
+    state.searchScopes = [...$('#scopePop').querySelectorAll('input:checked')].map((i) => i.value);
+    syncScopeUI();
+    updateListHeading();
+    if (state.view.type === 'search') loadView(true);
   });
 
   $('#folderNav').addEventListener('click', async (e) => {
@@ -2656,14 +2726,6 @@ function bindEvents() {
   });
   $('#doneSelectBtn').addEventListener('click', exitSelectMode);
   $('#backBtn').addEventListener('click', goBackFromReading);
-
-  $('#searchInput').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      const q = e.target.value.trim();
-      if (q) switchView({ type: 'search', q });
-      else switchView({ type: 'folder', mailbox: state.view.type === 'folder' ? state.view.mailbox : 'INBOX' });
-    }
-  });
 
   /* 列表点击（事件委托） */
   $('#listScroll').addEventListener('click', async (e) => {

@@ -116,7 +116,9 @@ type Message struct {
 	Preview     string       `json:"preview"`
 	BodyText    string       `json:"bodyText,omitempty"`
 	BodyHTML    string       `json:"bodyHtml,omitempty"`
-	Attachments []Attachment `json:"attachments"`
+	Attachments []Attachment   `json:"attachments"`
+	// Hits 为搜索命中的范围标记（subject/from/to/body/attachment），仅搜索接口填充。
+	Hits        []string       `json:"hits,omitempty"`
 	HasAttach   bool         `json:"hasAttach"`
 	InReplyTo   string       `json:"inReplyTo,omitempty"`
 	MessageID   string       `json:"messageId,omitempty"`

@@ -583,17 +583,29 @@ func (m *Manager) syncFolder(c *imapclient.Client, a *store.Account, rawName str
 	}
 
 	// 最高 UID：优先 UIDNEXT-1；网易等不返回 UIDNEXT 的服务器用 SEARCH ALL 兜底。
+	// serverUIDs 闭包缓存全量 UID，供兜底与补漏复用（避免重复 SEARCH ALL）。
+	var serverUIDs []uint32
+	allUIDs := func() ([]uint32, error) {
+		if serverUIDs != nil {
+			return serverUIDs, nil
+		}
+		sd, err := c.UIDSearch(&imap.SearchCriteria{}, nil).Wait()
+		if err != nil {
+			return nil, err
+		}
+		raw := sd.AllUIDs()
+		serverUIDs = make([]uint32, 0, len(raw))
+		for _, u := range raw {
+			serverUIDs = append(serverUIDs, uint32(u))
+		}
+		sort.Slice(serverUIDs, func(i, j int) bool { return serverUIDs[i] < serverUIDs[j] })
+		return serverUIDs, nil
+	}
 	highest := uint32(0)
 	if st.UIDNext > 1 {
 		highest = uint32(st.UIDNext - 1)
-	} else {
-		if all, aerr := c.UIDSearch(&imap.SearchCriteria{}, nil).Wait(); aerr == nil && all != nil {
-			allUIDs := all.AllUIDs()
-			if len(allUIDs) > 0 {
-				sort.Slice(allUIDs, func(i, j int) bool { return allUIDs[i] < allUIDs[j] })
-				highest = uint32(allUIDs[len(allUIDs)-1])
-			}
-		}
+	} else if uids, aerr := allUIDs(); aerr == nil && len(uids) > 0 {
+		highest = uids[len(uids)-1]
 	}
 	if highest == 0 {
 		// 空文件夹：仅落统计信息。
@@ -659,33 +671,53 @@ func (m *Manager) syncFolder(c *imapclient.Client, a *store.Account, rawName str
 		}
 	}
 
-	// 小文件夹全量元数据补漏：只补本地缺失的邮件（不覆盖已有行，避免抹掉预览）。
-	// 解决回收站等 UID 稀疏文件夹里旧邮件从未进入最近 UID 窗口、
-	// 文件夹灰色总数与列表实际条数不一致的问题。
-	// 选择了时间范围的账号不补漏，避免把范围外的历史邮件拉回本地。
-	if !rangeLimited && numMsg > 0 && numMsg <= metaFetchCount {
-		if cached, cerr := m.store.CountMessages(a.ID, rawName); cerr == nil && int(numMsg) > cached {
-			if all, ferr := m.fetchMeta(c, a, rawName, 1, highest); ferr == nil {
-				uids := make([]uint32, 0, len(all))
-				for _, mm := range all {
-					uids = append(uids, mm.UID)
-				}
-				if existing, eerr := m.store.ExistingUIDs(a.ID, rawName, uids); eerr == nil {
-					missing := make([]*store.Message, 0, len(all))
-					for _, mm := range all {
-						if !existing[mm.UID] {
-							missing = append(missing, mm)
-						}
+	// 元数据补漏：用「服务器 UID 全集 − 本地已缓存」的差集补齐缺失邮件（只补元数据，
+	// 正文点开时懒加载）。解决两类问题：
+	//  1. 老邮件 UID 低于 lastUid 水位线，增量路径（UID > lastUid）永远拉不到；
+	//     典型场景：网易改「收取全部」后一次性暴露数百历史邮件，其 UID 均小于已同步的最新 UID。
+	//  2. 回收站等 UID 稀疏文件夹里旧邮件从未进入最近 UID 窗口，灰色总数与列表条数不一致。
+	// 选择了时间范围的账号只在 SINCE 范围内补，避免把范围外历史拉回本地。
+	if numMsg > 0 {
+		if cached, cerr := m.store.CachedUIDSet(a.ID, rawName); cerr == nil && len(cached) < int(numMsg) {
+			if all, aerr := allUIDs(); aerr == nil {
+				missing := make([]uint32, 0, int(numMsg)-len(cached))
+				for _, u := range all {
+					if cached[u] {
+						continue
 					}
-					if len(missing) > 0 {
-						trashFixed += m.normalizeTrashSeen(c, a.ID, rawName, missing, isTrash)
-						if err := m.store.UpsertMessages(missing); err != nil {
+					missing = append(missing, u)
+				}
+				if rangeLimited && len(missing) > 0 {
+					cutoff, _ := SyncCutoff(a.SyncRange)
+					if inRange, serr := m.searchSince(c, rawName, cutoff); serr == nil {
+						set := make(map[uint32]bool, len(inRange))
+						for _, u := range inRange {
+							set[u] = true
+						}
+						filtered := missing[:0]
+						for _, u := range missing {
+							if set[u] {
+								filtered = append(filtered, u)
+							}
+						}
+						missing = filtered
+					}
+				}
+				if len(missing) > 0 {
+					sort.Slice(missing, func(i, j int) bool { return missing[i] < missing[j] })
+					err := m.fetchInBatches(missing, false, c, a, rawName, nil, func(batch []*store.Message) error {
+						trashFixed += m.normalizeTrashSeen(c, a.ID, rawName, batch, isTrash)
+						if err := m.store.UpsertMessages(batch); err != nil {
 							return err
 						}
-						if err := m.store.CollectAuto(a.UserID, contactsFromMessages(missing, isSent)); err != nil {
+						if err := m.store.CollectAuto(a.UserID, contactsFromMessages(batch, isSent)); err != nil {
 							res.Errors = append(res.Errors, rawName+": 联系人采集失败")
 						}
-						res.Fetched += len(missing)
+						res.Fetched += len(batch)
+						return nil
+					})
+					if err != nil {
+						res.Errors = append(res.Errors, decodeUTF7(rawName)+": 补漏失败")
 					}
 				}
 			}

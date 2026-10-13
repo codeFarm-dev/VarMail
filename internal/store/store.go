@@ -569,6 +569,24 @@ func (s *Store) ExistingUIDs(accountID int64, mailbox string, uids []uint32) (ma
 	return out, rows.Err()
 }
 
+// CachedUIDSet 返回某文件夹本地已缓存的全部 UID 集合（用于与服务端全集做差集补漏）。
+func (s *Store) CachedUIDSet(accountID int64, mailbox string) (map[uint32]bool, error) {
+	out := make(map[uint32]bool)
+	rows, err := s.db.Query(`SELECT uid FROM messages WHERE account_id=? AND mailbox=?`, accountID, mailbox)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var u uint32
+		if err := rows.Scan(&u); err != nil {
+			return nil, err
+		}
+		out[u] = true
+	}
+	return out, rows.Err()
+}
+
 // ListMessages 返回文件夹内的邮件列表（按日期倒序）。
 func (s *Store) ListMessages(accountID int64, mailbox string, limit, offset int) ([]*Message, error) {
 	if limit <= 0 || limit > 500 {
@@ -586,24 +604,126 @@ FROM messages WHERE account_id=? AND mailbox=? ORDER BY date DESC, uid DESC LIMI
 	return scanMessages(rows)
 }
 
-// SearchMessages 在全部文件夹中按关键词搜索（主题/发件人/正文预览）。
-func (s *Store) SearchMessages(accountID int64, q string, limit int) ([]*Message, error) {
+// SearchScope 定义搜索范围取值。
+const (
+	ScopeSubject = "subject"
+	ScopeFrom    = "from"
+	ScopeTo      = "to"
+	ScopeBody    = "body"
+	ScopeAttach  = "attachment"
+)
+
+// searchScopeWhere 返回各搜索范围对应的 SQL 条件表达式。
+func searchScopeWhere(scope string) string {
+	switch scope {
+	case ScopeSubject:
+		return "subject LIKE ?"
+	case ScopeFrom:
+		return "(from_name LIKE ? OR from_addr LIKE ?)"
+	case ScopeTo:
+		return "(to_list LIKE ? OR cc_list LIKE ?)"
+	case ScopeBody:
+		return "(body_text LIKE ? OR preview LIKE ?)"
+	case ScopeAttach:
+		return "attachments LIKE ?"
+	}
+	return ""
+}
+
+// SearchMessages 在全部文件夹中按关键词搜索。
+// scopes 为空时搜索全部范围（主题/发件人/收件人/正文/附件名）；
+// 否则仅在指定范围内匹配。返回结果的 Hits 标记每条邮件命中的范围。
+func (s *Store) SearchMessages(accountID int64, q string, scopes []string, limit int) ([]*Message, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
+	if len(scopes) == 0 {
+		scopes = []string{ScopeSubject, ScopeFrom, ScopeTo, ScopeBody, ScopeAttach}
+	}
 	like := "%" + q + "%"
-	rows, err := s.db.Query(`SELECT account_id, mailbox, uid, subject, from_name, from_addr, to_list, cc_list,
+
+	conds := make([]string, 0, len(scopes))
+	for _, sc := range scopes {
+		if w := searchScopeWhere(sc); w != "" {
+			conds = append(conds, w)
+		}
+	}
+	if len(conds) == 0 {
+		return nil, nil
+	}
+
+	// 命中标记列：每个范围一个 CASE 表达式，命中为 1。
+	marks := make([]string, 0, len(scopes))
+	for _, sc := range scopes {
+		marks = append(marks, "CASE WHEN "+searchScopeWhere(sc)+" THEN 1 ELSE 0 END")
+	}
+
+	// 参数顺序必须与 SQL 文本中 ? 出现顺序一致：
+	// SELECT 的 CASE 标记列在前，其次 WHERE（account_id + 各条件），最后 LIMIT。
+	likesPerScope := func(sc string) int {
+		switch sc {
+		case ScopeFrom, ScopeTo, ScopeBody:
+			return 2
+		}
+		return 1
+	}
+	args := []any{}
+	for _, sc := range scopes { // SELECT marks 参数
+		for i := 0; i < likesPerScope(sc); i++ {
+			args = append(args, like)
+		}
+	}
+	args = append(args, accountID)
+	for _, sc := range scopes { // WHERE 参数
+		for i := 0; i < likesPerScope(sc); i++ {
+			args = append(args, like)
+		}
+	}
+	args = append(args, limit)
+
+	query := `SELECT account_id, mailbox, uid, subject, from_name, from_addr, to_list, cc_list,
  date, size, seen, flagged, answered, draft, preview, COALESCE(LENGTH(body_html),0)+COALESCE(LENGTH(body_text),0),
- attachments, has_attach, in_reply_to, message_id, body_loaded, updated_at
+ attachments, has_attach, in_reply_to, message_id, body_loaded, updated_at,
+ ` + strings.Join(marks, ", ") + `
 FROM messages WHERE account_id=?
- AND (subject LIKE ? OR from_name LIKE ? OR from_addr LIKE ? OR preview LIKE ? OR body_text LIKE ?)
-ORDER BY date DESC, uid DESC LIMIT ?`,
-		accountID, like, like, like, like, like, limit)
+ AND (` + strings.Join(conds, " OR ") + `)
+ORDER BY date DESC, uid DESC LIMIT ?`
+
+	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	return scanMessages(rows)
+
+	var out []*Message
+	for rows.Next() {
+		m := &Message{}
+		var (
+			toJSON, ccJSON, attJSON, preview string
+			dateTS, updatedTS                int64
+			seen, flagged, answered, draft   int
+			hasAttach, bodyLoaded            int
+			bodyLen                          int64
+		)
+		flagVals := make([]int, len(scopes))
+		dst := []any{&m.AccountID, &m.Mailbox, &m.UID, &m.Subject, &m.FromName, &m.FromAddr,
+			&toJSON, &ccJSON, &dateTS, &m.Size, &seen, &flagged, &answered, &draft, &preview, &bodyLen,
+			&attJSON, &hasAttach, &m.InReplyTo, &m.MessageID, &bodyLoaded, &updatedTS}
+		for i := range flagVals {
+			dst = append(dst, &flagVals[i])
+		}
+		if err := rows.Scan(dst...); err != nil {
+			return nil, err
+		}
+		fillScanned(m, toJSON, ccJSON, attJSON, preview, dateTS, updatedTS, seen, flagged, answered, draft, hasAttach, bodyLoaded, bodyLen > 0)
+		for i, sc := range scopes {
+			if flagVals[i] == 1 {
+				m.Hits = append(m.Hits, sc)
+			}
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
 }
 
 // ListStarred 返回账号在全部文件夹中被加星标的邮件。

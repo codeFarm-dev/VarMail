@@ -447,7 +447,7 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
 .list-header {
   display: flex; align-items: center; gap: 10px;
   padding: 14px 16px 10px;
-  flex: none;
+  flex: none; position: relative;
 }
 .back-btn { display: none; color: var(--ink-2); padding: 2px; }
 .list-heading { flex: none; display: flex; align-items: baseline; gap: 7px; min-width: 0; }
@@ -458,21 +458,51 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
 .list-count { font-size: 12px; color: var(--faint); }
 
 .list-tools { margin-left: auto; display: flex; align-items: center; gap: 8px; min-width: 0; }
-.search-box {
-  display: flex; align-items: center; gap: 6px;
-  height: 32px; width: 150px; min-width: 0;
+/* 搜索弹出面板 */
+.search-modal {
+  position: absolute; top: 100%; left: 0; right: 0; z-index: 110;
+  margin-top: 4px;
   background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 10px 36px rgba(31,42,54,.14);
+  padding: 14px 16px;
+}
+.search-modal-inner { display: flex; flex-direction: column; gap: 10px; }
+.search-modal-field {
+  display: flex; align-items: center; gap: 8px;
+  height: 38px;
+  background: var(--bg);
   border: 1.5px solid var(--border);
-  border-radius: 8px;
-  padding: 0 9px;
+  border-radius: 9px;
+  padding: 0 10px;
   color: var(--faint);
-  transition: border-color .15s, width .2s;
 }
-.search-box:focus-within { border-color: var(--brand); width: 175px; }
-.search-box input {
+.search-modal-field:focus-within { border-color: var(--brand); background: #fff; }
+.search-modal-field input {
   border: none; outline: none; background: none;
-  width: 100%; min-width: 0; font-size: 13px;
+  flex: 1; min-width: 0; font-size: 14px; color: var(--ink);
 }
+.search-go {
+  flex: none; height: 30px; padding: 0 16px;
+  font-size: 13px; font-weight: 600;
+  color: #fff; background: var(--brand);
+  border: none; border-radius: 7px;
+  cursor: pointer; transition: opacity .15s;
+}
+.search-go:active { opacity: .8; }
+.search-modal-scopes {
+  display: flex; align-items: center; gap: 4px 12px;
+  flex-wrap: wrap;
+  font-size: 13px; color: var(--ink-2);
+}
+.search-modal-scopes .scope-label { font-weight: 600; color: var(--ink); flex: none; }
+.search-modal-scopes .scope-hint { font-size: 11px; color: var(--faint); flex: none; margin-left: auto; }
+.search-modal-scopes label {
+  display: inline-flex; align-items: center; gap: 5px;
+  cursor: pointer; white-space: nowrap;
+}
+.search-modal-scopes input { accent-color: var(--brand); }
 .icon-btn {
   flex: none;
   width: 32px; height: 32px;
@@ -566,6 +596,12 @@ body.select-mode .mi-check { display: flex; }
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .mi-box { font-size: 11px; color: var(--brand); background: var(--brand-tint); border-radius: 5px; padding: 0 6px; flex: none; }
+/* 搜索命中范围标签 */
+.mi-hits { display: inline-flex; gap: 4px; flex: none; }
+.mi-hit {
+  font-size: 10.5px; color: var(--brand-active); background: var(--brand-tint-2);
+  border-radius: 5px; padding: 0 6px; line-height: 17px; white-space: nowrap;
+}
 .mi-acc { font-size: 11px; color: var(--faint); background: var(--fill); border-radius: 5px; padding: 0 6px; flex: none; max-width: 45%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mi-attach-ic { color: var(--faint); flex: none; display: inline-flex; }
 
@@ -1344,8 +1380,7 @@ body.select-mode .mail-item { cursor: default; }
   .list-header { flex-wrap: wrap; gap: 8px; padding: 10px 12px; }
   .list-heading { margin-right: auto; }
   .list-tools { flex: 1 1 100%; order: 3; }
-  .search-box { flex: 1 1 auto; width: auto; min-width: 0; }
-  .search-box:focus-within { width: auto; }
+  .search-modal { position: fixed; left: 8px; right: 8px; }
   #newContactBtn { display: none; }
   body.contacts-mode #newContactBtn { display: inline-flex; }
 
