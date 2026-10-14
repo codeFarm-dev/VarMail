@@ -20,24 +20,32 @@ import (
 // unreadPollInterval 是托盘菜单未读数的轮询间隔。
 const unreadPollInterval = 30 * time.Second
 
+// 状态圆点颜色（walk.Color，与网页端一致）。
+var (
+	statusGreen = walk.RGB(0x22, 0xC5, 0x5E) // 已连接
+	statusAmber = walk.RGB(0xF5, 0xA6, 0x23) // 连接中
+	statusRed   = walk.RGB(0xD8, 0x54, 0x3D) // 未连接
+)
+
 // trayApp 持有托盘运行期状态。
 type trayApp struct {
 	cfg *Config
 	mw  *walk.MainWindow
 	ni  *walk.NotifyIcon
+	menu *popMenu // 自绘右键菜单（首次使用时创建，常驻复用）
 
-	statusAction    *walk.Action
-	configAction   *walk.Action            // 锚点：动态邮箱项插在它之前
-	accountActions []*walk.Action         // 各邮箱动态菜单项
-	accSepAction   *walk.Action           // 邮箱分类与操作分类之间的分隔线
-	streamCancel   context.CancelFunc
+	statusText string    // 菜单状态行文字
+	statusDot  walk.Color // 状态行圆点颜色
+	accounts   []accountUnread // 最近一次拉取的邮箱未读摘要
+
+	streamCancel context.CancelFunc
 }
 
 // runTray 启动托盘程序并阻塞，直到用户退出。
 func runTray(cfg *Config) error {
 	runtime.LockOSThread()
 
-	app := &trayApp{cfg: cfg}
+	app := &trayApp{cfg: cfg, statusText: "连接中…", statusDot: statusAmber}
 
 	if err := (MainWindow{
 		AssignTo: &app.mw,
@@ -81,68 +89,85 @@ func (a *trayApp) buildTray(icon *walk.Icon) error {
 	ni.SetIcon(icon)
 	ni.SetToolTip("万脉邮件提醒 " + version.Notifier)
 
-	a.statusAction = walk.NewAction()
-	a.statusAction.SetText("连接中…")
-	a.statusAction.SetImage(dotIcon(dotAmber))
-	// 注意：不要 SetEnabled(false)——Windows 会把禁用菜单项的图标和文字
-	// 整体灰度化，彩色状态圆点会显示成灰色。状态项无点击动作，保持启用。
-
-	// 版本信息项：与状态项一样仅作展示，不挂点击动作，保持文字颜色正常。
-	verAction := walk.NewAction()
-	verAction.SetText("版本 " + version.Notifier)
-
-	openAction := walk.NewAction()
-	openAction.SetText("打开邮件网页")
-	openAction.Triggered().Attach(a.openWeb)
-
-	a.configAction = walk.NewAction()
-	a.configAction.SetText("服务器设置…")
-	a.configAction.Triggered().Attach(a.openConfig)
-
-	autoAction := walk.NewAction()
-	autoAction.SetText("随系统启动")
-	autoAction.SetCheckable(true)
-	autoAction.SetChecked(a.cfg.Autostart)
-	autoAction.Triggered().Attach(func() {
-		checked := autoAction.Checked()
-		if err := setAutostart(checked); err != nil {
-			walk.MsgBox(a.mw, "设置失败", err.Error(), walk.MsgBoxIconWarning)
-			autoAction.SetChecked(!checked)
-			return
-		}
-		a.cfg.Autostart = checked
-		_ = a.cfg.save()
-	})
-
-	quitAction := walk.NewAction()
-	quitAction.SetText("退出")
-	quitAction.Triggered().Attach(func() {
-		if a.streamCancel != nil {
-			a.streamCancel()
-		}
-		walk.App().Exit(0)
-	})
-
-	actions := ni.ContextMenu().Actions()
-	actions.Add(a.statusAction)
-	actions.Add(verAction)
-	actions.Add(walk.NewSeparatorAction())
-	// 邮箱未读分类（动态项插入点）与「打开网页/设置/启动」操作分类之间用分隔线隔开
-	a.accSepAction = walk.NewSeparatorAction()
-	actions.Add(a.accSepAction)
-	actions.Add(openAction)
-	actions.Add(a.configAction)
-	actions.Add(autoAction)
-	actions.Add(walk.NewSeparatorAction())
-	actions.Add(quitAction)
-
-	// 左键点击托盘图标直接打开网页。
+	// 右键弹自绘菜单（不向原生 ContextMenu 添加任何项：
+	// walk 在原生菜单为空时不会弹出，避免两个菜单重叠）
 	ni.MouseDown().Attach(func(_, _ int, button walk.MouseButton) {
-		if button == walk.LeftButton {
+		switch button {
+		case walk.LeftButton:
 			a.openWeb()
+		case walk.RightButton:
+			a.showMenu()
 		}
 	})
 	return nil
+}
+
+// buildMenuItems 依据当前状态组织菜单内容：
+// 状态/版本信息行 → 邮箱未读分类 → 打开网页/设置/随系统启动 → 退出。
+func (a *trayApp) buildMenuItems() []popMenuItem {
+	items := []popMenuItem{
+		{text: a.statusText, info: true, dot: a.statusDot},
+		{text: "版本 " + version.Notifier, info: true},
+		{sep: true},
+	}
+	if len(a.accounts) == 0 {
+		items = append(items, popMenuItem{text: "（暂无邮箱账号）", info: true})
+	}
+	for _, s := range a.accounts {
+		name := orFallback(s.Remark, s.Email)
+		text := fmt.Sprintf("%s：无未读", name)
+		if s.Unread > 0 {
+			text = fmt.Sprintf("%s：%d 封未读", name, s.Unread)
+		}
+		items = append(items, popMenuItem{text: text, fn: a.openWeb}) // 点击任意邮箱项直接打开网页
+	}
+	return append(items,
+		popMenuItem{sep: true},
+		popMenuItem{text: "打开邮件网页", fn: a.openWeb},
+		popMenuItem{text: "服务器设置…", fn: a.openConfig},
+		popMenuItem{text: "随系统启动", checked: a.cfg.Autostart, fn: a.toggleAutostart},
+		popMenuItem{sep: true},
+		popMenuItem{text: "退出", fn: a.quit},
+	)
+}
+
+// showMenu 在托盘图标旁弹出自绘菜单。
+func (a *trayApp) showMenu() {
+	// 菜单因点击外部（失焦）刚关闭时，同一次托盘点击不再重弹
+	if time.Now().UnixMilli()-menuLastCloseMs.Load() < 350 {
+		return
+	}
+	if a.menu == nil {
+		m := &popMenu{}
+		a.menu = m
+	}
+	a.menu.Show(a.buildMenuItems())
+}
+
+// syncMenu 菜单开着时刷新其内容（未读数/状态变化后调用）。
+func (a *trayApp) syncMenu() {
+	if a.menu != nil && a.menu.IsOpen() {
+		a.menu.Refresh(a.buildMenuItems())
+	}
+}
+
+// toggleAutostart 切换开机自启。
+func (a *trayApp) toggleAutostart() {
+	checked := !a.cfg.Autostart
+	if err := setAutostart(checked); err != nil {
+		walk.MsgBox(a.mw, "设置失败", err.Error(), walk.MsgBoxIconWarning)
+		return
+	}
+	a.cfg.Autostart = checked
+	_ = a.cfg.save()
+}
+
+// quit 退出托盘程序。
+func (a *trayApp) quit() {
+	if a.streamCancel != nil {
+		a.streamCancel()
+	}
+	walk.App().Exit(0)
 }
 
 // restartStream （重新）启动 SSE 事件循环。
@@ -156,18 +181,16 @@ func (a *trayApp) restartStream() {
 	go runStream(ctx, a.cfg,
 		func(connected bool, detail string) {
 			a.mw.Synchronize(func() {
-				switch {
-				case connected:
-					a.statusAction.SetText("已连接")
-					a.statusAction.SetImage(dotIcon(dotGreen))
+				if connected {
+					a.statusText, a.statusDot = "已连接", statusGreen
 					a.ni.SetToolTip("万脉邮件提醒 " + version.Notifier + " · 已连接")
 					// 连接成功后刷新一次各邮箱未读数
 					a.refreshUnreadLabel()
-				default:
-					a.statusAction.SetText("未连接")
-					a.statusAction.SetImage(dotIcon(dotRed))
+				} else {
+					a.statusText, a.statusDot = "未连接", statusRed
 					a.ni.SetToolTip("万脉邮件提醒 " + version.Notifier + " · 未连接")
 				}
+				a.syncMenu()
 			})
 		},
 		func(m mailMessage) {
@@ -201,10 +224,8 @@ func (a *trayApp) openWeb() {
 	}
 }
 
-// refreshUnreadLabel 调服务端拉取各邮箱未读数，动态更新右键菜单：
-// 在邮箱分类与操作分类之间的分隔线之前插入每个邮箱一项
-// （文本为"备注名：N 封未读"），每次刷新前先删除旧动态项。
-// 无邮箱时插入"暂无邮箱账号"占位项。
+// refreshUnreadLabel 调服务端拉取各邮箱未读数，更新自绘菜单的邮箱分类
+// （文本为"备注名：N 封未读"）；菜单开着时同步重绘。
 func (a *trayApp) refreshUnreadLabel() {
 	if !a.cfg.Ready() {
 		return
@@ -215,42 +236,8 @@ func (a *trayApp) refreshUnreadLabel() {
 			if err != nil {
 				return
 			}
-			actions := a.ni.ContextMenu().Actions()
-			// 删除旧动态项
-			for _, act := range a.accountActions {
-				_ = actions.Remove(act)
-			}
-			a.accountActions = nil
-			// 在邮箱/操作分类分隔线之前插入新动态项
-			sepIdx := actions.Index(a.accSepAction)
-			if sepIdx < 0 {
-				return
-			}
-			if len(summary) == 0 {
-				ph := walk.NewAction()
-				ph.SetText("（暂无邮箱账号）")
-				ph.SetEnabled(false)
-				actions.Insert(sepIdx, ph)
-				a.accountActions = []*walk.Action{ph}
-				return
-			}
-			for i, s := range summary {
-				name := s.Remark
-				if name == "" {
-					name = s.Email
-				}
-				var text string
-				if s.Unread > 0 {
-					text = fmt.Sprintf("%s：%d 封未读", name, s.Unread)
-				} else {
-					text = fmt.Sprintf("%s：无未读", name)
-				}
-				act := walk.NewAction()
-				act.SetText(text)
-				act.Triggered().Attach(a.openWeb) // 点击任意邮箱项直接打开网页
-				actions.Insert(sepIdx+i, act)
-				a.accountActions = append(a.accountActions, act)
-			}
+			a.accounts = summary
+			a.syncMenu()
 		})
 	}()
 }
