@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime"
 	"mime/quotedprintable"
 	"net"
@@ -1106,6 +1107,11 @@ func (m *Manager) FetchAttachment(a *store.Account, mailboxName string, uid uint
 	// BODY[part] 返回的是 MIME 编码态原文，须按 Content-Transfer-Encoding 解码
 	if dec, err := decodePartData(data, mimeHdr); err == nil {
 		data = dec
+	} else {
+		log.Printf("attachment decode failed uid=%d part=%s: %v", uid, part, err)
+	}
+	if len(mimeHdr) == 0 {
+		log.Printf("attachment mime header empty uid=%d part=%s（服务器不支持 BODY[part.MIME]?）", uid, part)
 	}
 
 	filename, contentType := "attachment", "application/octet-stream"

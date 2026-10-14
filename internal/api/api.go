@@ -750,7 +750,7 @@ func (s *Server) getAttachment(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Disposition",
 		fmt.Sprintf(`attachment; filename*=UTF-8''%s`, url.PathEscape(filename)))
-	w.Header().Set("Cache-Control", "private, max-age=3600")
+	w.Header().Set("Cache-Control", "private, no-cache")
 	_, _ = w.Write(data)
 }
 
