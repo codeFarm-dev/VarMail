@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,23 +29,33 @@ var (
 
 // ---------------- SSE 推送 broker ----------------
 
+// notifierReplayLimit 单次连接最多补发的离线事件条数。
+const notifierReplayLimit = 200
+
+// sseMsg 是订阅者通道里流转的一条事件：id 为持久化事件 ID（0 表示未落库，
+// 不参与去重与水位），data 为事件 JSON。
+type sseMsg struct {
+	id   int64
+	data []byte
+}
+
 type sseBroker struct {
 	mu   sync.Mutex
-	subs map[int64]map[chan []byte]struct{} // userID → 订阅者集合
+	subs map[int64]map[chan sseMsg]struct{} // userID → 订阅者集合
 }
 
 func newSSEBroker() *sseBroker {
-	return &sseBroker{subs: map[int64]map[chan []byte]struct{}{}}
+	return &sseBroker{subs: map[int64]map[chan sseMsg]struct{}{}}
 }
 
 // subscribe 订阅某用户的事件流，返回事件通道与取消函数。
-func (b *sseBroker) subscribe(userID int64) (chan []byte, func()) {
-	ch := make(chan []byte, 16)
+func (b *sseBroker) subscribe(userID int64) (chan sseMsg, func()) {
+	ch := make(chan sseMsg, 16)
 
 	b.mu.Lock()
 	set := b.subs[userID]
 	if set == nil {
-		set = map[chan []byte]struct{}{}
+		set = map[chan sseMsg]struct{}{}
 		b.subs[userID] = set
 	}
 	set[ch] = struct{}{}
@@ -64,18 +75,19 @@ func (b *sseBroker) subscribe(userID int64) (chan []byte, func()) {
 }
 
 // publish 向某用户的全部订阅者推送一条事件（非阻塞，慢消费者丢弃）。
-func (b *sseBroker) publish(userID int64, data []byte) {
+func (b *sseBroker) publish(userID int64, evID int64, data []byte) {
 	b.mu.Lock()
 	set := b.subs[userID]
-	chans := make([]chan []byte, 0, len(set))
+	chans := make([]chan sseMsg, 0, len(set))
 	for ch := range set {
 		chans = append(chans, ch)
 	}
 	b.mu.Unlock()
 
+	msg := sseMsg{id: evID, data: data}
 	for _, ch := range chans {
 		select {
-		case ch <- data:
+		case ch <- msg:
 		default:
 		}
 	}
@@ -153,6 +165,7 @@ type mailEvent struct {
 }
 
 // PublishNewMail 将一封新邮件推送给该用户的提醒客户端。
+// 事件先落库（供客户端离线后重连补推），再实时广播。
 func (s *Server) PublishNewMail(e mailbox.NewMailEvent) {
 	from := e.FromName
 	if from == "" {
@@ -175,7 +188,12 @@ func (s *Server) PublishNewMail(e mailbox.NewMailEvent) {
 	if err != nil {
 		return
 	}
-	s.broker.publish(e.UserID, data)
+	// 落库失败不阻断实时推送，只是该事件不参与离线补推
+	evID, err := s.st.AppendNotifierEvent(e.UserID, string(data))
+	if err != nil {
+		evID = 0
+	}
+	s.broker.publish(e.UserID, evID, data)
 }
 
 // authBasic 用 HTTP Basic Auth 校验用户名密码，返回用户。
@@ -226,6 +244,24 @@ func (s *Server) notifierStream(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintf(w, "event: hello\ndata: {\"ok\":true}\n\n")
 	flusher.Flush()
 
+	// 离线补推：客户端带上次收到的最大事件 ID（SSE Last-Event-ID），
+	// 服务端补发该 ID 之后落库的事件。先订阅再补发：补发期间到达的实时
+	// 事件已在通道中缓冲，主循环按 ID 去重，既不漏发也不重发。
+	after := parseLastEventID(r)
+	if after > 0 {
+		if events, err := s.st.NotifierEventsAfter(u.ID, after, notifierReplayLimit); err == nil {
+			for _, ev := range events {
+				_, _ = fmt.Fprintf(w, "id: %d\nevent: mail\ndata: %s\n\n", ev.ID, ev.Payload)
+				if ev.ID > after {
+					after = ev.ID
+				}
+			}
+			if len(events) > 0 {
+				flusher.Flush()
+			}
+		}
+	}
+
 	heartbeat := time.NewTicker(25 * time.Second)
 	defer heartbeat.Stop()
 
@@ -237,11 +273,33 @@ func (s *Server) notifierStream(w http.ResponseWriter, r *http.Request) {
 		case <-heartbeat.C:
 			_, _ = fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
-		case data := <-ch:
-			_, _ = fmt.Fprintf(w, "event: mail\ndata: %s\n\n", data)
+		case msg := <-ch:
+			if msg.id > 0 {
+				if msg.id <= after {
+					continue // 补发阶段已覆盖
+				}
+				after = msg.id
+				_, _ = fmt.Fprintf(w, "id: %d\nevent: mail\ndata: %s\n\n", msg.id, msg.data)
+			} else {
+				_, _ = fmt.Fprintf(w, "event: mail\ndata: %s\n\n", msg.data)
+			}
 			flusher.Flush()
 		}
 	}
+}
+
+// parseLastEventID 解析客户端上报的补推水位：SSE 标准的 Last-Event-ID 头，
+// 兼容 ?after= 查询参数。缺失或非法时返回 0（不补发）。
+func parseLastEventID(r *http.Request) int64 {
+	v := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+	if v == "" {
+		v = strings.TrimSpace(r.URL.Query().Get("after"))
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
 }
 
 // parseClientVersion 解析 SSE 请求中的客户端版本号（?v=x.y.z）。

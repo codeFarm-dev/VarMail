@@ -138,6 +138,15 @@ CREATE TABLE IF NOT EXISTS app_meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS notifier_events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id    INTEGER NOT NULL,
+    payload    TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_notifier_events_user ON notifier_events(user_id, id);
+CREATE INDEX IF NOT EXISTS idx_notifier_events_exp  ON notifier_events(created_at);
 `)
 	if err != nil {
 		return err
@@ -945,6 +954,50 @@ func (s *Store) FlagRefreshUIDs(accountID int64, mailbox string) ([]uint32, erro
 			return nil, err
 		}
 		out = append(out, uid)
+	}
+	return out, rows.Err()
+}
+
+// ---------------- 提醒客户端离线补推 ----------------
+
+// notifierEventTTL 为提醒事件的保留时长：客户端离线超过该时长后，
+// 期间的新邮件不再补推（避免积压过久产生大量过期通知）。
+const notifierEventTTL = 7 * 24 * time.Hour
+
+// NotifierEvent 是一条已持久化的提醒事件。
+type NotifierEvent struct {
+	ID      int64  // 自增事件 ID（SSE id 字段，客户端以此为水位）
+	Payload string // 事件 JSON（与实时推送帧的 data 一致）
+}
+
+// AppendNotifierEvent 落库一条提醒事件并返回自增 ID；顺带清理超过保留期的旧事件。
+func (s *Store) AppendNotifierEvent(userID int64, payload string) (int64, error) {
+	res, err := s.db.Exec(`INSERT INTO notifier_events (user_id, payload, created_at) VALUES (?,?,?)`,
+		userID, payload, time.Now().Unix())
+	if err != nil {
+		return 0, err
+	}
+	id, _ := res.LastInsertId()
+	cutoff := time.Now().Add(-notifierEventTTL).Unix()
+	_, _ = s.db.Exec(`DELETE FROM notifier_events WHERE created_at < ?`, cutoff)
+	return id, nil
+}
+
+// NotifierEventsAfter 返回某用户事件 ID 大于 after 的事件（升序），用于客户端离线补推。
+func (s *Store) NotifierEventsAfter(userID, after, limit int64) ([]NotifierEvent, error) {
+	rows, err := s.db.Query(`SELECT id, payload FROM notifier_events WHERE user_id=? AND id>? ORDER BY id LIMIT ?`,
+		userID, after, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []NotifierEvent
+	for rows.Next() {
+		var ev NotifierEvent
+		if err := rows.Scan(&ev.ID, &ev.Payload); err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
 	}
 	return out, rows.Err()
 }

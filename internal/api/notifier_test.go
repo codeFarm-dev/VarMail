@@ -200,6 +200,84 @@ func mustHash(t *testing.T, password string) string {
 	return h
 }
 
+// TestNotifierOfflineReplay 验证离线补推：客户端离线期间产生的事件落库，
+// 重连时带上次收到的最大事件 ID（Last-Event-ID），服务端只补发其之后的事件。
+func TestNotifierOfflineReplay(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "varmail.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	s := &Server{
+		st:          st,
+		broker:      newSSEBroker(),
+		loginTokens: newTokenStore(),
+		restartCh:   make(chan struct{}, 1),
+	}
+
+	const password = "secret123"
+	u := &store.User{
+		Username:     "replay_tester",
+		DisplayName:  "补推测试",
+		PasswordHash: mustHash(t, password),
+		CreatedAt:    time.Now(),
+	}
+	if err := st.CreateUser(u); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/notifier/stream", s.notifierStream)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// 1) 客户端离线（无订阅者）时产生两条事件，应落库（新库自增 ID 为 1、2）
+	s.PublishNewMail(mailbox.NewMailEvent{
+		UserID: u.ID, FromName: "离线甲", FromAddr: "a@example.com",
+		Subject: "第一条", AccountID: 1, Folder: "INBOX", UID: 1,
+	})
+	s.PublishNewMail(mailbox.NewMailEvent{
+		UserID: u.ID, FromName: "离线乙", FromAddr: "b@example.com",
+		Subject: "第二条", AccountID: 1, Folder: "INBOX", UID: 2,
+	})
+
+	// 2) 重连，上报已收到 ID=1 → 应只补发第二条，不重发第一条
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/notifier/stream", nil)
+	req.SetBasicAuth(u.Username, password)
+	req.Header.Set("Last-Event-ID", "1")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	reader := bufio.NewReader(resp.Body)
+	got := ""
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			break
+		}
+		got += line
+		if strings.Contains(got, "第二条") {
+			break
+		}
+	}
+	if !strings.Contains(got, "第二条") {
+		t.Fatalf("未补发离线事件：%q", got)
+	}
+	if !strings.Contains(got, "id: 2") {
+		t.Fatalf("补发帧应携带事件 id: 2：%q", got)
+	}
+	if strings.Contains(got, "第一条") {
+		t.Fatalf("不应重发水位之前的事件：%q", got)
+	}
+}
+
 func readLimited(t *testing.T, resp *http.Response) string {
 	t.Helper()
 	out := make([]byte, 2048)
