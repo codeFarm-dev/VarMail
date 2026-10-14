@@ -25,6 +25,25 @@ func scanContact(row scannable) (*Contact, error) {
 	return c, nil
 }
 
+// ContactNames 返回用户的 邮箱地址(小写)→姓名 映射（仅姓名非空的条目），
+// 供消息展示层按通讯录覆盖显示名。
+func (s *Store) ContactNames(userID int64) (map[string]string, error) {
+	rows, err := s.db.Query(`SELECT email, name FROM contacts WHERE user_id=? AND name<>''`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]string)
+	for rows.Next() {
+		var email, name string
+		if err := rows.Scan(&email, &name); err != nil {
+			return nil, err
+		}
+		out[strings.ToLower(email)] = name
+	}
+	return out, rows.Err()
+}
+
 // GetContact 按 ID 查询当前用户的联系人。
 func (s *Store) GetContact(id, userID int64) (*Contact, error) {
 	row := s.db.QueryRow(`SELECT `+contactCols+` FROM contacts WHERE id=? AND user_id=?`, id, userID)

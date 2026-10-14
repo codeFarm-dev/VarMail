@@ -702,6 +702,7 @@ func (s *Server) listMessages(w http.ResponseWriter, r *http.Request) {
 	if msgs == nil {
 		msgs = []*store.Message{}
 	}
+	s.applyContactNames(userFrom(r).ID, msgs...)
 	writeJSON(w, http.StatusOK, msgs)
 }
 
@@ -725,7 +726,35 @@ func (s *Server) getMessage(w http.ResponseWriter, r *http.Request) {
 	if m.BodyHTML != "" {
 		m.BodyHTML = `<base target="_blank">` + m.BodyHTML
 	}
+	s.applyContactNames(userFrom(r).ID, m)
 	writeJSON(w, http.StatusOK, m)
+}
+
+// applyContactNames 用通讯录姓名覆盖消息地址的显示名（仅展示层，不回写库存的原始值）。
+// 通讯录中的姓名优先于邮件头原始显示名——用户修改联系人姓名后，历史邮件立即显示新名。
+func (s *Server) applyContactNames(userID int64, msgs ...*store.Message) {
+	names, err := s.st.ContactNames(userID)
+	if err != nil || len(names) == 0 {
+		return
+	}
+	for _, m := range msgs {
+		if m == nil {
+			continue
+		}
+		if n := names[strings.ToLower(m.FromAddr)]; n != "" {
+			m.FromName = n
+		}
+		for i := range m.ToList {
+			if n := names[strings.ToLower(m.ToList[i].Addr)]; n != "" {
+				m.ToList[i].Name = n
+			}
+		}
+		for i := range m.CcList {
+			if n := names[strings.ToLower(m.CcList[i].Addr)]; n != "" {
+				m.CcList[i].Name = n
+			}
+		}
+	}
 }
 
 func (s *Server) getAttachment(w http.ResponseWriter, r *http.Request) {
@@ -872,6 +901,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	s.applyContactNames(userFrom(r).ID, msgs...)
 	writeJSON(w, http.StatusOK, msgs)
 }
 
