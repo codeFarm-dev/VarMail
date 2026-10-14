@@ -1069,6 +1069,16 @@ function renderReading(m) {
   </div>`;
   r.appendChild(inner);
 
+  // 发件人已在通讯录时，"添加到通讯录"按钮直接置为已添加态
+  if (m.fromAddr) {
+    api.get('/api/contacts/exists?email=' + encodeURIComponent(m.fromAddr))
+      .then((res) => {
+        const btn = inner.querySelector('[data-addcontact]');
+        if (res && res.exists && btn) setContactBtnAdded(btn);
+      })
+      .catch(() => { /* 查询失败保持可添加态 */ });
+  }
+
   // 正文：HTML 用沙箱 iframe，纯文本用 pre
   const wrap = inner.querySelector('#frameWrap');
   if (m.bodyHtml) {
@@ -2643,6 +2653,13 @@ async function syncServerContacts() {
   }
 }
 
+// 把"添加到通讯录"按钮置为已添加的禁用态
+function setContactBtnAdded(btn) {
+  btn.classList.add('is-added');
+  btn.disabled = true;
+  btn.textContent = '已添加到通讯录';
+}
+
 // 把当前邮件的发件人加入通讯录
 async function addSenderToContacts(btn) {
   const k = parseOpenKey();
@@ -2653,11 +2670,7 @@ async function addSenderToContacts(btn) {
   try {
     await api.post('/api/contacts', { name: m.fromName || '', email: m.fromAddr });
     toast('已添加到通讯录', 'success');
-    if (btn) {
-      btn.classList.add('is-added');
-      btn.disabled = true;
-      btn.textContent = '已添加到通讯录';
-    }
+    if (btn) setContactBtnAdded(btn);
   } catch (e) {
     toast(e.message, 'error');
   }

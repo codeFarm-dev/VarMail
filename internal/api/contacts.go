@@ -33,6 +33,17 @@ func (s *Server) listContacts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, list)
 }
 
+// contactExists 判断指定邮箱是否已在当前用户通讯录中（?email=）。
+func (s *Server) contactExists(w http.ResponseWriter, r *http.Request) {
+	email := strings.TrimSpace(r.URL.Query().Get("email"))
+	if email == "" {
+		writeError(w, http.StatusBadRequest, errors.New("email 参数必填"))
+		return
+	}
+	c, err := s.st.GetContactByEmail(userFrom(r).ID, email)
+	writeJSON(w, http.StatusOK, map[string]bool{"exists": err == nil && c != nil})
+}
+
 // suggestContacts 返回收件人自动补全候选（?q=，最多 8 条）。
 func (s *Server) suggestContacts(w http.ResponseWriter, r *http.Request) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))

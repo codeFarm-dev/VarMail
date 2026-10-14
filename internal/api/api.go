@@ -119,6 +119,7 @@ func (s *Server) Routes() http.Handler {
 
 	// 联系人
 	mux.HandleFunc("GET /api/contacts", s.requireAuth(s.listContacts))
+	mux.HandleFunc("GET /api/contacts/exists", s.requireAuth(s.contactExists))
 	mux.HandleFunc("GET /api/contacts/suggest", s.requireAuth(s.suggestContacts))
 	mux.HandleFunc("POST /api/contacts", s.requireAuth(s.createContact))
 	mux.HandleFunc("PUT /api/contacts/{id}", s.requireAuth(s.updateContact))
