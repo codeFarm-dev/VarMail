@@ -12,7 +12,7 @@
 package version
 
 // Server 是服务端（含网页端）版本号。
-const Server = "1.1.6"
+const Server = "1.1.7"
 
 // Notifier 是 Windows 托盘提醒客户端版本号。
 const Notifier = "1.2.3"

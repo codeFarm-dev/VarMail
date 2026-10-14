@@ -3,15 +3,19 @@
 package mailbox
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"mime"
+	"mime/quotedprintable"
 	"net"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"sort"
 	"strconv"
@@ -1072,14 +1076,16 @@ func (m *Manager) FetchAttachment(a *store.Account, mailboxName string, uid uint
 		return "", "", nil, err
 	}
 
-	var data []byte
+	var data, mimeHdr []byte
 	err = m.withClientTimeout(a, 5*time.Minute, func(c *imapclient.Client) error {
 		if _, err := c.Select(mailboxName, nil).Wait(); err != nil {
 			return err
 		}
 		item := &imap.FetchItemBodySection{Part: parts, Peek: true}
+		// 同步拉取该 part 的 MIME 头，取 Content-Transfer-Encoding 用于解码
+		mimeItem := &imap.FetchItemBodySection{Specifier: imap.PartSpecifierMIME, Part: parts, Peek: true}
 		bufs, err := c.Fetch(imap.UIDSetNum(imap.UID(uid)),
-			&imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{item}}).Collect()
+			&imap.FetchOptions{UID: true, BodySection: []*imap.FetchItemBodySection{item, mimeItem}}).Collect()
 		if err != nil {
 			return err
 		}
@@ -1087,6 +1093,7 @@ func (m *Manager) FetchAttachment(a *store.Account, mailboxName string, uid uint
 			return errors.New("附件所在邮件不存在")
 		}
 		data = bufs[0].FindBodySection(item)
+		mimeHdr = bufs[0].FindBodySection(mimeItem)
 		return nil
 	})
 	if err != nil {
@@ -1094,6 +1101,11 @@ func (m *Manager) FetchAttachment(a *store.Account, mailboxName string, uid uint
 	}
 	if data == nil {
 		return "", "", nil, errors.New("附件内容为空或无法获取")
+	}
+
+	// BODY[part] 返回的是 MIME 编码态原文，须按 Content-Transfer-Encoding 解码
+	if dec, err := decodePartData(data, mimeHdr); err == nil {
+		data = dec
 	}
 
 	filename, contentType := "attachment", "application/octet-stream"
@@ -1111,6 +1123,38 @@ func (m *Manager) FetchAttachment(a *store.Account, mailboxName string, uid uint
 		}
 	}
 	return filename, contentType, data, nil
+}
+
+// decodePartData 按 part MIME 头中的 Content-Transfer-Encoding 解码 BODY[part]
+// 返回的编码态原文（base64 / quoted-printable）。编码缺失或非编码态时原样返回。
+func decodePartData(data, mimeHdr []byte) ([]byte, error) {
+	enc := ""
+	if len(mimeHdr) > 0 {
+		tp := textproto.NewReader(bufio.NewReader(bytes.NewReader(mimeHdr)))
+		if h, err := tp.ReadMIMEHeader(); err == nil {
+			enc = h.Get("Content-Transfer-Encoding")
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(enc)) {
+	case "base64":
+		// MIME base64 按 76 字符 CRLF 折行，解码前剔除空白
+		cleaned := make([]byte, 0, len(data))
+		for _, b := range data {
+			if b != '\r' && b != '\n' && b != ' ' && b != '\t' {
+				cleaned = append(cleaned, b)
+			}
+		}
+		out := make([]byte, base64.StdEncoding.DecodedLen(len(cleaned)))
+		n, err := base64.StdEncoding.Decode(out, cleaned)
+		if err != nil {
+			return nil, err
+		}
+		return out[:n], nil
+	case "quoted-printable":
+		return io.ReadAll(quotedprintable.NewReader(bytes.NewReader(data)))
+	default:
+		return data, nil
+	}
 }
 
 // ---------------- Flag / move / delete ----------------
