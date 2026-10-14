@@ -93,6 +93,11 @@ func (m *Manager) emitNewMail(a *store.Account, folder string, msg *store.Messag
 type connEntry struct {
 	mu sync.Mutex
 	c  *imapclient.Client
+	// oauthFails 记录 OAuth2 账号 IMAP 认证连续失败次数（e.mu 保护）。
+	// 微软个人账号（outlook.com）的 IMAP 后端集群会间歇性拒绝有效 token
+	// （"User is authenticated but not connected"，与后端路由相关），
+	// 连续失败达到阈值后强制刷新 token 再重试。
+	oauthFails int
 }
 
 const (
@@ -149,14 +154,21 @@ func (m *Manager) password(a *store.Account) (string, error) {
 // credential 返回用于登录的凭据：密码账号为密码，OAuth2 账号为有效 access token。
 func (m *Manager) credential(a *store.Account) (string, error) {
 	if a.AuthMethod == "oauth2" {
-		return m.ensureOAuthToken(a)
+		return m.ensureOAuthToken(a, false)
 	}
 	return m.password(a)
 }
 
+// credentialForce 与 credential 相同，但强制跳过未过期的缓存 access token，
+// 用 refresh token 重新向微软换取新 token（认证连续失败后换签发重试）。
+func (m *Manager) credentialForce(a *store.Account) (string, error) {
+	return m.ensureOAuthToken(a, true)
+}
+
 // ensureOAuthToken 返回有效的 access token，过期则用 refresh token 刷新并回存。
-func (m *Manager) ensureOAuthToken(a *store.Account) (string, error) {
-	if time.Now().Before(a.OAuthExpiry.Add(-1 * time.Minute)) {
+// force 为 true 时无视缓存直接刷新。
+func (m *Manager) ensureOAuthToken(a *store.Account, force bool) (string, error) {
+	if !force && time.Now().Before(a.OAuthExpiry.Add(-1 * time.Minute)) {
 		// 未过期，直接解密返回
 		access, err := m.cipher.Decrypt(a.OAuthAccess)
 		if err != nil {
@@ -260,12 +272,31 @@ func (m *Manager) withClientTimeout(a *store.Account, total time.Duration, fn fu
 	}
 
 	if e.c == nil {
-		cred, err := m.credential(a)
-		if err != nil {
-			return err
+		var (
+			cred    string
+			credErr error
+		)
+		// OAuth2 连续认证失败：大概率缓存的 token 被微软后端间歇拒绝，
+		// 直接强制换新 token 建连。
+		if a.AuthMethod == "oauth2" && e.oauthFails >= 2 {
+			cred, credErr = m.credentialForce(a)
+		} else {
+			cred, credErr = m.credential(a)
+		}
+		if credErr != nil {
+			return credErr
 		}
 		if err := e.connect(a, cred); err != nil {
-			return err
+			// OAuth2 认证被拒：强制刷新一个新 token（相当于重新签发）立即重试，
+			// 多数情况下即可命中接受该 token 的后端。
+			if a.AuthMethod == "oauth2" && isOAuth2AuthError(err) {
+				if cred2, err2 := m.credentialForce(a); err2 == nil {
+					_ = e.connect(a, cred2)
+				}
+			}
+			if e.c == nil {
+				return err
+			}
 		}
 	}
 	if err := run(e.c); err != nil {
@@ -338,8 +369,10 @@ func (e *connEntry) connect(a *store.Account, password string) error {
 		// password 参数在 OAuth2 下承载 access token
 		if err := c.Authenticate(&xoauth2.Xoauth2Client{Username: username, Token: password}); err != nil {
 			c.Close()
+			e.oauthFails++
 			return fmt.Errorf("OAuth2 登录失败：%w", err)
 		}
+		e.oauthFails = 0
 	} else {
 		if err := c.Login(username, password).Wait(); err != nil {
 			c.Close()
@@ -363,6 +396,11 @@ func (e *connEntry) connect(a *store.Account, password string) error {
 
 	e.c = c
 	return nil
+}
+
+// isOAuth2AuthError 判断错误是否为 OAuth2 IMAP 认证被拒（区别于网络/超时错误）。
+func isOAuth2AuthError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "OAuth2 登录失败")
 }
 
 // needsIMAPID 判断 IMAP 主机是否要求登录后先发 IMAP ID（网易系邮箱的风控策略）。

@@ -219,7 +219,7 @@ func (m *Manager) deliver(a *store.Account, cred string, raw []byte, groups ...[
 	}
 
 	if a.AuthMethod == "oauth2" {
-		token, err := m.ensureOAuthToken(a)
+		token, err := m.ensureOAuthToken(a, false)
 		if err != nil {
 			return fmt.Errorf("OAuth2 令牌刷新失败：%w", err)
 		}
