@@ -13,7 +13,9 @@ import (
 	"net/http"
 	"net/url"
 	"os/exec"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"varmail/internal/version"
@@ -33,11 +35,29 @@ type mailMessage struct {
 
 // runStream 在 ctx 生命周期内维持 SSE 连接，断线指数退避重连。
 // onStatus(connected, detail) 汇报连接状态；onMail 处理新邮件。
+// 事件水位（服务端自增 ID）在本地持久化：重连/重启后通过 Last-Event-ID
+// 请求服务端补发离线期间的新邮件。
 func runStream(ctx context.Context, c *Config, onStatus func(bool, string), onMail func(mailMessage)) {
 	backoff := time.Second
 
+	var lastID atomic.Int64
+	lastID.Store(c.LastEvent)
+	// onID 收到更大的事件 ID 时推进水位并落盘（跨连接共享，仅单调递增）
+	onID := func(id int64) {
+		for {
+			old := lastID.Load()
+			if id <= old {
+				return
+			}
+			if lastID.CompareAndSwap(old, id) {
+				break
+			}
+		}
+		c.setLastEventID(id)
+	}
+
 	for {
-		ok, err := connectStream(ctx, c, onStatus, onMail)
+		ok, err := connectStream(ctx, c, &lastID, onID, onStatus, onMail)
 		if ctx.Err() != nil {
 			return
 		}
@@ -64,7 +84,7 @@ func runStream(ctx context.Context, c *Config, onStatus func(bool, string), onMa
 
 // connectStream 建立并读取一次 SSE 连接。
 // 返回 ok 表示曾成功连接并收到问候。
-func connectStream(ctx context.Context, c *Config, onStatus func(bool, string), onMail func(mailMessage)) (bool, error) {
+func connectStream(ctx context.Context, c *Config, lastID *atomic.Int64, onID func(int64), onStatus func(bool, string), onMail func(mailMessage)) (bool, error) {
 	pass, err := c.password()
 	if err != nil {
 		return false, err
@@ -78,6 +98,10 @@ func connectStream(ctx context.Context, c *Config, onStatus func(bool, string), 
 	req.SetBasicAuth(c.Username, pass)
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Cache-Control", "no-cache")
+	// 上报已收到的最大事件 ID，服务端补发离线期间的事件
+	if v := lastID.Load(); v > 0 {
+		req.Header.Set("Last-Event-ID", strconv.FormatInt(v, 10))
+	}
 
 	resp, err := noTimeoutClient.Do(req)
 	if err != nil {
@@ -93,22 +117,26 @@ func connectStream(ctx context.Context, c *Config, onStatus func(bool, string), 
 	// 连接已被服务端接受，进入长连接读取前先上报已连接。
 	onStatus(true, "")
 
-	return readEvents(resp.Body, onMail), nil
+	return readEvents(resp.Body, onMail, onID), nil
 }
 
 // readEvents 解析 SSE 帧；返回 true 表示至少收到一次问候（连接被服务端认可）。
-func readEvents(r io.Reader, onMail func(mailMessage)) bool {
+func readEvents(r io.Reader, onMail func(mailMessage), onID func(int64)) bool {
 	scanner := bufio.NewScanner(r)
 	// 单行可能较长，放大缓冲
 	scanner.Buffer(make([]byte, 0, 1024), 1<<20)
 
 	var (
-		data   strings.Builder
-		event  string
-		heloed bool
+		data    strings.Builder
+		event   string
+		frameID int64
+		heloed  bool
 	)
 	dispatch := func() {
-		defer func() { data.Reset(); event = "" }()
+		defer func() { data.Reset(); event = ""; frameID = 0 }()
+		if frameID > 0 {
+			onID(frameID)
+		}
 		if data.Len() == 0 {
 			return
 		}
@@ -139,6 +167,10 @@ func readEvents(r io.Reader, onMail func(mailMessage)) bool {
 			switch field {
 			case "event":
 				event = value
+			case "id":
+				if n, err := strconv.ParseInt(value, 10, 64); err == nil && n > 0 {
+					frameID = n
+				}
 			case "data":
 				if data.Len() > 0 {
 					data.WriteByte('\n')

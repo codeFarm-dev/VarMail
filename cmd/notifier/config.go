@@ -15,15 +15,21 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // Config 是提醒客户端的本地配置。
 type Config struct {
-	Server    string `json:"server"`    // 形如 http://192.168.1.10:8947
-	Username  string `json:"username"`  // Web 端登录用户名
-	PassEnc   string `json:"passEnc"`   // 加密后的密码（Base64，nonce 前置）
-	Autostart bool   `json:"autostart"` // 随系统启动
+	Server    string `json:"server"`              // 形如 http://192.168.1.10:8947
+	Username  string `json:"username"`            // Web 端登录用户名
+	PassEnc   string `json:"passEnc"`             // 加密后的密码（Base64，nonce 前置）
+	Autostart bool   `json:"autostart"`           // 随系统启动
+	LastEvent int64  `json:"lastEventId,omitempty"` // 已收到的最大提醒事件 ID（离线补推水位）
 }
+
+// saveMu 串行化配置文件写入：事件水位更新在后台 goroutine，
+// 与 UI 线程保存配置并发进行，避免交错写坏文件或丢字段。
+var saveMu sync.Mutex
 
 func configDir() (string, error) {
 	base, err := os.UserConfigDir()
@@ -63,6 +69,27 @@ func loadConfig() (*Config, error) {
 
 // save 写入配置（密码字段需先加密）。
 func (c *Config) save() error {
+	saveMu.Lock()
+	defer saveMu.Unlock()
+	return c.saveLocked()
+}
+
+// setLastEventID 推进离线补推水位并落盘；水位只增不减。
+func (c *Config) setLastEventID(id int64) {
+	if id <= 0 {
+		return
+	}
+	saveMu.Lock()
+	defer saveMu.Unlock()
+	if id <= c.LastEvent {
+		return
+	}
+	c.LastEvent = id
+	_ = c.saveLocked()
+}
+
+// saveLocked 写入配置文件，调用方须持有 saveMu。
+func (c *Config) saveLocked() error {
 	dir, err := configDir()
 	if err != nil {
 		return err
