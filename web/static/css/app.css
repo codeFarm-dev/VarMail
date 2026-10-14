@@ -772,8 +772,9 @@ body.select-mode .mi-check { display: flex; }
 }
 .att-chip:hover { border-color: var(--brand); background: var(--surface-2); }
 .att-chip .att-ic { color: var(--brand); flex: none; }
-.att-chip-meta { min-width: 0; text-align: left; }
+.att-chip-meta { flex: 1; min-width: 0; overflow: hidden; text-align: left; }
 .att-chip-name {
+  display: block;
   font-size: 13px; font-weight: 600;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }

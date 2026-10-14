@@ -1110,7 +1110,7 @@ function renderAttChips(m) {
   const chips = m.attachments.map((a) => {
     const href = '/api/accounts/' + state.current.id + '/attachment?mailbox=' +
       encodeURIComponent(m.mailbox) + '&uid=' + m.uid + '&part=' + encodeURIComponent(a.part);
-    return `<a class="att-chip" href="${esc(href)}">
+    return `<a class="att-chip" href="${esc(href)}" title="${esc(a.filename)}">
       <span class="att-ic">${ICON.folder}</span>
       <span class="att-chip-meta">
         <span class="att-chip-name">${esc(a.filename)}</span>
