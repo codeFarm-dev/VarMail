@@ -1109,7 +1109,8 @@ function renderAttChips(m) {
   if (!m.attachments || !m.attachments.length) return '';
   const chips = m.attachments.map((a) => {
     const href = '/api/accounts/' + state.current.id + '/attachment?mailbox=' +
-      encodeURIComponent(m.mailbox) + '&uid=' + m.uid + '&part=' + encodeURIComponent(a.part);
+      encodeURIComponent(m.mailbox) + '&uid=' + m.uid + '&part=' + encodeURIComponent(a.part) +
+      '&_ts=' + Date.now(); // 破浏览器缓存：修复前的错误响应曾被缓存
     return `<a class="att-chip" href="${esc(href)}" title="${esc(a.filename)}">
       <span class="att-ic">${ICON.folder}</span>
       <span class="att-chip-meta">
@@ -1716,7 +1717,8 @@ async function openCompose(mode, m) {
       toast('正在附带原邮件附件…');
       for (const a of m.attachments) {
         const href = '/api/accounts/' + state.current.id + '/attachment?mailbox=' +
-          encodeURIComponent(m.mailbox) + '&uid=' + m.uid + '&part=' + encodeURIComponent(a.part);
+          encodeURIComponent(m.mailbox) + '&uid=' + m.uid + '&part=' + encodeURIComponent(a.part) +
+          '&_ts=' + Date.now();
         try {
           const resp = await fetch(href);
           const blob = await resp.blob();
