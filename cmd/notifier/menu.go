@@ -162,6 +162,13 @@ func (m *popMenu) initWindow() error {
 	m.scale = float64(mw.DPI()) / 96.0
 	m.font, _ = walk.NewFont("Segoe UI", 9, 0)
 
+	// walk 在窗口尺寸变化/显示时自动执行布局，Layout 为 nil 会直接 panic；
+	// 零边距 VBox 让自绘控件始终铺满整个客户区。
+	vb := walk.NewVBoxLayout()
+	_ = vb.SetMargins(walk.Margins{})
+	_ = vb.SetSpacing(0)
+	_ = mw.SetLayout(vb)
+
 	cw, err := walk.NewCustomWidgetPixels(mw, uint(walk.PaintNoErase), m.paint)
 	if err != nil {
 		return err
