@@ -33,6 +33,7 @@ type trayApp struct {
 	mw  *walk.MainWindow
 	ni  *walk.NotifyIcon
 	menu *popMenu // 自绘右键菜单（首次使用时创建，常驻复用）
+	settings *settingsUI // 自绘设置窗口（首次使用时创建，常驻复用）
 
 	statusText string    // 菜单状态行文字
 	statusDot  walk.Color // 状态行圆点颜色
@@ -255,90 +256,12 @@ func (a *trayApp) startUnreadPoll() {
 	}()
 }
 
-// openConfig 打开服务器设置对话框（模态）。
+// openConfig 打开自绘设置窗口（非模态，窗口常驻复用）。
 func (a *trayApp) openConfig() {
-	var (
-		serverLE, userLE, passLE *walk.LineEdit
-		startCB                  *walk.CheckBox
-		resultLB                 *walk.Label
-		dlg                      *walk.Dialog
-	)
-	pass, _ := a.cfg.password()
-
-	if err := (Dialog{
-		AssignTo:  &dlg,
-		Title:     "万脉邮件提醒 · 设置",
-		MinSize:   Size{Width: 370, Height: 270},
-		Layout:    VBox{Spacing: 9, Margins: Margins{Left: 14, Top: 12, Right: 14, Bottom: 12}},
-		FixedSize: false,
-		Children: []Widget{
-			Label{Text: "服务器地址（IP:端口）"},
-			LineEdit{AssignTo: &serverLE, Text: a.cfg.Server,
-				CueBanner: "例如 192.168.1.10:8947"},
-			Label{Text: "用户名"},
-			LineEdit{AssignTo: &userLE, Text: a.cfg.Username},
-			Label{Text: "密码"},
-			LineEdit{AssignTo: &passLE, Text: pass, PasswordMode: true},
-			CheckBox{AssignTo: &startCB, Text: "随系统启动", Checked: a.cfg.Autostart},
-			PushButton{
-				Text: "测试连接",
-				OnClicked: func() {
-					c := buildDraftConfig(serverLE.Text(), userLE.Text(), passLE.Text())
-					resultLB.SetText("正在测试…")
-					go func() {
-						err := testServer(c)
-						a.mw.Synchronize(func() {
-							if err != nil {
-								resultLB.SetText("连接失败：" + err.Error())
-							} else {
-								resultLB.SetText("连接成功，账号密码有效")
-							}
-						})
-					}()
-				},
-			},
-			Label{AssignTo: &resultLB, Text: ""},
-			Composite{
-				Layout: HBox{MarginsZero: true},
-				Children: []Widget{
-					HSpacer{},
-					PushButton{
-						Text: "保存并连接",
-						OnClicked: func() {
-							c := buildDraftConfig(serverLE.Text(), userLE.Text(), passLE.Text())
-							if err := validateConfig(c); err != nil {
-								walk.MsgBox(a.mw, "信息不完整", err.Error(), walk.MsgBoxIconWarning)
-								return
-							}
-							resultLB.SetText("正在连接…")
-							if err := testServer(c); err != nil {
-								walk.MsgBox(a.mw, "无法连接", err.Error(), walk.MsgBoxIconExclamation)
-								resultLB.SetText("连接失败：" + err.Error())
-								return
-							}
-							c.Autostart = startCB.Checked()
-							if err := setAutostart(c.Autostart); err != nil {
-								walk.MsgBox(a.mw, "开机启动设置失败", err.Error(), walk.MsgBoxIconWarning)
-							}
-							if err := c.save(); err != nil {
-								walk.MsgBox(a.mw, "保存失败", err.Error(), walk.MsgBoxIconError)
-								return
-							}
-							*a.cfg = *c
-							a.restartStream()
-							dlg.Accept()
-						},
-					},
-					PushButton{
-						Text:      "取消",
-						OnClicked: func() { dlg.Cancel() },
-					},
-				},
-			},
-		},
-	}).Create(a.mw); err == nil {
-		dlg.Run()
+	if a.settings == nil {
+		a.settings = newSettingsUI(a)
 	}
+	a.settings.Show()
 }
 
 func orFallback(v, fallback string) string {

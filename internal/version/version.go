@@ -15,4 +15,4 @@ package version
 const Server = "1.2.2"
 
 // Notifier 是 Windows 托盘提醒客户端版本号。
-const Notifier = "1.2.3"
+const Notifier = "1.2.4"
