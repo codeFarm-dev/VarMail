@@ -7,6 +7,8 @@
 package main
 
 import (
+	"time"
+
 	"github.com/lxn/walk"
 	. "github.com/lxn/walk/declarative"
 	"github.com/lxn/win"
@@ -94,18 +96,42 @@ func (st *settingsUI) setResult(text string, clr walk.Color) {
 	st.resultLB.SetTextColor(clr)
 }
 
+// contentMinHeight 返回当前布局内容所需的最小外框高度（原生像素）。
+// walk 表单约束窗口大小时用的是同一棵布局树（FormBase.SetBoundsPixels），
+// 因此这里测得的高度与实际布局结果一致。
+func (st *settingsUI) contentMinHeight() int {
+	item := walk.CreateLayoutItemsForContainer(st.mw)
+	client := item.MinSizeForSize(walk.Size{Width: st.w, Height: 0})
+	b, cb := st.mw.BoundsPixels(), st.mw.ClientBoundsPixels()
+	return client.Height + b.Height - cb.Height
+}
+
 // centerAndShow 居中显示窗口并应用圆角。
 func (st *settingsUI) centerAndShow() {
 	hwnd := st.mw.Handle()
 	sw, sh := int(win.GetSystemMetrics(win.SM_CXSCREEN)), int(win.GetSystemMetrics(win.SM_CYSCREEN))
-	st.mw.SetBoundsPixels(walk.Rectangle{
-		X: (sw - st.w) / 2, Y: (sh - st.h) * 2 / 5, Width: st.w, Height: st.h,
-	})
+	x, y := (sw-st.w)/2, (sh-st.h)*2/5
+	st.mw.SetBoundsPixels(walk.Rectangle{X: x, Y: y, Width: st.w, Height: st.h})
 	st.mw.Show()
 	win.SetForegroundWindow(hwnd)
 	applyMenuRoundCorners(hwnd, int32(st.w), int32(st.h))
 	st.open = true
 	st.serverLE.SetFocus()
+	// fitHeight 的预显示测量偏小（原生控件度量未就绪），窗口先按近似高度显示；
+	// walk 首次布局异步完成后度量才准确，届时收紧到真实内容高度（只改高度，
+	// 位置不变），避免窗口底部留大片空白或结果行被压缩。
+	time.AfterFunc(100*time.Millisecond, func() {
+		st.mw.Synchronize(func() {
+			if !st.open {
+				return
+			}
+			if h := st.contentMinHeight(); h > 0 && h != st.h {
+				st.h = h
+				st.mw.SetBoundsPixels(walk.Rectangle{X: x, Y: y, Width: st.w, Height: st.h})
+				applyMenuRoundCorners(hwnd, int32(st.w), int32(st.h))
+			}
+		})
+	})
 }
 
 // create 用 declarative 构建窗口骨架（仅执行一次，须在 UI 线程调用）。
@@ -149,8 +175,20 @@ func (st *settingsUI) create() error {
 					// walk 布局对按钮类控件（无横向贪婪标志）默认水平居中放置，
 					// 设置界面应左对齐（AlignHNearVNear = 左对齐）
 					CheckBox{AssignTo: &st.autostartCB, Text: "随系统启动", Alignment: AlignHNearVNear},
-					Label{AssignTo: &st.resultLB, Text: "", TextColor: menuClrInk2},
-					// 按钮行紧跟内容；VSpacer 只吸收窗口剩余空间（兜底 DPI/字体差异）
+					// 结果行用固定高度容器承载：walk 布局会跳过理想尺寸为 0×0 且
+					// 无布局标志的项，裸 Label 空文本时（ideal 0×0）会被整体移出
+					// 布局导致按钮行跳动；Composite 自带 Growable 标志且行高恒定。
+					// 容器默认水平居中，需显式左对齐与上方控件对齐。
+					Composite{
+						MinSize:   Size{Height: 15},
+						MaxSize:   Size{Height: 15},
+						Alignment: AlignHNearVNear,
+						Layout:    HBox{MarginsZero: true},
+						Children: []Widget{
+							Label{AssignTo: &st.resultLB, Text: "", TextColor: menuClrInk2},
+						},
+					},
+					// 按钮行紧跟内容；窗口高度按内容自适应（contentMinHeight + 显示后收紧）
 					Composite{
 						MinSize: Size{Height: 32},
 						MaxSize: Size{Height: 32},
@@ -162,7 +200,6 @@ func (st *settingsUI) create() error {
 							st.customBtn(&saveCw, &st.saveSt, "保存并连接", true, st.saveAndConnect),
 						},
 					},
-					VSpacer{},
 				},
 			},
 		},
@@ -180,7 +217,10 @@ func (st *settingsUI) create() error {
 		win.SWP_NOMOVE|win.SWP_NOSIZE|win.SWP_NOZORDER|win.SWP_FRAMECHANGED)
 
 	st.s = float64(st.mw.DPI()) / 96.0
-	st.w, st.h = int(380*st.s), int(400*st.s)
+	st.w = int(380 * st.s)
+	// 显示前原生控件（复选框等）主题度量未就绪，此高度是近似值；
+	// centerAndShow 在首次布局完成后会按真实最小高度再收紧一次。
+	st.h = st.contentMinHeight()
 	st.font, _ = walk.NewFont("Segoe UI", 9, 0)
 	st.fontBold, _ = walk.NewFont("Segoe UI", 10, walk.FontBold)
 
