@@ -3016,11 +3016,13 @@ function bindEvents() {
   $('#draftBtn').addEventListener('click', submitDraft);
 
   /* 设置 */
-  $('#settingsClose').addEventListener('click', () => {
+  const closeSettings = () => {
     $('#settingsModal').classList.add('is-hidden');
     stopSyncProgressTimer();
     syncActiveTab();
-  });
+  };
+  $('#settingsClose').addEventListener('click', closeSettings);
+  $('#settingsBack').addEventListener('click', closeSettings);
   $('#addAnotherBtn').addEventListener('click', () => {
     $('#settingsModal').classList.add('is-hidden');
     stopSyncProgressTimer();
