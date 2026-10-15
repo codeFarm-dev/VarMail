@@ -136,8 +136,8 @@ func (st *settingsUI) create() error {
 			},
 			Composite{
 				Layout: VBox{
-					Margins: Margins{Left: 26, Top: 16, Right: 26, Bottom: 20},
-					Spacing: 7,
+					Margins: Margins{Left: 26, Top: 18, Right: 26, Bottom: 22},
+					Spacing: 8,
 				},
 				Children: []Widget{
 					Label{Text: "服务器地址（IP:端口）", TextColor: menuClrInk2},
@@ -146,11 +146,11 @@ func (st *settingsUI) create() error {
 					LineEdit{AssignTo: &st.userLE},
 					Label{Text: "密码", TextColor: menuClrInk2},
 					LineEdit{AssignTo: &st.passLE, PasswordMode: true},
-					CheckBox{AssignTo: &st.autostartCB, Text: "随系统启动"},
+					// walk 布局对按钮类控件（无横向贪婪标志）默认水平居中放置，
+					// 设置界面应左对齐（AlignHNearVNear = 左对齐）
+					CheckBox{AssignTo: &st.autostartCB, Text: "随系统启动", Alignment: AlignHNearVNear},
 					Label{AssignTo: &st.resultLB, Text: "", TextColor: menuClrInk2},
-					VSpacer{},
-					// 行高锁 32：按钮在 HBox 里走横轴交叉方向，MaxSize 不生效，
-					// greedy 自绘控件的理想高度(100)会把整行撑高
+					// 按钮行紧跟内容；VSpacer 只吸收窗口剩余空间（兜底 DPI/字体差异）
 					Composite{
 						MinSize: Size{Height: 32},
 						MaxSize: Size{Height: 32},
@@ -162,6 +162,7 @@ func (st *settingsUI) create() error {
 							st.customBtn(&saveCw, &st.saveSt, "保存并连接", true, st.saveAndConnect),
 						},
 					},
+					VSpacer{},
 				},
 			},
 		},
@@ -179,7 +180,7 @@ func (st *settingsUI) create() error {
 		win.SWP_NOMOVE|win.SWP_NOSIZE|win.SWP_NOZORDER|win.SWP_FRAMECHANGED)
 
 	st.s = float64(st.mw.DPI()) / 96.0
-	st.w, st.h = int(380*st.s), int(438*st.s)
+	st.w, st.h = int(380*st.s), int(400*st.s)
 	st.font, _ = walk.NewFont("Segoe UI", 9, 0)
 	st.fontBold, _ = walk.NewFont("Segoe UI", 10, walk.FontBold)
 
