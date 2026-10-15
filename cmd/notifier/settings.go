@@ -149,8 +149,12 @@ func (st *settingsUI) create() error {
 					CheckBox{AssignTo: &st.autostartCB, Text: "随系统启动"},
 					Label{AssignTo: &st.resultLB, Text: "", TextColor: menuClrInk2},
 					VSpacer{},
+					// 行高锁 32：按钮在 HBox 里走横轴交叉方向，MaxSize 不生效，
+					// greedy 自绘控件的理想高度(100)会把整行撑高
 					Composite{
-						Layout: HBox{MarginsZero: true, Spacing: 8},
+						MinSize: Size{Height: 32},
+						MaxSize: Size{Height: 32},
+						Layout:  HBox{MarginsZero: true, Spacing: 8},
 						Children: []Widget{
 							st.customBtn(&testCw, &st.testSt, "测试连接", false, st.testConn),
 							HSpacer{},
@@ -193,27 +197,31 @@ func (st *settingsUI) create() error {
 // ---- 标题栏 ----
 
 // paintTitle 绘制标题栏：底色、logo、标题、关闭按钮（悬停胶囊）。
-func (st *settingsUI) paintTitle(canvas *walk.Canvas, _ walk.Rectangle) error {
-	b := canvas.BoundsPixels()
+// 注意：几何一律用 updateBounds（本控件的实际区域）。canvas.BoundsPixels()
+// 返回的是屏幕尺寸（GetDeviceCaps HORZRES/VERTRES），用它定位会把内容画出控件。
+func (st *settingsUI) paintTitle(canvas *walk.Canvas, b walk.Rectangle) error {
 	s := st.s
 	canvas.FillRectanglePixels(menuBrush(menuClrBg), b)
 	canvas.FillRectanglePixels(menuBrush(menuClrSep),
-		walk.Rectangle{X: 0, Y: b.Height - 1, Width: b.Width, Height: 1})
+		walk.Rectangle{X: b.X, Y: b.Y + b.Height - 1, Width: b.Width, Height: 1})
 
 	logo := int(22 * s)
 	_ = canvas.DrawImageStretched(st.brand, walk.Rectangle{
-		X: int(18 * s), Y: (b.Height-logo)/2, Width: logo, Height: logo,
+		X: b.X + int(18*s), Y: b.Y + (b.Height-logo)/2, Width: logo, Height: logo,
 	})
 	// 标题从 logo 右侧起画
-	tb := walk.Rectangle{X: int(18*s) + logo + int(10*s), Y: 0, Width: b.Width, Height: b.Height}
+	tb := walk.Rectangle{
+		X: b.X + int(18*s) + logo + int(10*s), Y: b.Y,
+		Width: b.Width - int(28*s) - logo, Height: b.Height,
+	}
 	_ = canvas.DrawTextPixels("万脉邮件提醒 · 设置", st.fontBold, menuClrInk, tb,
 		walk.TextLeft|walk.TextVCenter|walk.TextSingleLine)
 
 	if st.xHover {
 		fillRoundRectGDI(canvas.HDC(),
-			b.Width-int(40*s), int(8*s), b.Width-int(8*s), b.Height-int(8*s), int(6*s), menuClrHover)
+			b.X+b.Width-int(40*s), b.Y+int(8*s), b.X+b.Width-int(8*s), b.Y+b.Height-int(8*s), int(6*s), menuClrHover)
 	}
-	xb := walk.Rectangle{X: b.Width - int(40*s), Y: 0, Width: int(32*s), Height: b.Height}
+	xb := walk.Rectangle{X: b.X + b.Width - int(40*s), Y: b.Y, Width: int(32*s), Height: b.Height}
 	_ = canvas.DrawTextPixels("✕", st.font, menuClrInk2, xb,
 		walk.TextCenter|walk.TextVCenter|walk.TextSingleLine)
 	return nil
@@ -301,9 +309,9 @@ func btnWidth(text string, accent bool) int {
 }
 
 // paintBtn 生成按钮绘制函数：主按钮品牌实底，幽灵按钮描边白底。
+// 几何用 updateBounds（控件实际区域），不能用 canvas.BoundsPixels()（屏幕尺寸）。
 func (st *settingsUI) paintBtn(s *cbtnState, text string, accent bool) walk.PaintFunc {
-	return func(canvas *walk.Canvas, _ walk.Rectangle) error {
-		b := canvas.BoundsPixels()
+	return func(canvas *walk.Canvas, b walk.Rectangle) error {
 		hdc := canvas.HDC()
 		r := int(8 * st.s)
 		if accent {
@@ -313,18 +321,18 @@ func (st *settingsUI) paintBtn(s *cbtnState, text string, accent bool) walk.Pain
 			} else if s.hover {
 				clr = clrAccentHover
 			}
-			fillRoundRectGDI(hdc, 0, 0, b.Width, b.Height, r, clr)
+			fillRoundRectGDI(hdc, b.X, b.Y, b.X+b.Width, b.Y+b.Height, r, clr)
 			_ = canvas.DrawTextPixels(text, st.font, clrWhite, b,
 				walk.TextCenter|walk.TextVCenter|walk.TextSingleLine)
 			return nil
 		}
 		// 描边样式：先画边框色整块，再内缩 1px 画底色
-		fillRoundRectGDI(hdc, 0, 0, b.Width, b.Height, r, clrBtnBorder)
+		fillRoundRectGDI(hdc, b.X, b.Y, b.X+b.Width, b.Y+b.Height, r, clrBtnBorder)
 		bg := menuClrBg
 		if s.hover || s.pressed {
 			bg = menuClrHover
 		}
-		fillRoundRectGDI(hdc, 1, 1, b.Width-1, b.Height-1, r, bg)
+		fillRoundRectGDI(hdc, b.X+1, b.Y+1, b.X+b.Width-1, b.Y+b.Height-1, r, bg)
 		_ = canvas.DrawTextPixels(text, st.font, menuClrInk, b,
 			walk.TextCenter|walk.TextVCenter|walk.TextSingleLine)
 		return nil
