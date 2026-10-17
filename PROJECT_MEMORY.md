@@ -19,7 +19,7 @@
 - 三段式 x.y.z：第一段固定为 1；第二段由第三段进位决定；第三段从 0 开始、最大 9
 - 触发时机：**每完成一个功能修改或问题修复后，立即把第三段版本号 +1**（不等提交 git），这样部署到服务器的二进制始终显示当前版本；提交 git 时不再额外递增，直接随提交入库；第三段为 9 时再升级则第二段 +1、第三段归 0（如 1.2.9 → 1.3.0）
 - 服务端（Server）与 Windows 托盘客户端（Notifier）各自独立计数，按本次改动涉及的组件递增，两端都改则都加
-- 版本号唯一来源：internal/version/version.go 的 Server / Notifier 常量（2026-10-17 基线：Server 1.4.1，Notifier 1.2.7）
+- 版本号唯一来源：internal/version/version.go 的 Server / Notifier 常量（2026-10-17 基线：Server 1.4.1，Notifier 1.2.8）
 
 ## Git 提交规则（用户指定，必须遵守）
 
@@ -41,6 +41,7 @@
 - 2026-10-17：统一文件夹显示名：列表顶部标题与"移动到"对话框改用 mailboxShortName（与左侧侧边栏一致：INBOX 显示"收件箱"，其余文件夹用 displayName），修复列表标题显示原始 INBOX 的不一致
 - 2026-10-17：列表顶部布局最终定稿：邮箱徽标在上、文件夹名与"xx 封"在下的紧凑两行布局（徽标与文件夹名文字通过 title-row 左移 8px 对齐，即 1.3.3 时的状态）；中间试验过的"文件夹名独占一行""左右两列"方案均被用户否决后回退
 - 2026-10-17：统一设置页间距（Server 1.4.1）：.s-account 改为 flex column + gap:14px 统一区块间距（账号头部/收取历史/备注名昵称/主题色/邮件签名），区块内标签-控件间距统一 8px；.s-syncprog、.s-sig 的散乱 margin 归零交给父级 gap；.s-naming 补上缺失的样式（此前无任何 CSS 规则导致区块贴死）；.s-sig-label 全局 margin-bottom 6px→8px，.s-range/.s-naming 内 label margin 归零避免与 gap 叠加；CSS 缓存参数升为 app.css?v=20261017a
+- 2026-10-17：Windows 托盘客户端新增未读邮件图标变色（Notifier 1.2.8）：预生成常态（白 V 折线）/未读（橙红 #E8563D V 折线）双图标，按 fetchAccounts 未读总数 >0 切换；tooltip 同步显示"N 封未读"；未读刷新沿用现有时点（连接成功/新邮件/30s 轮询）；服务端二进制重新编译以嵌入新 notifier.exe（Server 保持 1.4.1）
 
 ## 注意事项
 
