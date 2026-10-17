@@ -218,6 +218,12 @@ CREATE TABLE IF NOT EXISTS push_configs (
 			return err
 		}
 	}
+	// 旧库迁移：accounts 表补充 sort_order 列（用户拖拽自定义的侧边栏邮箱排序）
+	if !s.hasColumn("accounts", "sort_order") {
+		if _, err := s.db.Exec(`ALTER TABLE accounts ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -382,10 +388,30 @@ func (s *Store) SetOAuthTokens(id int64, accessEnc, refreshEnc []byte, expiry ti
 	return err
 }
 
-// ListAccounts 返回指定用户的全部邮箱账号（按添加顺序）。
+// ListAccounts 返回指定用户的全部邮箱账号（按用户自定义排序，未排序过的按添加顺序）。
 func (s *Store) ListAccounts(userID int64) ([]*Account, error) {
 	return s.queryAccounts(`SELECT id, user_id, display_name, remark, email, username, imap_host, imap_port, imap_security,
-smtp_host, smtp_port, smtp_security, signature, sync_range, max_synced_range, password_enc, created_at, auth_method, oauth_access, oauth_refresh, oauth_expiry FROM accounts WHERE user_id=? ORDER BY id`, userID)
+smtp_host, smtp_port, smtp_security, signature, sync_range, max_synced_range, password_enc, created_at, auth_method, oauth_access, oauth_refresh, oauth_expiry FROM accounts WHERE user_id=? ORDER BY sort_order, id`, userID)
+}
+
+// ReorderAccounts 按给定 id 顺序写入用户的邮箱排序（仅更新属于该用户的账号）。
+func (s *Store) ReorderAccounts(userID int64, ids []int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.Prepare(`UPDATE accounts SET sort_order=? WHERE id=? AND user_id=?`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for i, id := range ids {
+		if _, err := stmt.Exec(i, id, userID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // ListAllAccounts 返回全部账号（后台同步等系统任务使用）。

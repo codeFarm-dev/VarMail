@@ -593,7 +593,7 @@ function renderFolders() {
     // 账号头（点击折叠/展开）
     const totalUnread = folders.reduce((n, f) => n + (f.unread || 0), 0);
     block.innerHTML =
-      `<button class="acc-head" data-acc-head="${a.id}" type="button">
+      `<button class="acc-head" data-acc-head="${a.id}" draggable="true" type="button">
         ${avatarHTML(a.remark || a.email, 'av-sm')}
         <span class="acc-head-meta">
           <span class="acc-head-name">${esc(a.remark || a.email)}</span>
@@ -642,6 +642,62 @@ function renderFolders() {
 function specialOfFolderName(name) {
   const f = state.folders.find((x) => x.name === name);
   return f ? f.special : '';
+}
+
+/* ---------------- 侧边栏邮箱拖拽排序 ---------------- */
+
+// reorderAccounts 把 dragId 的账号移动到 targetId 账号之前，重渲染并持久化。
+function reorderAccounts(dragId, targetId) {
+  const list = state.accounts.slice();
+  const from = list.findIndex((a) => a.id === dragId);
+  const to = list.findIndex((a) => a.id === targetId);
+  if (from < 0 || to < 0 || from === to) return;
+  const [moved] = list.splice(from, 1);
+  list.splice(to, 0, moved);
+  state.accounts = list;
+  renderFolders();
+  api.put('/api/accounts/order', { ids: list.map((a) => a.id) })
+    .catch((e) => toast('排序保存失败：' + e.message, 'error'));
+}
+
+// bindAccDrag 给侧边栏挂载邮箱拖拽排序的事件委托（HTML5 原生拖拽，仅桌面端）。
+function bindAccDrag() {
+  const nav = $('#folderNav');
+  if (!nav) return;
+  let dragAccId = null;
+
+  nav.addEventListener('dragstart', (e) => {
+    const head = e.target.closest && e.target.closest('.acc-head');
+    if (!head) return;
+    dragAccId = Number(head.dataset.accHead);
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', String(dragAccId));
+    head.classList.add('is-dragging');
+  });
+  nav.addEventListener('dragend', () => {
+    dragAccId = null;
+    nav.querySelectorAll('.is-dragging').forEach((h) => h.classList.remove('is-dragging'));
+    nav.querySelectorAll('.drag-before').forEach((b) => b.classList.remove('drag-before'));
+  });
+  nav.addEventListener('dragover', (e) => {
+    if (dragAccId == null) return;
+    const block = e.target.closest('.acc-block');
+    if (!block) return;
+    const head = block.querySelector('.acc-head');
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    nav.querySelectorAll('.drag-before').forEach((b) => b.classList.remove('drag-before'));
+    if (Number(head && head.dataset.accHead) !== dragAccId) block.classList.add('drag-before');
+  });
+  nav.addEventListener('drop', (e) => {
+    if (dragAccId == null) return;
+    const block = e.target.closest('.acc-block');
+    if (!block) return;
+    e.preventDefault();
+    const head = block.querySelector('.acc-head');
+    const targetId = Number(head && head.dataset.accHead);
+    if (targetId && targetId !== dragAccId) reorderAccounts(dragAccId, targetId);
+  });
 }
 
 /* =====================================================================
@@ -2892,6 +2948,9 @@ function bindEvents() {
 
   // 侧边栏版本号旁的问题反馈入口
   $('#feedbackBtn').addEventListener('click', openFeedbackCompose);
+
+  // 侧边栏邮箱拖拽排序
+  bindAccDrag();
   /* 认证：登录 / 注册 */
   $('#tabLogin').addEventListener('click', () => switchAuthTab('login'));
   $('#tabRegister').addEventListener('click', () => switchAuthTab('register'));

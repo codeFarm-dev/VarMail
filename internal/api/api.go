@@ -95,6 +95,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/oauth/start", s.requireAuth(s.oauthStart))
 	mux.HandleFunc("GET /api/oauth/status", s.requireAuth(s.oauthStatus))
 	mux.HandleFunc("DELETE /api/accounts/{id}", s.requireAuth(s.deleteAccount))
+	mux.HandleFunc("PUT /api/accounts/order", s.requireAuth(s.reorderAccounts))
 	mux.HandleFunc("POST /api/accounts/{id}/sync", s.requireAuth(s.syncAccount))
 	mux.HandleFunc("POST /api/accounts/{id}/history-sync", s.requireAuth(s.historySync))
 	mux.HandleFunc("GET /api/accounts/{id}/sync-progress", s.requireAuth(s.syncProgress))
@@ -190,6 +191,22 @@ func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {
 		list = []*store.Account{}
 	}
 	writeJSON(w, http.StatusOK, list)
+}
+
+// reorderAccounts 保存用户拖拽后的侧边栏邮箱排序。
+func (s *Server) reorderAccounts(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IDs []int64 `json:"ids"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, errors.New("请求数据无效"))
+		return
+	}
+	if err := s.st.ReorderAccounts(userFrom(r).ID, req.IDs); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 type addAccountReq struct {
