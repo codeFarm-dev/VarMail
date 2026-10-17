@@ -49,6 +49,7 @@ type Server struct {
 
 	broker      *sseBroker
 	loginTokens *tokenStore
+	pushFan     *pushFan
 
 	// oauthTokens 暂存 OAuth2 授权完成的 token，key 为 state。
 	oauthMu     sync.Mutex
@@ -63,6 +64,7 @@ func NewServer(st *store.Store, mgr *mailbox.Manager, c *cryptox.Cipher, dataDir
 		restartCh:   make(chan struct{}, 1),
 		broker:      newSSEBroker(),
 		loginTokens: newTokenStore(),
+		pushFan:     newPushFan(st, c),
 		oauthTokens: make(map[string]*oauth2.Token),
 	}
 }
@@ -111,6 +113,11 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/search", s.requireAuth(s.search))
 	mux.HandleFunc("GET /api/accounts/{id}/starred", s.requireAuth(s.starred))
 	mux.HandleFunc("GET /api/proxy", s.requireAuth(s.proxyImage))
+
+	// 手机微信提醒（PushPlus / Server酱 / WxPusher）
+	mux.HandleFunc("GET /api/push/config", s.requireAuth(s.getPushConfig))
+	mux.HandleFunc("PUT /api/push/config", s.requireAuth(s.savePushConfig))
+	mux.HandleFunc("POST /api/push/test", s.requireAuth(s.testPush))
 
 	// 系统：数据目录、重启
 	mux.HandleFunc("GET /api/system/data-dir", s.requireAuth(s.getDataDir))

@@ -194,6 +194,9 @@ func (s *Server) PublishNewMail(e mailbox.NewMailEvent) {
 		evID = 0
 	}
 	s.broker.publish(e.UserID, evID, data)
+
+	// 手机微信提醒：并入该用户的聚合批次（内部按窗口合并、读配置、异步发送）。
+	s.pushFan.Enqueue(e, accountEmail)
 }
 
 // authBasic 用 HTTP Basic Auth 校验用户名密码，返回用户。

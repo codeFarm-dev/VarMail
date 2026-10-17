@@ -130,6 +130,7 @@ async function request(method, url, body) {
 const api = {
   get: (u) => request('GET', u),
   post: (u, b) => request('POST', u, b),
+  put: (u, b) => request('PUT', u, b),
   del: (u) => request('DELETE', u),
 };
 
@@ -2044,7 +2045,7 @@ function renderSettings() {
   if (state.settingsSel === undefined) {
     state.settingsSel = state.current ? state.current.id : 'general';
   }
-  const selValid = state.settingsSel === 'general' ||
+  const selValid = state.settingsSel === 'general' || state.settingsSel === 'push' ||
     state.accounts.some((a) => a.id === state.settingsSel);
   if (!selValid) {
     state.settingsSel = state.accounts.length ? state.accounts[0].id : 'general';
@@ -2066,6 +2067,15 @@ function renderSettings() {
     item.addEventListener('click', () => { state.settingsSel = a.id; renderSettings(); });
     nav.appendChild(item);
   }
+  const pushNav = el('button', 's-nav-item' + (state.settingsSel === 'push' ? ' is-active' : ''));
+  pushNav.type = 'button';
+  pushNav.innerHTML =
+    '<span class="s-nav-ico">🔔︎</span>' +
+    '<span class="s-nav-meta"><span class="s-nav-name">手机提醒</span>' +
+    '<span class="s-nav-mail">微信新邮件推送</span></span>';
+  pushNav.addEventListener('click', () => { state.settingsSel = 'push'; renderSettings(); });
+  nav.appendChild(pushNav);
+
   const gen = el('button', 's-nav-item' + (state.settingsSel === 'general' ? ' is-active' : ''));
   gen.type = 'button';
   gen.innerHTML =
@@ -2080,6 +2090,8 @@ function renderSettings() {
   const panel = el('div', 's-panel');
   if (state.settingsSel === 'general') {
     renderGeneralSettings(panel);
+  } else if (state.settingsSel === 'push') {
+    renderPushSettings(panel);
   } else {
     const a = state.accounts.find((x) => x.id === state.settingsSel);
     if (a) {
@@ -2290,6 +2302,168 @@ async function applyDataDirFlow(btn) {
   try { await api.post('/api/system/restart'); } catch (_) {}
   // 等待旧进程退出、新进程接管后刷新页面
   setTimeout(() => location.reload(), 3000);
+}
+
+/* =====================================================================
+   设置（手机微信提醒）
+   ===================================================================== */
+
+// 三个推送渠道的界面文案与获取入口
+const PUSH_META = {
+  pushplus: {
+    name: 'PushPlus（推送加）',
+    tokenLabel: 'PushPlus Token',
+    tokenPh: '粘贴 pushplus.plus 个人页的 Token',
+    link: 'https://www.pushplus.plus/',
+    linkText: '打开 PushPlus 官网获取 Token（微信扫码登录 → 一对一推送）',
+    needTarget: false,
+  },
+  serverchan: {
+    name: 'Server酱',
+    tokenLabel: 'SendKey',
+    tokenPh: 'SCT 或 sctp 开头的 SendKey',
+    link: 'https://sct.ftqq.com/',
+    linkText: '打开 Server酱官网获取 SendKey（微信扫码登录 → SendKey 页）',
+    needTarget: false,
+  },
+  wxpusher: {
+    name: 'WxPusher',
+    tokenLabel: 'AppToken',
+    tokenPh: 'AT_ 开头的应用 AppToken',
+    link: 'https://wxpusher.zjiebox.com/',
+    linkText: '打开 WxPusher 后台：创建应用获取 AppToken，并在「功能 → 微信小程序/关注公众号」后获取 UID',
+    needTarget: true,
+  },
+};
+
+function renderPushSettings(panel) {
+  const sec = el('div', 's-section s-push');
+  sec.innerHTML =
+    '<div class="s-section-title">手机微信提醒</div>' +
+    '<div class="s-datadir-current">新邮件除了在 Windows 托盘弹提醒，还可以通过 PushPlus / Server酱 / WxPusher ' +
+    '转发到你的微信。手机上<b>无需安装任何 App</b>，只需微信关注对应公众号即可接收。<br>' +
+    '同一轮同步收到多封邮件时会合并为一条通知（约 30 秒聚合窗口）。</div>' +
+
+    '<label class="s-push-check"><input type="checkbox" id="pushEnabled"> 启用手机微信提醒</label>' +
+
+    '<label class="s-sig-label" for="pushChannel" style="margin-top:12px">推送渠道</label>' +
+    '<select id="pushChannel" class="s-sig-input">' +
+    '<option value="pushplus">PushPlus（推送加）</option>' +
+    '<option value="serverchan">Server酱</option>' +
+    '<option value="wxpusher">WxPusher</option>' +
+    '</select>' +
+
+    '<a class="s-push-link" id="pushLink" target="_blank" rel="noopener"></a>' +
+
+    '<label class="s-sig-label" for="pushToken" id="pushTokenLabel">凭证</label>' +
+    '<input type="password" id="pushToken" class="s-sig-input" autocomplete="off" placeholder="">' +
+    '<div class="s-push-hint" id="pushTokenHint"></div>' +
+
+    '<div id="pushTargetBox">' +
+    '<label class="s-sig-label" for="pushTarget">接收人 UID（UID_ 开头，多个用逗号分隔）</label>' +
+    '<input type="text" id="pushTarget" class="s-sig-input" placeholder="UID_xxxxxxxxxxxx" autocomplete="off">' +
+    '</div>' +
+
+    '<label class="s-push-check"><input type="checkbox" id="pushDetail"> 通知内容显示发件人与主题</label>' +
+    '<div class="s-push-hint">关闭后通知只提示「收到一封新邮件」，不向第三方渠道暴露邮件发件人与主题。</div>' +
+
+    '<div class="s-push-quiet">' +
+    '<label class="s-sig-label">免打扰时段（可选）</label>' +
+    '<input type="time" id="pushQStart" class="s-sig-input"> <span>至</span> <input type="time" id="pushQEnd" class="s-sig-input">' +
+    '<div class="s-push-hint">该时段内收到的邮件不推送；开始时间晚于结束时间表示跨夜（如 22:00 至 08:00）。</div>' +
+    '</div>' +
+
+    '<div class="s-push-actions">' +
+    '<button type="button" class="mini-btn" id="pushSave">保存</button>' +
+    '<button type="button" class="mini-btn" id="pushTest">发送测试通知</button>' +
+    '</div>';
+  panel.appendChild(sec);
+
+  // 渠道切换：更新凭证标签、链接与 UID 输入框显隐
+  const chSel = sec.querySelector('#pushChannel');
+  const refreshChannel = () => {
+    const meta = PUSH_META[chSel.value] || PUSH_META.pushplus;
+    sec.querySelector('#pushTokenLabel').textContent = meta.tokenLabel;
+    sec.querySelector('#pushToken').placeholder = meta.tokenPh;
+    const link = sec.querySelector('#pushLink');
+    link.href = meta.link;
+    link.textContent = meta.linkText;
+    sec.querySelector('#pushTargetBox').style.display = meta.needTarget ? '' : 'none';
+  };
+  chSel.addEventListener('change', refreshChannel);
+  refreshChannel();
+
+  sec.querySelector('#pushSave').addEventListener('click', () => savePushFlow(sec));
+  sec.querySelector('#pushTest').addEventListener('click', () => testPushFlow(sec));
+
+  // 拉取已保存配置（token 不回显，只提示是否已设置）
+  (async () => {
+    let cfg;
+    try {
+      cfg = await api.get('/api/push/config');
+    } catch (e) { return; }
+    sec.querySelector('#pushEnabled').checked = !!cfg.enabled;
+    chSel.value = PUSH_META[cfg.channel] ? cfg.channel : 'pushplus';
+    refreshChannel();
+    sec.querySelector('#pushTarget').value = cfg.target || '';
+    sec.querySelector('#pushDetail').checked = cfg.showDetail !== false;
+    sec.querySelector('#pushQStart').value = cfg.quietStart || '';
+    sec.querySelector('#pushQEnd').value = cfg.quietEnd || '';
+    sec.querySelector('#pushTokenHint').textContent =
+      cfg.tokenSet ? '已保存凭证，留空保存则不修改；更换渠道后请重新填写。' : '';
+  })();
+}
+
+function collectPushConfig(sec) {
+  return {
+    enabled: sec.querySelector('#pushEnabled').checked,
+    channel: sec.querySelector('#pushChannel').value,
+    token: sec.querySelector('#pushToken').value.trim(),
+    target: sec.querySelector('#pushTarget').value.trim(),
+    showDetail: sec.querySelector('#pushDetail').checked,
+    quietStart: sec.querySelector('#pushQStart').value || '',
+    quietEnd: sec.querySelector('#pushQEnd').value || '',
+  };
+}
+
+async function savePushFlow(sec) {
+  const btn = sec.querySelector('#pushSave');
+  const body = collectPushConfig(sec);
+  if (body.enabled && !body.token &&
+      !sec.querySelector('#pushTokenHint').textContent.includes('已保存凭证')) {
+    toast('请先填写推送凭证', 'error');
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = '保存中…';
+  try {
+    const r = await api.put('/api/push/config', body);
+    sec.querySelector('#pushToken').value = '';
+    sec.querySelector('#pushTokenHint').textContent =
+      r.tokenSet ? '已保存凭证，留空保存则不修改；更换渠道后请重新填写。' : '';
+    toast(body.enabled ? '手机提醒已开启' : '配置已保存（提醒未启用）', 'success');
+  } catch (e) {
+    toast(e.message, 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '保存';
+  }
+}
+
+async function testPushFlow(sec) {
+  const btn = sec.querySelector('#pushTest');
+  const body = collectPushConfig(sec);
+  btn.disabled = true;
+  btn.textContent = '发送中…';
+  try {
+    const r = await api.post('/api/push/test', body);
+    toast(r.message || '测试通知已发送，请查看微信', 'success');
+  } catch (e) {
+    toast(e.message, 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '发送测试通知';
+  }
 }
 
 async function saveSignatureFlow(id, btn) {

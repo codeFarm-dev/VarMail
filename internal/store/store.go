@@ -147,6 +147,18 @@ CREATE TABLE IF NOT EXISTS notifier_events (
 );
 CREATE INDEX IF NOT EXISTS idx_notifier_events_user ON notifier_events(user_id, id);
 CREATE INDEX IF NOT EXISTS idx_notifier_events_exp  ON notifier_events(created_at);
+
+CREATE TABLE IF NOT EXISTS push_configs (
+    user_id     INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    enabled     INTEGER NOT NULL DEFAULT 0,
+    channel     TEXT NOT NULL DEFAULT '',
+    token_enc   BLOB,
+    target      TEXT NOT NULL DEFAULT '',
+    show_detail INTEGER NOT NULL DEFAULT 1,
+    quiet_start TEXT NOT NULL DEFAULT '',
+    quiet_end   TEXT NOT NULL DEFAULT '',
+    updated_at  INTEGER NOT NULL DEFAULT 0
+);
 `)
 	if err != nil {
 		return err
