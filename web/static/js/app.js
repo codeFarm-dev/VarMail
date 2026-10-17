@@ -725,6 +725,12 @@ function updateListHeading() {
   const accName = state.current ? ((state.current.remark || '').trim() || state.current.email) : '';
   acc.textContent = accName;
   acc.hidden = !accName;
+  // 徽标底色与文字色取侧边栏账号头像的同一套配色（colorOf 按名称哈希）
+  if (state.current) {
+    const c = colorOf(state.current.remark || state.current.email);
+    acc.style.background = c.bg;
+    acc.style.color = c.fg;
+  }
   if (v.type === 'starred') {
     $('#listTitle').textContent = '星标邮件';
   } else if (v.type === 'search') {
