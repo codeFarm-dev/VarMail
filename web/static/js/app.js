@@ -1763,6 +1763,29 @@ async function openCompose(mode, m) {
   }, 60);
 }
 
+// openFeedbackCompose 打开问题反馈的写信窗口：收件人与主题固定，
+// 发件账号固定为当前账号列表的第一个邮箱。
+async function openFeedbackCompose() {
+  if (!state.accounts || !state.accounts.length) {
+    toast('请先添加邮箱账号后再反馈问题', 'error');
+    return;
+  }
+  await openCompose('new');
+  state.composeAccount = state.accounts[0];
+  renderFromPicker();
+  rfTo.clear();
+  rfTo.add('', 'code_farm@outlook.com');
+  $('#cSubject').value = '万脉邮箱问题反馈';
+  // 正文重置为第一个账号的签名（openCompose 已按原先选中账号填过一次）
+  try {
+    const ed = await ensureComposeEditor();
+    const sig = state.composeAccount.signature && state.composeAccount.signature.trim()
+      ? '<br><br>' + signatureHTML(state.composeAccount.signature)
+      : '';
+    ed.setData(sig);
+  } catch (_) { /* 编辑器已就绪，忽略 */ }
+}
+
 // signatureHTML 把纯文本签名转成正文 HTML（多行保留换行）。
 function signatureHTML(sig) {
   sig = (sig || '').trim();
@@ -2866,6 +2889,9 @@ function bindEvents() {
   rfTo = new RecipientField('rfTo');
   rfCc = new RecipientField('rfCc');
   rfBcc = new RecipientField('rfBcc');
+
+  // 侧边栏版本号旁的问题反馈入口
+  $('#feedbackBtn').addEventListener('click', openFeedbackCompose);
   /* 认证：登录 / 注册 */
   $('#tabLogin').addEventListener('click', () => switchAuthTab('login'));
   $('#tabRegister').addEventListener('click', () => switchAuthTab('register'));
