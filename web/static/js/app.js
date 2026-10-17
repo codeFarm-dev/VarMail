@@ -186,6 +186,36 @@ function avatarHTML(s, sizeCls) {
   return `<span class="avatar ${sizeCls || ''}" style="background:${c.bg};color:${c.fg}">${esc(ch)}</span>`;
 }
 
+/* 账号主题色：7 个预设（序号 0-6），-1 表示未选择＝按名称哈希自动配色 */
+const ACC_COLOR_PRESETS = [0, 35, 80, 140, 200, 260, 330].map((h) => ({
+  bg: `hsl(${h} 52% 91%)`, fg: `hsl(${h} 48% 31%)`,
+}));
+
+// accColor 返回账号应使用的配色：选了主题色用预设，否则沿用名称哈希。
+function accColor(a) {
+  if (a && a.color >= 0 && a.color < ACC_COLOR_PRESETS.length) return ACC_COLOR_PRESETS[a.color];
+  return colorOf(((a && (a.remark || a.email)) || '?') || '?');
+}
+
+// accAvatarHTML 渲染账号头像圆标（与 colorOf 版本同结构，但颜色走账号主题色）。
+function accAvatarHTML(a, sizeCls) {
+  const s = (a.remark || a.email || '?');
+  const ch = s.trim().charAt(0).toUpperCase() || '?';
+  const c = accColor(a);
+  return `<span class="avatar ${sizeCls || ''}" style="background:${c.bg};color:${c.fg}">${esc(ch)}</span>`;
+}
+
+// colorPickerHTML 渲染主题色选择器（自动 + 7 个预设色点）。
+// current 为当前序号（-1 = 自动）；accId 用于设置页区分账号，添加表单传 null；ch 为色点内显示的首字。
+function colorPickerHTML(current, accId, ch) {
+  const accIdAttr = accId != null ? ` data-acc-id="${accId}"` : '';
+  const letter = esc(((ch || '邮') + '').trim().charAt(0).toUpperCase() || '邮');
+  const dots = ACC_COLOR_PRESETS.map((p, i) =>
+    `<button type="button" class="color-dot${i === current ? ' is-active' : ''}" data-color-idx="${i}"${accIdAttr}
+      style="background:${p.bg};color:${p.fg}">${letter}</button>`).join('');
+  return `<button type="button" class="color-dot is-auto${current === -1 ? ' is-active' : ''}" data-color-idx="-1"${accIdAttr} title="按名称自动配色">自</button>${dots}`;
+}
+
 function addrName(m) {
   return (m.fromName && m.fromName.trim()) || (m.fromAddr ? m.fromAddr.split('@')[0] : '(无发件人)');
 }
@@ -352,6 +382,8 @@ function resetAddForm() {
   $('#presetHint').classList.add('is-hidden');
   $('#advancedBox').classList.add('is-hidden');
   $('#addError').classList.add('is-hidden');
+  state.newAccColor = -1;
+  $('#fColorPick').innerHTML = colorPickerHTML(-1, null, '邮');
   setAddLoading(false);
 }
 
@@ -432,6 +464,7 @@ async function startOutlookOAuth() {
           sessionId, email, displayName,
           remark: $('#fRemark').value.trim(),
           range: $('#fRange').value,
+          color: String(state.newAccColor ?? -1),
         });
         const acc = await api.get('/api/oauth/status?' + q);
         if (acc && acc.id) {
@@ -489,6 +522,7 @@ async function submitAddAccount(ev) {
     smtpHost: $('#fSmtpHost').value.trim(),
     smtpPort: parseInt($('#fSmtpPort').value, 10) || 0,
     smtpSecurity: $('#fSmtpSec').value,
+    color: state.newAccColor ?? -1,
   };
 
   // Outlook 走 OAuth2，不走密码提交
@@ -594,7 +628,7 @@ function renderFolders() {
     const totalUnread = folders.reduce((n, f) => n + (f.unread || 0), 0);
     block.innerHTML =
       `<button class="acc-head" data-acc-head="${a.id}" draggable="true" type="button">
-        ${avatarHTML(a.remark || a.email, 'av-sm')}
+        ${accAvatarHTML(a, 'av-sm')}
         <span class="acc-head-meta">
           <span class="acc-head-name">${esc(a.remark || a.email)}</span>
           ${a.remark ? `<span class="acc-head-mail">${esc(a.email)}</span>` : ''}
@@ -725,9 +759,9 @@ function updateListHeading() {
   const accName = state.current ? ((state.current.remark || '').trim() || state.current.email) : '';
   acc.textContent = accName;
   acc.hidden = !accName;
-  // 徽标底色与文字色取侧边栏账号头像的同一套配色（colorOf 按名称哈希）
+  // 徽标底色与文字色取侧边栏账号头像的同一套配色（主题色或名称哈希）
   if (state.current) {
-    const c = colorOf(state.current.remark || state.current.email);
+    const c = accColor(state.current);
     acc.style.background = c.bg;
     acc.style.color = c.fg;
   }
@@ -2148,7 +2182,7 @@ function renderSettings() {
     const item = el('button', 's-nav-item' + (a.id === state.settingsSel ? ' is-active' : ''));
     item.type = 'button';
     item.innerHTML =
-      avatarHTML(a.remark || a.email, 'av-sm') +
+      accAvatarHTML(a, 'av-sm') +
       `<span class="s-nav-meta">
          <span class="s-nav-name">${esc(a.remark || a.email)}</span>
          ${a.remark ? `<span class="s-nav-mail">${esc(a.email)}</span>` : ''}
@@ -2197,7 +2231,7 @@ function renderAccountSettings(panel, a) {
   const row = el('div', 's-account');
   row.innerHTML =
     '<div class="s-account-head">' +
-    avatarHTML(a.remark || a.email, 'av-sm') +
+    accAvatarHTML(a, 'av-sm') +
     `<div class="s-account-meta">
        <div class="s-account-name">${esc(a.remark || a.email)}</div>
        ${a.remark ? `<div class="s-account-mail">${esc(a.email)}</div>` : ''}
@@ -2233,6 +2267,10 @@ function renderAccountSettings(panel, a) {
        <label class="s-sig-label" for="dnInput-${a.id}">发件人昵称（发邮件时收件人看到的发件人名称）</label>
        <input type="text" id="dnInput-${a.id}" class="s-sig-input" maxlength="100" placeholder="如：张三" value="${esc(a.displayName || '')}">
        <div class="s-sig-actions"><button type="button" class="mini-btn" data-naming-save="${a.id}">保存名称</button></div>
+     </div>
+     <div class="s-naming">
+       <span class="s-sig-label">主题色（左侧头像与列表徽标的颜色，点击即保存生效）</span>
+       <div class="color-pick" data-color-pick="${a.id}">${colorPickerHTML(a.color ?? -1, a.id, a.remark || a.email)}</div>
      </div>
      <div class="s-sig">
        <label class="s-sig-label" for="sigInput-${a.id}">邮件签名（写邮件、回复、转发时自动插入正文）</label>
@@ -2973,6 +3011,13 @@ function bindEvents() {
 
   /* 添加账号 */
   $('#addForm').addEventListener('submit', submitAddAccount);
+  // 添加邮箱表单的主题色选择
+  $('#fColorPick').addEventListener('click', (e) => {
+    const dot = e.target.closest('.color-dot[data-color-idx]');
+    if (!dot) return;
+    state.newAccColor = parseInt(dot.dataset.colorIdx, 10);
+    for (const d of $('#fColorPick').querySelectorAll('.color-dot')) d.classList.toggle('is-active', d === dot);
+  });
   $('#fEmail').addEventListener('input', () => {
     const hint = $('#presetHint');
     const h = detectHint($('#fEmail').value.trim());
@@ -3308,9 +3353,32 @@ function bindEvents() {
     if (rs) { historySyncFlow(parseInt(rs.dataset.rangeSync, 10), rs); return; }
     const nm = e.target.closest('[data-naming-save]');
     if (nm) { saveNamingFlow(parseInt(nm.dataset.namingSave, 10), nm); return; }
+    // 主题色色点：点击即保存（复用 naming 接口，仅携带 color 字段）
+    const cd = e.target.closest('.color-dot[data-color-idx][data-acc-id]');
+    if (cd) { saveColorFlow(parseInt(cd.dataset.accId, 10), parseInt(cd.dataset.colorIdx, 10), cd); return; }
     const b = e.target.closest('[data-remove-id]');
     if (b) removeAccount(parseInt(b.dataset.removeId, 10), b);
   });
+
+  // 保存主题色：更新本地状态并同步侧边栏头像、列表徽标、设置页色点选中态
+  async function saveColorFlow(id, idx, dot) {
+    const pick = dot.closest('[data-color-pick]');
+    try {
+      await api.post('/api/accounts/' + id + '/naming', { color: idx });
+      const acc = state.accounts.find((a) => a.id === id);
+      if (acc) acc.color = idx;
+      if (state.current && state.current.id === id) state.current.color = idx;
+      if (pick) {
+        for (const d of pick.querySelectorAll('.color-dot')) d.classList.toggle('is-active', d === dot);
+      }
+      toast('主题色已更新', 'success');
+      renderFolders();
+      renderSettings();
+      updateListHeading();
+    } catch (err) {
+      toast(err.message || '主题色保存失败', 'error');
+    }
+  }
 
   async function saveNamingFlow(id, btn) {
     const remarkEl = $('#remarkInput-' + id);

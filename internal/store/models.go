@@ -54,6 +54,8 @@ type Account struct {
 	// MaxSyncedRange 为实际已成功收取到的最大历史范围（只增不减）。
 	// 设置里扩大范围时据此判断是否需要重新收取（new <= max 则不再收取）。
 	MaxSyncedRange string  `json:"maxSyncedRange"`
+	// Color 为主题色序号：0-6 对应 7 个预设色，-1 表示未设置（按名称哈希自动配色）。
+	Color        int       `json:"color"`
 	PasswordEnc  []byte    `json:"-"`
 	// AuthMethod 为 "password"（密码/授权码）或 "oauth2"（XOAUTH2，仅 Outlook 等支持）。
 	AuthMethod   string    `json:"authMethod"`

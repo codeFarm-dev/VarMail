@@ -222,6 +222,16 @@ type addAccountReq struct {
 	SMTPHost     string `json:"smtpHost"`
 	SMTPPort     int    `json:"smtpPort"`
 	SMTPSecurity string `json:"smtpSecurity"`
+	// Color 为主题色序号（0-6），nil 或越界表示按名称哈希自动配色。
+	Color *int `json:"color"`
+}
+
+// normalizeColor 校验主题色序号：nil 或越界返回 -1（自动配色）。
+func normalizeColor(c *int) int {
+	if c == nil || *c < 0 || *c > 6 {
+		return -1
+	}
+	return *c
 }
 
 // normalizeSyncRange 校验首次收取历史邮件的范围，非法值默认最近一个月。
@@ -287,7 +297,7 @@ func (s *Server) addAccount(w http.ResponseWriter, r *http.Request) {
 		Email:       email, Username: strings.TrimSpace(req.Username),
 		IMAPHost: imapHost, IMAPPort: imapPort, IMAPSecurity: imapSec,
 		SMTPHost: smtpHost, SMTPPort: smtpPort, SMTPSecurity: smtpSec,
-		PasswordEnc: enc, CreatedAt: time.Now(),
+		PasswordEnc: enc, CreatedAt: time.Now(), Color: normalizeColor(req.Color),
 	}
 
 	// 保存前先验证连接可用
@@ -393,12 +403,19 @@ func (s *Server) oauthStatus(w http.ResponseWriter, r *http.Request) {
 	remark := strings.TrimSpace(r.URL.Query().Get("remark"))
 	syncRange := normalizeSyncRange(r.URL.Query().Get("range"))
 
+	// 主题色：query 参数携带 0-6 的序号，缺省或非法时自动配色
+	color := -1
+	if v, err := strconv.Atoi(r.URL.Query().Get("color")); err == nil && v >= 0 && v <= 6 {
+		color = v
+	}
+
 	p := preset.Detect(email)
 	a := &store.Account{
 		UserID:      userFrom(r).ID,
 		DisplayName: displayName,
 		Remark:      remark,
 		SyncRange:   syncRange,
+		Color:       color,
 		Email:       email,
 		IMAPHost:    p.IMAPHost,
 		IMAPPort:    p.IMAPPort,
@@ -509,6 +526,8 @@ func (s *Server) setSignature(w http.ResponseWriter, r *http.Request) {
 type setNamingReq struct {
 	Remark      string `json:"remark"`
 	DisplayName string `json:"displayName"`
+	// Color 为主题色序号（0-6），nil 表示本次不修改主题色。
+	Color *int `json:"color"`
 }
 
 func (s *Server) setNaming(w http.ResponseWriter, r *http.Request) {
@@ -531,13 +550,28 @@ func (s *Server) setNaming(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("发件人昵称过长，请控制在 100 字符以内"))
 		return
 	}
+	resp := map[string]any{"ok": true}
+	// 仅携带 color 字段时只更新主题色，避免把空备注/昵称覆盖进库
+	if req.Color != nil {
+		color := normalizeColor(req.Color)
+		if err := s.st.SetAccountColor(a.ID, color); err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		a.Color = color
+		resp["color"] = color
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
 	if err := s.st.SetAccountNaming(a.ID, req.Remark, req.DisplayName); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	a.Remark = req.Remark
 	a.DisplayName = req.DisplayName
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "remark": req.Remark, "displayName": req.DisplayName})
+	resp["remark"] = req.Remark
+	resp["displayName"] = req.DisplayName
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // NotifierDownload 返回托盘提醒客户端下载处理器（由 main.go 在根 mux 注册 /download/notifier）。
