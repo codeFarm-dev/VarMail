@@ -35,6 +35,11 @@ type trayApp struct {
 	menu *popMenu // 自绘右键菜单（首次使用时创建，常驻复用）
 	settings *settingsUI // 自绘设置窗口（首次使用时创建，常驻复用）
 
+	iconNormal *walk.Icon // 常态图标（白色 V 折线）
+	iconUnread *walk.Icon // 有未读时的图标（橙红 V 折线）
+	hasUnread  bool       // 当前是否处于未读图标状态（避免重复 SetIcon）
+	unreadTotal int       // 最近一次拉取的全账号未读总数
+
 	statusText string    // 菜单状态行文字
 	statusDot  walk.Color // 状态行圆点颜色
 	accounts   []accountUnread // 最近一次拉取的邮箱未读摘要
@@ -62,6 +67,12 @@ func runTray(cfg *Config) error {
 		return err
 	}
 	defer icon.Dispose()
+	iconUnread, err := makeUnreadTrayIcon()
+	if err != nil {
+		return err
+	}
+	defer iconUnread.Dispose()
+	app.iconNormal, app.iconUnread = icon, iconUnread
 
 	if err := app.buildTray(icon); err != nil {
 		return err
@@ -88,7 +99,7 @@ func (a *trayApp) buildTray(icon *walk.Icon) error {
 	}
 	a.ni = ni
 	ni.SetIcon(icon)
-	ni.SetToolTip("万脉邮件提醒 " + version.Notifier)
+	ni.SetToolTip(a.composeToolTip())
 
 	// 右键弹自绘菜单（不向原生 ContextMenu 添加任何项：
 	// walk 在原生菜单为空时不会弹出，避免两个菜单重叠）
@@ -130,6 +141,35 @@ func (a *trayApp) buildMenuItems() []popMenuItem {
 		popMenuItem{sep: true},
 		popMenuItem{text: "退出", fn: a.quit},
 	)
+}
+
+// composeToolTip 组合托盘悬浮提示：版本 + 连接状态 + 未读总数。
+func (a *trayApp) composeToolTip() string {
+	t := "万脉邮件提醒 " + version.Notifier + " · " + a.statusText
+	if a.unreadTotal > 0 {
+		t += fmt.Sprintf(" · %d 封未读", a.unreadTotal)
+	}
+	return t
+}
+
+// updateUnreadIcon 按未读总数切换托盘图标（V 折线白↔橙红）并刷新悬浮提示。
+// 未读数由 refreshUnreadLabel 拉取后在 UI 线程调用本方法。
+func (a *trayApp) updateUnreadIcon() {
+	total := 0
+	for _, s := range a.accounts {
+		total += s.Unread
+	}
+	a.unreadTotal = total
+	want := total > 0
+	if want != a.hasUnread {
+		a.hasUnread = want
+		if want {
+			a.ni.SetIcon(a.iconUnread)
+		} else {
+			a.ni.SetIcon(a.iconNormal)
+		}
+	}
+	a.ni.SetToolTip(a.composeToolTip())
 }
 
 // showMenu 在托盘图标旁弹出自绘菜单。
@@ -184,13 +224,12 @@ func (a *trayApp) restartStream() {
 			a.mw.Synchronize(func() {
 				if connected {
 					a.statusText, a.statusDot = "已连接", statusGreen
-					a.ni.SetToolTip("万脉邮件提醒 " + version.Notifier + " · 已连接")
 					// 连接成功后刷新一次各邮箱未读数
 					a.refreshUnreadLabel()
 				} else {
 					a.statusText, a.statusDot = "未连接", statusRed
-					a.ni.SetToolTip("万脉邮件提醒 " + version.Notifier + " · 未连接")
 				}
+				a.ni.SetToolTip(a.composeToolTip())
 				a.syncMenu()
 			})
 		},
@@ -238,6 +277,7 @@ func (a *trayApp) refreshUnreadLabel() {
 				return
 			}
 			a.accounts = summary
+			a.updateUnreadIcon()
 			a.syncMenu()
 		})
 	}()

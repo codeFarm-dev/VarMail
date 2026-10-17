@@ -137,7 +137,7 @@ func (st *settingsUI) centerAndShow() {
 // create 用 declarative 构建窗口骨架（仅执行一次，须在 UI 线程调用）。
 func (st *settingsUI) create() error {
 	var err error
-	if st.brand, err = walk.NewIconFromImage(renderBrandIcon(64)); err != nil {
+	if st.brand, err = walk.NewIconFromImage(renderBrandIcon(64, [3]float64{255, 255, 255})); err != nil {
 		return err
 	}
 
