@@ -733,9 +733,8 @@ function updateListHeading() {
       : '';
     $('#listTitle').textContent = '搜索：' + v.q + scopeTxt;
   } else {
-    const f = state.folders.find((x) => x.name === v.mailbox);
-    if (f) $('#listTitle').textContent = f.displayName;
-    else $('#listTitle').textContent = v.mailbox.toUpperCase() === 'INBOX' ? '收件箱' : v.mailbox;
+    // 与左侧邮箱列表的文件夹名保持一致（INBOX 显示为收件箱，其余用 displayName）
+    $('#listTitle').textContent = mailboxShortName(v.mailbox);
   }
   // 「全部已读」仅文件夹视图可用
   const ra = $('#readAllBtn');
@@ -2635,7 +2634,7 @@ function pickFolder(title, excludeMB) {
     for (const f of folders) {
       const item = el('button', 'account-menu-item');
       item.innerHTML = `${folderIcon(f.special)}<span class="am-meta">
-        <span class="am-name">${esc(f.displayName)}</span></span>`;
+        <span class="am-name">${esc(mailboxShortName(f.name))}</span></span>`;
       item.addEventListener('click', () => {
         closePopover();
         resolve(f.name);
