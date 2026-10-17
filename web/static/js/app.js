@@ -720,6 +720,11 @@ async function switchView(v) {
 
 function updateListHeading() {
   const v = state.view;
+  // 当前邮箱的备注名（无备注/备注为空白时用邮箱地址），让列表顶部始终能看出属于哪个邮箱
+  const acc = $('#listAcc');
+  const accName = state.current ? ((state.current.remark || '').trim() || state.current.email) : '';
+  acc.textContent = accName;
+  acc.hidden = !accName;
   if (v.type === 'starred') {
     $('#listTitle').textContent = '星标邮件';
   } else if (v.type === 'search') {
@@ -2700,6 +2705,7 @@ async function openContacts() {
   state.contactOpen = null;
   document.body.classList.add('contacts-mode');
   $('#listTitle').textContent = '通讯录';
+  $('#listAcc').hidden = true;
   $('#listCount').textContent = '';
   $('#searchInput').value = '';
   $('#searchInput').placeholder = '搜索联系人';
