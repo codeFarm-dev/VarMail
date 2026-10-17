@@ -1,4 +1,4 @@
-// Package version 集中管理各组件版本号。
+﻿// Package version 集中管理各组件版本号。
 // 服务端与客户端各自独立计数，互不影响。
 //
 // 版本号规则（三段式 x.y.z）：
@@ -12,7 +12,7 @@
 package version
 
 // Server 是服务端（含网页端）版本号。
-const Server = "1.3.7"
+const Server = "1.3.8"
 
 // Notifier 是 Windows 托盘提醒客户端版本号。
 const Notifier = "1.2.7"

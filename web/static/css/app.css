@@ -1509,7 +1509,7 @@ body.select-mode .mail-item { cursor: default; }
   .list-header { flex-wrap: wrap; gap: 8px; padding: 6px 12px; }
   .list-heading { margin-right: auto; }
   .list-tools { flex: 1 1 100%; order: 3; }
-  .search-modal { position: fixed; left: 8px; right: 8px; }
+  .search-modal { position: absolute; left: 8px; right: 8px; } /* fixed+top:100% 会定位到视口外导致移动端搜索面板不可见，改回 absolute 锚在头部下方 */
   #newContactBtn { display: none; }
   body.contacts-mode #newContactBtn { display: inline-flex; }
 
