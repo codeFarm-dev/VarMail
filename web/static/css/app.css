@@ -522,7 +522,7 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
   flex: 1 1 auto; min-width: 0;
   display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
 }
-.list-title-row { display: flex; align-items: baseline; gap: 7px; min-width: 0; max-width: 100%; margin-left: 10px; }
+.list-title-row { display: flex; align-items: baseline; gap: 7px; min-width: 0; max-width: 100%; margin-left: 8px; } /* 右移一个内边距，与上方徽标药丸内的文字对齐 */
 #listTitle {
   font-size: 16px; font-weight: 700; line-height: 1.2;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -532,7 +532,7 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
   flex: none; max-width: 100%;
   font-size: 11px; font-weight: 600; line-height: 1; color: var(--ink-2);
   background: var(--hover-bg); border-radius: 20px;
-  padding: 2px 7px; margin-left: -3px;
+  padding: 2px 8px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .list-count { font-size: 12px; color: var(--faint); flex: none; }
