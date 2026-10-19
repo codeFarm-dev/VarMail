@@ -11,6 +11,9 @@ varmail.log
 data/
 test-data-dir/
 
+# 服务器连接信息（本地私密，禁止提交）
+server.local.txt
+
 # 发布产物与临时诊断目录
 dist/
 Varmail-*.zip
