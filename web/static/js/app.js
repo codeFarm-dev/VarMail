@@ -1505,16 +1505,22 @@ class RecipientField {
 function renderFromPicker() {
   const acc = state.composeAccount;
   const label = acc.remark || acc.email;
-  $('#cFromAvatar').textContent = (label.charAt(0) || '?').toUpperCase();
+  // 发件人头像配色跟随该账号的主题色（与侧边栏账号头像一致）
+  const cFrom = accColor(acc);
+  const fromAvatar = $('#cFromAvatar');
+  fromAvatar.textContent = (label.charAt(0) || '?').toUpperCase();
+  fromAvatar.style.background = cFrom.bg;
+  fromAvatar.style.color = cFrom.fg;
   $('#cFromText').textContent = label;
 
   const dd = $('#cFromDropdown');
   dd.innerHTML = state.accounts.map((a) => {
     const l = a.remark || a.email;
     const ch = (l.charAt(0) || '?').toUpperCase();
+    const c = accColor(a);
     const isActive = a.id === acc.id;
     return '<div class="from-option' + (isActive ? ' active' : '') + '" data-acc="' + a.id + '">' +
-      '<span class="from-avatar">' + esc(ch) + '</span>' +
+      '<span class="from-avatar" style="background:' + c.bg + ';color:' + c.fg + '">' + esc(ch) + '</span>' +
       '<div class="from-option-info">' +
         '<div class="from-option-name">' + esc(l) + '</div>' +
         '<div class="from-option-email">' + esc(a.email) + '</div>' +
