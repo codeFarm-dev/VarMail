@@ -1,13 +1,14 @@
-# VariMail 项目记忆
+# Varmail 项目记忆
 
-> 本文件是 VariMail 项目的持久化项目记忆，随仓库存放。更换 IDE 或账号后，
+> 本文件是 Varmail 项目的持久化项目记忆，随仓库存放。更换 IDE 或账号后，
 > 让 AI 助手"从项目读取项目记忆"，即以本文件为准。
 > **同步要求（用户 2026-10-17 指定）：助手每次更新项目记忆，都必须同步写入本文件，两份保持一致。**
 
 ## 部署（用户明确要求记住，每次要求部署就执行到这里）
 
 - 正式服务器：codefarm.site，SSH 端口 50022，用户 root
-- **服务器密码不写入本文件**：部署需要密码时先向用户询问一次；用户在本轮会话告知后，本次会话内的后续部署直接使用、无需重复询问；任何情况下都不要把密码写入文件或提交到 git
+- **服务器连接信息（含密码）统一存放在项目根目录的 `server.local.txt`（用户 2026-10-19 指定）**：该文件已加入 .gitignore、绝不提交；每次部署/运维都先从这个文件读取服务器信息，不要再向用户询问密码
+- `server.local.txt` 字段：HOST/PORT/USER/PASSWORD，以及 SERVICE=varmail、INSTALL_DIR=/opt/varmail、DATA_DIR=/var/lib/varmail、BIN_PATH、HTTP_PORT=8947
 - 服务器上已有正在运行的万脉邮箱（systemd 服务名 varmail，安装目录 /opt/varmail，数据目录 /var/lib/varmail，端口 8947），含用户正常使用的数据
 - 部署流程（用户指定，必须遵守）：先停止原有服务 → 替换二进制文件 → 再启动服务
 - Windows 本机无 plink，用 Posh-SSH PowerShell 模块做非交互 SSH/SFTP（已装，用户级）
@@ -42,6 +43,7 @@
 - 2026-10-17：列表顶部布局最终定稿：邮箱徽标在上、文件夹名与"xx 封"在下的紧凑两行布局（徽标与文件夹名文字通过 title-row 左移 8px 对齐，即 1.3.3 时的状态）；中间试验过的"文件夹名独占一行""左右两列"方案均被用户否决后回退
 - 2026-10-17：统一设置页间距（Server 1.4.1）：.s-account 改为 flex column + gap:14px 统一区块间距（账号头部/收取历史/备注名昵称/主题色/邮件签名），区块内标签-控件间距统一 8px；.s-syncprog、.s-sig 的散乱 margin 归零交给父级 gap；.s-naming 补上缺失的样式（此前无任何 CSS 规则导致区块贴死）；.s-sig-label 全局 margin-bottom 6px→8px，.s-range/.s-naming 内 label margin 归零避免与 gap 叠加；CSS 缓存参数升为 app.css?v=20261017a
 - 2026-10-17：Windows 托盘客户端新增未读邮件图标变色（Notifier 1.2.8）：预生成常态（白 V 折线）/未读（橙红 #E8563D V 折线）双图标，按 fetchAccounts 未读总数 >0 切换；tooltip 同步显示"N 封未读"；未读刷新沿用现有时点（连接成功/新邮件/30s 轮询）；服务端二进制重新编译以嵌入新 notifier.exe（Server 保持 1.4.1）
+- 2026-10-19：写信窗口"发件人"头像配色改为跟随该账号主题色（Server 1.4.2）：renderFromPicker 里触发按钮头像与下拉各账号头像均由内联样式取 accColor(a) 的 bg/fg，取代原先固定 var(--brand)+白字；与侧边栏账号头像配色统一；index.html 的 app.js 缓存参数升为 v=20261019a
 
 ## 注意事项
 
