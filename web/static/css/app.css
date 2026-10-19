@@ -1031,6 +1031,11 @@ body.select-mode .mi-check { display: flex; }
   color: var(--ink);
 }
 .editor-shell .ck-editor__editable .c-signature { color: var(--muted); }
+/* CKEditor 默认给表格容器 figure.table 设了 margin:auto（窄表格被自动居中且无法靠左），改为贴左 */
+.editor-shell .ck-content .table:not(.layout-table) {
+  margin-left: 0;
+  margin-right: auto;
+}
 .editor-shell .ck-editor__editable blockquote {
   border-left: 3px solid var(--border-strong);
   padding-left: 12px;

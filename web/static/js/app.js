@@ -2077,6 +2077,21 @@ function fixPastedTables(html) {
     });
     if (add.length) el.setAttribute('style', style.replace(/;?\s*$/, ';') + add.join(';'));
   });
+  // 去掉 CKEditor 的 <figure class="table"> 外壳：邮件客户端里 figure 有默认 margin:1em 40px，
+  // 会让表格相对正文缩进、上下多出留白（编辑器里只有 .ck-content 样式兜底，邮件里没有）
+  doc.querySelectorAll('figure.table').forEach((fig) => {
+    const tbl = fig.querySelector('table');
+    if (!tbl) { fig.remove(); return; }
+    fig.replaceWith(tbl);
+  });
+  // 表格显式写 border-collapse:collapse（编辑器靠 .ck-content 样式合并边框，邮件里没有这条规则，
+  // 浏览器默认 separate 会让相邻单元格的边框叠在一起显得更粗）
+  doc.querySelectorAll('table').forEach((tbl) => {
+    const style = tbl.getAttribute('style') || '';
+    if (/border-collapse/i.test(style)) return;
+    const add = 'border-collapse:collapse;border-spacing:0';
+    tbl.setAttribute('style', style ? style.replace(/;?\s*$/, ';') + add : add);
+  });
   return doc.body.innerHTML;
 }
 
