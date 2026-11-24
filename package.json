@@ -1,0 +1,12 @@
+{
+  "name": "varimail",
+  "version": "1.0.0",
+  "description": "Varmail（万脉邮箱）是一个纯 Web 的邮件客户端，采用 Go 单二进制 + 内嵌网页前端 + SQLite 的极简架构，通过标准 IMAP/SMTP 直连邮箱服务商，无需依赖任何第三方邮件网关。一个可执行文件即可拥有完整的收信、发信、联系人与新邮件提醒体验。",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC"
+}
