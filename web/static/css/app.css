@@ -488,6 +488,20 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
   font-size: 11px; color: var(--faint);
 }
 
+/* 侧边栏版本号旁的问题反馈入口：小而不显眼，悬浮提示「反馈问题」 */
+.feedback-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px; margin-left: 5px;
+  padding: 0; border: 0; border-radius: 4px;
+  background: none; color: var(--faint); cursor: pointer;
+  vertical-align: -3px;
+}
+.feedback-btn:hover { color: var(--ink-2); background: var(--hover-bg); }
+
+/* 侧边栏邮箱拖拽排序：拖动中半透明，目标块顶部显示插入指示线 */
+.acc-head.is-dragging { opacity: 0.4; }
+.acc-block.drag-before { box-shadow: inset 0 2px 0 0 var(--brand); }
+
 /* ---------- 邮件列表 ---------- */
 
 .mail-list {
@@ -499,16 +513,41 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
 
 .list-header {
   display: flex; align-items: center; gap: 10px;
-  padding: 14px 16px 10px;
+  padding: 5px 16px;
   flex: none; position: relative;
 }
 .back-btn { display: none; color: var(--ink-2); padding: 2px; }
-.list-heading { flex: none; display: flex; align-items: baseline; gap: 7px; min-width: 0; }
-.list-heading > span:first-child {
-  font-size: 16px; font-weight: 700;
+/* 邮箱徽标在上、文件夹名在下的紧凑两行布局；标题区可收缩，避免把右侧按钮顶出界 */
+.list-heading {
+  flex: 1 1 auto; min-width: 0;
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+}
+.list-title-row { display: flex; align-items: baseline; gap: 7px; min-width: 0; max-width: 100%; margin-left: 8px; } /* 右移一个内边距，与上方徽标药丸内的文字对齐 */
+#listTitle {
+  font-size: 16px; font-weight: 700; line-height: 1.2;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.list-count { font-size: 12px; color: var(--faint); }
+/* 列表顶部的当前邮箱备注名徽标：手机端侧边栏不可见时也能看出在看哪个邮箱 */
+.list-acc {
+  flex: none; max-width: 100%;
+  font-size: 11px; font-weight: 600; line-height: 1; color: var(--ink-2);
+  background: var(--hover-bg); border-radius: 20px;
+  padding: 2px 8px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.list-count { font-size: 12px; color: var(--faint); flex: none; }
+
+/* 主题色选择器：自动 + 7 个预设色点，点击即保存 */
+.color-pick { display: flex; gap: 8px; flex-wrap: wrap; }
+.color-dot {
+  width: 28px; height: 28px; border-radius: 50%; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 12px; font-weight: 700; cursor: pointer;
+  border: 1px solid rgba(31, 42, 54, 0.14); background: var(--hover-bg); color: var(--ink-2);
+}
+.color-dot:hover { transform: scale(1.08); }
+.color-dot.is-active { box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--brand); }
+.color-dot.is-auto { background: repeating-linear-gradient(45deg, var(--hover-bg), var(--hover-bg) 4px, var(--surface) 4px, var(--surface) 8px); }
 
 .list-tools { margin-left: auto; display: flex; align-items: center; gap: 8px; min-width: 0; }
 /* 搜索弹出面板 */
@@ -571,6 +610,7 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
 .scope-tag.is-on:hover { color: #fff; }
 /* 设置：收取历史邮件 */
 .s-range { display: flex; flex-direction: column; gap: 8px; }
+.s-range .s-sig-label { margin-bottom: 0; }
 .s-range-row { display: flex; gap: 10px; align-items: center; }
 .s-range-sel {
   flex: 1; min-width: 0; height: 34px; padding: 0 10px;
@@ -991,6 +1031,11 @@ body.select-mode .mi-check { display: flex; }
   color: var(--ink);
 }
 .editor-shell .ck-editor__editable .c-signature { color: var(--muted); }
+/* CKEditor 默认给表格容器 figure.table 设了 margin:auto（窄表格被自动居中且无法靠左），改为贴左 */
+.editor-shell .ck-content .table:not(.layout-table) {
+  margin-left: 0;
+  margin-right: auto;
+}
 .editor-shell .ck-editor__editable blockquote {
   border-left: 3px solid var(--border-strong);
   padding-left: 12px;
@@ -1064,6 +1109,7 @@ body.select-mode .mi-check { display: flex; }
 
 .s-account {
   display: flex; flex-direction: column;
+  gap: 14px;              /* 账号面板内各区块的统一垂直间距 */
   padding: 12px;
   border-radius: 10px;
 }
@@ -1082,7 +1128,7 @@ body.select-mode .mi-check { display: flex; }
 
 /* 后台首收邮件进度条 */
 .s-syncprog {
-  margin: 12px 0 2px;
+  margin: 0;
   padding: 11px 13px;
   background: var(--brand-tint);
   border: 1px solid var(--brand-tint-2);
@@ -1134,8 +1180,8 @@ body.select-mode .mi-check { display: flex; }
 .s-datadir-actions .mini-btn { padding: 7px 16px; }
 .s-datadir-hint { font-size: 11.5px; color: var(--faint); margin-top: 9px; line-height: 1.6; }
 
-.s-sig { margin: 11px 0 2px; padding: 10px 12px; background: var(--list-bg); border-radius: 8px; }
-.s-sig-label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+.s-sig { margin: 0; padding: 10px 12px; background: var(--list-bg); border-radius: 8px; }
+.s-sig-label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 8px; }
 .s-sig-input {
   width: 100%; box-sizing: border-box; resize: vertical;
   border: 1px solid var(--border); border-radius: 7px;
@@ -1144,6 +1190,32 @@ body.select-mode .mi-check { display: flex; }
 }
 .s-sig-input:focus { border-color: var(--brand); }
 .s-sig-actions { margin-top: 7px; display: flex; justify-content: flex-end; }
+
+/* 备注名/昵称与主题色区块：区块间距交给 .s-account 的 gap，标签-控件统一 8px */
+.s-naming { display: flex; flex-direction: column; gap: 8px; }
+.s-naming .s-sig-label { margin-bottom: 0; }
+.s-naming .s-sig-actions { margin-top: 0; }
+
+/* 手机微信提醒（PushPlus / Server酱 / WxPusher） */
+.s-push .s-sig-input { margin-bottom: 4px; }
+.s-push-check {
+  display: flex; align-items: center; gap: 7px;
+  font-size: 12.5px; color: var(--ink-2);
+  margin: 12px 0 4px; cursor: pointer;
+}
+.s-push-check input { accent-color: var(--brand); cursor: pointer; }
+.s-push-link {
+  display: block; font-size: 12px; color: var(--brand-active);
+  margin: 4px 0 10px; word-break: break-all; line-height: 1.5;
+}
+.s-push-hint { font-size: 11.5px; color: var(--faint); margin: 3px 0 10px; line-height: 1.6; }
+.s-push-quiet { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0 4px; }
+.s-push-quiet .s-sig-label { width: 100%; margin-bottom: 2px; }
+.s-push-quiet input[type="time"] { width: 108px; resize: none; }
+.s-push-quiet span { font-size: 12.5px; color: var(--muted); }
+.s-push-quiet .s-push-hint { width: 100%; margin-bottom: 0; }
+.s-push-actions { display: flex; gap: 10px; margin-top: 14px; }
+.s-push-actions .mini-btn { padding: 7px 16px; }
 
 /* 写信正文中的签名 */
 .c-signature {
@@ -1458,10 +1530,10 @@ body.select-mode .mail-item { cursor: default; }
   body.reading-active .reading { display: flex; grid-column: 1; }
 
   /* 列表头部紧凑：搜索可换行独占一行 */
-  .list-header { flex-wrap: wrap; gap: 8px; padding: 10px 12px; }
+  .list-header { flex-wrap: wrap; gap: 8px; padding: 6px 12px; }
   .list-heading { margin-right: auto; }
   .list-tools { flex: 1 1 100%; order: 3; }
-  .search-modal { position: fixed; left: 8px; right: 8px; }
+  .search-modal { position: absolute; left: 8px; right: 8px; } /* fixed+top:100% 会定位到视口外导致移动端搜索面板不可见，改回 absolute 锚在头部下方 */
   #newContactBtn { display: none; }
   body.contacts-mode #newContactBtn { display: inline-flex; }
 

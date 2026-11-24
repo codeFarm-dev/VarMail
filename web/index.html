@@ -7,7 +7,7 @@
   <link rel="icon" type="image/x-icon" href="/static/img/favicon.ico?v=20261013i" />
   <link rel="apple-touch-icon" href="/static/img/icon-256.png?v=20261013i" />
   <link rel="stylesheet" href="/static/vendor/ckeditor5/ckeditor5.css?v=48.5.2-gpl1" />
-  <link rel="stylesheet" href="/static/css/app.css?v=20261013l" />
+  <link rel="stylesheet" href="/static/css/app.css?v=20261019b" />
   <script>
     // 主题预应用：在首帧渲染前设置 data-theme，避免暗色模式闪白
     try {
@@ -135,6 +135,11 @@
       </label>
       <div id="presetHint" class="preset-hint is-hidden"></div>
 
+      <div class="field">
+        <span class="field-label">主题色<span class="field-hint">（左侧头像与列表徽标的颜色，默认按名称自动配色）</span></span>
+        <div class="color-pick" id="fColorPick"></div>
+      </div>
+
       <label class="field">
         <span class="field-label">收取历史邮件<span class="field-hint">（首次从服务器收取的时间范围）</span></span>
         <select id="fRange">
@@ -253,7 +258,7 @@
         <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
         下载客户端
       </a>
-      <div class="foot-ver">服务端 v<span id="serverVer">—</span></div>
+      <div class="foot-ver">服务端 v<span id="serverVer">—</span><button type="button" id="feedbackBtn" class="feedback-btn" title="反馈问题" aria-label="反馈问题"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></button></div>
     </div>
   </aside>
 
@@ -267,8 +272,11 @@
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
       </button>
       <div class="list-heading">
-        <span id="listTitle">收件箱</span>
-        <span class="list-count" id="listCount"></span>
+        <span class="list-acc" id="listAcc" hidden></span>
+        <div class="list-title-row">
+          <span id="listTitle">收件箱</span>
+          <span class="list-count" id="listCount"></span>
+        </div>
       </div>
       <div class="list-tools">
         <button class="icon-btn" id="searchBtn" title="搜索邮件">
@@ -439,6 +447,6 @@
 <div id="toast" class="toast is-hidden"></div>
 
 <script src="/static/vendor/ckeditor5/ckeditor5.umd.js?v=48.5.2-gpl1"></script>
-<script src="/static/js/app.js?v=20261013m"></script>
+<script src="/static/js/app.js?v=20261019b"></script>
 </body>
 </html>

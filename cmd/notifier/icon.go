@@ -27,12 +27,20 @@ var (
 	grad1 = [3]float64{0x0B, 0x84, 0x72} // 右下
 )
 
+// 未读态 V 折线颜色：橙红（与菜单状态点同色系但更亮，保证 16×16 小尺寸可辨）
+var unreadLineRGB = [3]float64{0xE8, 0x56, 0x3D}
+
 func makeTrayIcon() (*walk.Icon, error) {
-	return walk.NewIconFromImage(renderBrandIcon(iconSize))
+	return walk.NewIconFromImage(renderBrandIcon(iconSize, [3]float64{255, 255, 255}))
 }
 
-// renderBrandIcon 用有符号距离场抗锯齿绘制品牌图标。
-func renderBrandIcon(size int) *image.RGBA {
+// makeUnreadTrayIcon 生成有未读邮件时的托盘图标：品牌几何不变，V 折线换为橙红色。
+func makeUnreadTrayIcon() (*walk.Icon, error) {
+	return walk.NewIconFromImage(renderBrandIcon(iconSize, unreadLineRGB))
+}
+
+// renderBrandIcon 用有符号距离场抗锯齿绘制品牌图标，line 为 V 折线颜色。
+func renderBrandIcon(size int, line [3]float64) *image.RGBA {
 	img := image.NewRGBA(image.Rect(0, 0, size, size))
 	s := float64(size) / viewBox
 	half := strokeW / 2
@@ -69,10 +77,10 @@ func renderBrandIcon(size int) *image.RGBA {
 				bb += (255 - bb) * hl
 			}
 
-			// 白色 V 折线叠加
-			r := br + (255-br)*aLine
-			g := bg + (255-bg)*aLine
-			b := bb + (255-bb)*aLine
+			// V 折线按指定颜色叠加（正常白 / 未读橙红）
+			r := br + (line[0]-br)*aLine
+			g := bg + (line[1]-bg)*aLine
+			b := bb + (line[2]-bb)*aLine
 			img.SetRGBA(x, y, color.RGBA{
 				R: uint8(r + 0.5), G: uint8(g + 0.5), B: uint8(b + 0.5),
 				A: uint8(aRect*255 + 0.5),

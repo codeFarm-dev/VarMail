@@ -130,6 +130,7 @@ async function request(method, url, body) {
 const api = {
   get: (u) => request('GET', u),
   post: (u, b) => request('POST', u, b),
+  put: (u, b) => request('PUT', u, b),
   del: (u) => request('DELETE', u),
 };
 
@@ -183,6 +184,36 @@ function avatarHTML(s, sizeCls) {
   const ch = (s || '?').trim().charAt(0).toUpperCase() || '?';
   const c = colorOf(s || '?');
   return `<span class="avatar ${sizeCls || ''}" style="background:${c.bg};color:${c.fg}">${esc(ch)}</span>`;
+}
+
+/* 账号主题色：7 个预设（序号 0-6），-1 表示未选择＝按名称哈希自动配色 */
+const ACC_COLOR_PRESETS = [0, 35, 80, 140, 200, 260, 330].map((h) => ({
+  bg: `hsl(${h} 52% 91%)`, fg: `hsl(${h} 48% 31%)`,
+}));
+
+// accColor 返回账号应使用的配色：选了主题色用预设，否则沿用名称哈希。
+function accColor(a) {
+  if (a && a.color >= 0 && a.color < ACC_COLOR_PRESETS.length) return ACC_COLOR_PRESETS[a.color];
+  return colorOf(((a && (a.remark || a.email)) || '?') || '?');
+}
+
+// accAvatarHTML 渲染账号头像圆标（与 colorOf 版本同结构，但颜色走账号主题色）。
+function accAvatarHTML(a, sizeCls) {
+  const s = (a.remark || a.email || '?');
+  const ch = s.trim().charAt(0).toUpperCase() || '?';
+  const c = accColor(a);
+  return `<span class="avatar ${sizeCls || ''}" style="background:${c.bg};color:${c.fg}">${esc(ch)}</span>`;
+}
+
+// colorPickerHTML 渲染主题色选择器（自动 + 7 个预设色点）。
+// current 为当前序号（-1 = 自动）；accId 用于设置页区分账号，添加表单传 null；ch 为色点内显示的首字。
+function colorPickerHTML(current, accId, ch) {
+  const accIdAttr = accId != null ? ` data-acc-id="${accId}"` : '';
+  const letter = esc(((ch || '邮') + '').trim().charAt(0).toUpperCase() || '邮');
+  const dots = ACC_COLOR_PRESETS.map((p, i) =>
+    `<button type="button" class="color-dot${i === current ? ' is-active' : ''}" data-color-idx="${i}"${accIdAttr}
+      style="background:${p.bg};color:${p.fg}">${letter}</button>`).join('');
+  return `<button type="button" class="color-dot is-auto${current === -1 ? ' is-active' : ''}" data-color-idx="-1"${accIdAttr} title="按名称自动配色">自</button>${dots}`;
 }
 
 function addrName(m) {
@@ -351,6 +382,8 @@ function resetAddForm() {
   $('#presetHint').classList.add('is-hidden');
   $('#advancedBox').classList.add('is-hidden');
   $('#addError').classList.add('is-hidden');
+  state.newAccColor = -1;
+  $('#fColorPick').innerHTML = colorPickerHTML(-1, null, '邮');
   setAddLoading(false);
 }
 
@@ -431,6 +464,7 @@ async function startOutlookOAuth() {
           sessionId, email, displayName,
           remark: $('#fRemark').value.trim(),
           range: $('#fRange').value,
+          color: String(state.newAccColor ?? -1),
         });
         const acc = await api.get('/api/oauth/status?' + q);
         if (acc && acc.id) {
@@ -488,6 +522,7 @@ async function submitAddAccount(ev) {
     smtpHost: $('#fSmtpHost').value.trim(),
     smtpPort: parseInt($('#fSmtpPort').value, 10) || 0,
     smtpSecurity: $('#fSmtpSec').value,
+    color: state.newAccColor ?? -1,
   };
 
   // Outlook 走 OAuth2，不走密码提交
@@ -592,8 +627,8 @@ function renderFolders() {
     // 账号头（点击折叠/展开）
     const totalUnread = folders.reduce((n, f) => n + (f.unread || 0), 0);
     block.innerHTML =
-      `<button class="acc-head" data-acc-head="${a.id}" type="button">
-        ${avatarHTML(a.remark || a.email, 'av-sm')}
+      `<button class="acc-head" data-acc-head="${a.id}" draggable="true" type="button">
+        ${accAvatarHTML(a, 'av-sm')}
         <span class="acc-head-meta">
           <span class="acc-head-name">${esc(a.remark || a.email)}</span>
           ${a.remark ? `<span class="acc-head-mail">${esc(a.email)}</span>` : ''}
@@ -643,6 +678,62 @@ function specialOfFolderName(name) {
   return f ? f.special : '';
 }
 
+/* ---------------- 侧边栏邮箱拖拽排序 ---------------- */
+
+// reorderAccounts 把 dragId 的账号移动到 targetId 账号之前，重渲染并持久化。
+function reorderAccounts(dragId, targetId) {
+  const list = state.accounts.slice();
+  const from = list.findIndex((a) => a.id === dragId);
+  const to = list.findIndex((a) => a.id === targetId);
+  if (from < 0 || to < 0 || from === to) return;
+  const [moved] = list.splice(from, 1);
+  list.splice(to, 0, moved);
+  state.accounts = list;
+  renderFolders();
+  api.put('/api/accounts/order', { ids: list.map((a) => a.id) })
+    .catch((e) => toast('排序保存失败：' + e.message, 'error'));
+}
+
+// bindAccDrag 给侧边栏挂载邮箱拖拽排序的事件委托（HTML5 原生拖拽，仅桌面端）。
+function bindAccDrag() {
+  const nav = $('#folderNav');
+  if (!nav) return;
+  let dragAccId = null;
+
+  nav.addEventListener('dragstart', (e) => {
+    const head = e.target.closest && e.target.closest('.acc-head');
+    if (!head) return;
+    dragAccId = Number(head.dataset.accHead);
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', String(dragAccId));
+    head.classList.add('is-dragging');
+  });
+  nav.addEventListener('dragend', () => {
+    dragAccId = null;
+    nav.querySelectorAll('.is-dragging').forEach((h) => h.classList.remove('is-dragging'));
+    nav.querySelectorAll('.drag-before').forEach((b) => b.classList.remove('drag-before'));
+  });
+  nav.addEventListener('dragover', (e) => {
+    if (dragAccId == null) return;
+    const block = e.target.closest('.acc-block');
+    if (!block) return;
+    const head = block.querySelector('.acc-head');
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    nav.querySelectorAll('.drag-before').forEach((b) => b.classList.remove('drag-before'));
+    if (Number(head && head.dataset.accHead) !== dragAccId) block.classList.add('drag-before');
+  });
+  nav.addEventListener('drop', (e) => {
+    if (dragAccId == null) return;
+    const block = e.target.closest('.acc-block');
+    if (!block) return;
+    e.preventDefault();
+    const head = block.querySelector('.acc-head');
+    const targetId = Number(head && head.dataset.accHead);
+    if (targetId && targetId !== dragAccId) reorderAccounts(dragAccId, targetId);
+  });
+}
+
 /* =====================================================================
    邮件列表
    ===================================================================== */
@@ -663,6 +754,17 @@ async function switchView(v) {
 
 function updateListHeading() {
   const v = state.view;
+  // 当前邮箱的备注名（无备注/备注为空白时用邮箱地址），让列表顶部始终能看出属于哪个邮箱
+  const acc = $('#listAcc');
+  const accName = state.current ? ((state.current.remark || '').trim() || state.current.email) : '';
+  acc.textContent = accName;
+  acc.hidden = !accName;
+  // 徽标底色与文字色取侧边栏账号头像的同一套配色（主题色或名称哈希）
+  if (state.current) {
+    const c = accColor(state.current);
+    acc.style.background = c.bg;
+    acc.style.color = c.fg;
+  }
   if (v.type === 'starred') {
     $('#listTitle').textContent = '星标邮件';
   } else if (v.type === 'search') {
@@ -671,9 +773,8 @@ function updateListHeading() {
       : '';
     $('#listTitle').textContent = '搜索：' + v.q + scopeTxt;
   } else {
-    const f = state.folders.find((x) => x.name === v.mailbox);
-    if (f) $('#listTitle').textContent = f.displayName;
-    else $('#listTitle').textContent = v.mailbox.toUpperCase() === 'INBOX' ? '收件箱' : v.mailbox;
+    // 与左侧邮箱列表的文件夹名保持一致（INBOX 显示为收件箱，其余用 displayName）
+    $('#listTitle').textContent = mailboxShortName(v.mailbox);
   }
   // 「全部已读」仅文件夹视图可用
   const ra = $('#readAllBtn');
@@ -1404,16 +1505,22 @@ class RecipientField {
 function renderFromPicker() {
   const acc = state.composeAccount;
   const label = acc.remark || acc.email;
-  $('#cFromAvatar').textContent = (label.charAt(0) || '?').toUpperCase();
+  // 发件人头像配色跟随该账号的主题色（与侧边栏账号头像一致）
+  const cFrom = accColor(acc);
+  const fromAvatar = $('#cFromAvatar');
+  fromAvatar.textContent = (label.charAt(0) || '?').toUpperCase();
+  fromAvatar.style.background = cFrom.bg;
+  fromAvatar.style.color = cFrom.fg;
   $('#cFromText').textContent = label;
 
   const dd = $('#cFromDropdown');
   dd.innerHTML = state.accounts.map((a) => {
     const l = a.remark || a.email;
     const ch = (l.charAt(0) || '?').toUpperCase();
+    const c = accColor(a);
     const isActive = a.id === acc.id;
     return '<div class="from-option' + (isActive ? ' active' : '') + '" data-acc="' + a.id + '">' +
-      '<span class="from-avatar">' + esc(ch) + '</span>' +
+      '<span class="from-avatar" style="background:' + c.bg + ';color:' + c.fg + '">' + esc(ch) + '</span>' +
       '<div class="from-option-info">' +
         '<div class="from-option-name">' + esc(l) + '</div>' +
         '<div class="from-option-email">' + esc(a.email) + '</div>' +
@@ -1762,6 +1869,29 @@ async function openCompose(mode, m) {
   }, 60);
 }
 
+// openFeedbackCompose 打开问题反馈的写信窗口：收件人与主题固定，
+// 发件账号固定为当前账号列表的第一个邮箱。
+async function openFeedbackCompose() {
+  if (!state.accounts || !state.accounts.length) {
+    toast('请先添加邮箱账号后再反馈问题', 'error');
+    return;
+  }
+  await openCompose('new');
+  state.composeAccount = state.accounts[0];
+  renderFromPicker();
+  rfTo.clear();
+  rfTo.add('', 'code_farm@outlook.com');
+  $('#cSubject').value = '万脉邮箱问题反馈';
+  // 正文重置为第一个账号的签名（openCompose 已按原先选中账号填过一次）
+  try {
+    const ed = await ensureComposeEditor();
+    const sig = state.composeAccount.signature && state.composeAccount.signature.trim()
+      ? '<br><br>' + signatureHTML(state.composeAccount.signature)
+      : '';
+    ed.setData(sig);
+  } catch (_) { /* 编辑器已就绪，忽略 */ }
+}
+
 // signatureHTML 把纯文本签名转成正文 HTML（多行保留换行）。
 function signatureHTML(sig) {
   sig = (sig || '').trim();
@@ -1947,6 +2077,21 @@ function fixPastedTables(html) {
     });
     if (add.length) el.setAttribute('style', style.replace(/;?\s*$/, ';') + add.join(';'));
   });
+  // 去掉 CKEditor 的 <figure class="table"> 外壳：邮件客户端里 figure 有默认 margin:1em 40px，
+  // 会让表格相对正文缩进、上下多出留白（编辑器里只有 .ck-content 样式兜底，邮件里没有）
+  doc.querySelectorAll('figure.table').forEach((fig) => {
+    const tbl = fig.querySelector('table');
+    if (!tbl) { fig.remove(); return; }
+    fig.replaceWith(tbl);
+  });
+  // 表格显式写 border-collapse:collapse（编辑器靠 .ck-content 样式合并边框，邮件里没有这条规则，
+  // 浏览器默认 separate 会让相邻单元格的边框叠在一起显得更粗）
+  doc.querySelectorAll('table').forEach((tbl) => {
+    const style = tbl.getAttribute('style') || '';
+    if (/border-collapse/i.test(style)) return;
+    const add = 'border-collapse:collapse;border-spacing:0';
+    tbl.setAttribute('style', style ? style.replace(/;?\s*$/, ';') + add : add);
+  });
   return doc.body.innerHTML;
 }
 
@@ -2044,7 +2189,7 @@ function renderSettings() {
   if (state.settingsSel === undefined) {
     state.settingsSel = state.current ? state.current.id : 'general';
   }
-  const selValid = state.settingsSel === 'general' ||
+  const selValid = state.settingsSel === 'general' || state.settingsSel === 'push' ||
     state.accounts.some((a) => a.id === state.settingsSel);
   if (!selValid) {
     state.settingsSel = state.accounts.length ? state.accounts[0].id : 'general';
@@ -2058,7 +2203,7 @@ function renderSettings() {
     const item = el('button', 's-nav-item' + (a.id === state.settingsSel ? ' is-active' : ''));
     item.type = 'button';
     item.innerHTML =
-      avatarHTML(a.remark || a.email, 'av-sm') +
+      accAvatarHTML(a, 'av-sm') +
       `<span class="s-nav-meta">
          <span class="s-nav-name">${esc(a.remark || a.email)}</span>
          ${a.remark ? `<span class="s-nav-mail">${esc(a.email)}</span>` : ''}
@@ -2066,6 +2211,15 @@ function renderSettings() {
     item.addEventListener('click', () => { state.settingsSel = a.id; renderSettings(); });
     nav.appendChild(item);
   }
+  const pushNav = el('button', 's-nav-item' + (state.settingsSel === 'push' ? ' is-active' : ''));
+  pushNav.type = 'button';
+  pushNav.innerHTML =
+    '<span class="s-nav-ico">🔔︎</span>' +
+    '<span class="s-nav-meta"><span class="s-nav-name">手机提醒</span>' +
+    '<span class="s-nav-mail">微信新邮件推送</span></span>';
+  pushNav.addEventListener('click', () => { state.settingsSel = 'push'; renderSettings(); });
+  nav.appendChild(pushNav);
+
   const gen = el('button', 's-nav-item' + (state.settingsSel === 'general' ? ' is-active' : ''));
   gen.type = 'button';
   gen.innerHTML =
@@ -2080,6 +2234,8 @@ function renderSettings() {
   const panel = el('div', 's-panel');
   if (state.settingsSel === 'general') {
     renderGeneralSettings(panel);
+  } else if (state.settingsSel === 'push') {
+    renderPushSettings(panel);
   } else {
     const a = state.accounts.find((x) => x.id === state.settingsSel);
     if (a) {
@@ -2096,7 +2252,7 @@ function renderAccountSettings(panel, a) {
   const row = el('div', 's-account');
   row.innerHTML =
     '<div class="s-account-head">' +
-    avatarHTML(a.remark || a.email, 'av-sm') +
+    accAvatarHTML(a, 'av-sm') +
     `<div class="s-account-meta">
        <div class="s-account-name">${esc(a.remark || a.email)}</div>
        ${a.remark ? `<div class="s-account-mail">${esc(a.email)}</div>` : ''}
@@ -2132,6 +2288,10 @@ function renderAccountSettings(panel, a) {
        <label class="s-sig-label" for="dnInput-${a.id}">发件人昵称（发邮件时收件人看到的发件人名称）</label>
        <input type="text" id="dnInput-${a.id}" class="s-sig-input" maxlength="100" placeholder="如：张三" value="${esc(a.displayName || '')}">
        <div class="s-sig-actions"><button type="button" class="mini-btn" data-naming-save="${a.id}">保存名称</button></div>
+     </div>
+     <div class="s-naming">
+       <span class="s-sig-label">主题色（左侧头像与列表徽标的颜色，点击即保存生效）</span>
+       <div class="color-pick" data-color-pick="${a.id}">${colorPickerHTML(a.color ?? -1, a.id, a.remark || a.email)}</div>
      </div>
      <div class="s-sig">
        <label class="s-sig-label" for="sigInput-${a.id}">邮件签名（写邮件、回复、转发时自动插入正文）</label>
@@ -2292,6 +2452,168 @@ async function applyDataDirFlow(btn) {
   setTimeout(() => location.reload(), 3000);
 }
 
+/* =====================================================================
+   设置（手机微信提醒）
+   ===================================================================== */
+
+// 三个推送渠道的界面文案与获取入口
+const PUSH_META = {
+  pushplus: {
+    name: 'PushPlus（推送加）',
+    tokenLabel: 'PushPlus Token',
+    tokenPh: '粘贴 pushplus.plus 个人页的 Token',
+    link: 'https://www.pushplus.plus/',
+    linkText: '打开 PushPlus 官网获取 Token（微信扫码登录 → 一对一推送）',
+    needTarget: false,
+  },
+  serverchan: {
+    name: 'Server酱',
+    tokenLabel: 'SendKey',
+    tokenPh: 'SCT 或 sctp 开头的 SendKey',
+    link: 'https://sct.ftqq.com/',
+    linkText: '打开 Server酱官网获取 SendKey（微信扫码登录 → SendKey 页）',
+    needTarget: false,
+  },
+  wxpusher: {
+    name: 'WxPusher',
+    tokenLabel: 'AppToken',
+    tokenPh: 'AT_ 开头的应用 AppToken',
+    link: 'https://wxpusher.zjiebox.com/',
+    linkText: '打开 WxPusher 后台：创建应用获取 AppToken，并在「功能 → 微信小程序/关注公众号」后获取 UID',
+    needTarget: true,
+  },
+};
+
+function renderPushSettings(panel) {
+  const sec = el('div', 's-section s-push');
+  sec.innerHTML =
+    '<div class="s-section-title">手机微信提醒</div>' +
+    '<div class="s-datadir-current">新邮件除了在 Windows 托盘弹提醒，还可以通过 PushPlus / Server酱 / WxPusher ' +
+    '转发到你的微信。手机上<b>无需安装任何 App</b>，只需微信关注对应公众号即可接收。<br>' +
+    '同一轮同步收到多封邮件时会合并为一条通知（约 30 秒聚合窗口）。</div>' +
+
+    '<label class="s-push-check"><input type="checkbox" id="pushEnabled"> 启用手机微信提醒</label>' +
+
+    '<label class="s-sig-label" for="pushChannel" style="margin-top:12px">推送渠道</label>' +
+    '<select id="pushChannel" class="s-sig-input">' +
+    '<option value="pushplus">PushPlus（推送加）</option>' +
+    '<option value="serverchan">Server酱</option>' +
+    '<option value="wxpusher">WxPusher</option>' +
+    '</select>' +
+
+    '<a class="s-push-link" id="pushLink" target="_blank" rel="noopener"></a>' +
+
+    '<label class="s-sig-label" for="pushToken" id="pushTokenLabel">凭证</label>' +
+    '<input type="password" id="pushToken" class="s-sig-input" autocomplete="off" placeholder="">' +
+    '<div class="s-push-hint" id="pushTokenHint"></div>' +
+
+    '<div id="pushTargetBox">' +
+    '<label class="s-sig-label" for="pushTarget">接收人 UID（UID_ 开头，多个用逗号分隔）</label>' +
+    '<input type="text" id="pushTarget" class="s-sig-input" placeholder="UID_xxxxxxxxxxxx" autocomplete="off">' +
+    '</div>' +
+
+    '<label class="s-push-check"><input type="checkbox" id="pushDetail"> 通知内容显示发件人与主题</label>' +
+    '<div class="s-push-hint">关闭后通知只提示「收到一封新邮件」，不向第三方渠道暴露邮件发件人与主题。</div>' +
+
+    '<div class="s-push-quiet">' +
+    '<label class="s-sig-label">免打扰时段（可选）</label>' +
+    '<input type="time" id="pushQStart" class="s-sig-input"> <span>至</span> <input type="time" id="pushQEnd" class="s-sig-input">' +
+    '<div class="s-push-hint">该时段内收到的邮件不推送；开始时间晚于结束时间表示跨夜（如 22:00 至 08:00）。</div>' +
+    '</div>' +
+
+    '<div class="s-push-actions">' +
+    '<button type="button" class="mini-btn" id="pushSave">保存</button>' +
+    '<button type="button" class="mini-btn" id="pushTest">发送测试通知</button>' +
+    '</div>';
+  panel.appendChild(sec);
+
+  // 渠道切换：更新凭证标签、链接与 UID 输入框显隐
+  const chSel = sec.querySelector('#pushChannel');
+  const refreshChannel = () => {
+    const meta = PUSH_META[chSel.value] || PUSH_META.pushplus;
+    sec.querySelector('#pushTokenLabel').textContent = meta.tokenLabel;
+    sec.querySelector('#pushToken').placeholder = meta.tokenPh;
+    const link = sec.querySelector('#pushLink');
+    link.href = meta.link;
+    link.textContent = meta.linkText;
+    sec.querySelector('#pushTargetBox').style.display = meta.needTarget ? '' : 'none';
+  };
+  chSel.addEventListener('change', refreshChannel);
+  refreshChannel();
+
+  sec.querySelector('#pushSave').addEventListener('click', () => savePushFlow(sec));
+  sec.querySelector('#pushTest').addEventListener('click', () => testPushFlow(sec));
+
+  // 拉取已保存配置（token 不回显，只提示是否已设置）
+  (async () => {
+    let cfg;
+    try {
+      cfg = await api.get('/api/push/config');
+    } catch (e) { return; }
+    sec.querySelector('#pushEnabled').checked = !!cfg.enabled;
+    chSel.value = PUSH_META[cfg.channel] ? cfg.channel : 'pushplus';
+    refreshChannel();
+    sec.querySelector('#pushTarget').value = cfg.target || '';
+    sec.querySelector('#pushDetail').checked = cfg.showDetail !== false;
+    sec.querySelector('#pushQStart').value = cfg.quietStart || '';
+    sec.querySelector('#pushQEnd').value = cfg.quietEnd || '';
+    sec.querySelector('#pushTokenHint').textContent =
+      cfg.tokenSet ? '已保存凭证，留空保存则不修改；更换渠道后请重新填写。' : '';
+  })();
+}
+
+function collectPushConfig(sec) {
+  return {
+    enabled: sec.querySelector('#pushEnabled').checked,
+    channel: sec.querySelector('#pushChannel').value,
+    token: sec.querySelector('#pushToken').value.trim(),
+    target: sec.querySelector('#pushTarget').value.trim(),
+    showDetail: sec.querySelector('#pushDetail').checked,
+    quietStart: sec.querySelector('#pushQStart').value || '',
+    quietEnd: sec.querySelector('#pushQEnd').value || '',
+  };
+}
+
+async function savePushFlow(sec) {
+  const btn = sec.querySelector('#pushSave');
+  const body = collectPushConfig(sec);
+  if (body.enabled && !body.token &&
+      !sec.querySelector('#pushTokenHint').textContent.includes('已保存凭证')) {
+    toast('请先填写推送凭证', 'error');
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = '保存中…';
+  try {
+    const r = await api.put('/api/push/config', body);
+    sec.querySelector('#pushToken').value = '';
+    sec.querySelector('#pushTokenHint').textContent =
+      r.tokenSet ? '已保存凭证，留空保存则不修改；更换渠道后请重新填写。' : '';
+    toast(body.enabled ? '手机提醒已开启' : '配置已保存（提醒未启用）', 'success');
+  } catch (e) {
+    toast(e.message, 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '保存';
+  }
+}
+
+async function testPushFlow(sec) {
+  const btn = sec.querySelector('#pushTest');
+  const body = collectPushConfig(sec);
+  btn.disabled = true;
+  btn.textContent = '发送中…';
+  try {
+    const r = await api.post('/api/push/test', body);
+    toast(r.message || '测试通知已发送，请查看微信', 'success');
+  } catch (e) {
+    toast(e.message, 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '发送测试通知';
+  }
+}
+
 async function saveSignatureFlow(id, btn) {
   const input = $('#sigInput-' + id);
   const signature = input.value.trim();
@@ -2377,7 +2699,7 @@ function pickFolder(title, excludeMB) {
     for (const f of folders) {
       const item = el('button', 'account-menu-item');
       item.innerHTML = `${folderIcon(f.special)}<span class="am-meta">
-        <span class="am-name">${esc(f.displayName)}</span></span>`;
+        <span class="am-name">${esc(mailboxShortName(f.name))}</span></span>`;
       item.addEventListener('click', () => {
         closePopover();
         resolve(f.name);
@@ -2447,6 +2769,7 @@ async function openContacts() {
   state.contactOpen = null;
   document.body.classList.add('contacts-mode');
   $('#listTitle').textContent = '通讯录';
+  $('#listAcc').hidden = true;
   $('#listCount').textContent = '';
   $('#searchInput').value = '';
   $('#searchInput').placeholder = '搜索联系人';
@@ -2692,6 +3015,12 @@ function bindEvents() {
   rfTo = new RecipientField('rfTo');
   rfCc = new RecipientField('rfCc');
   rfBcc = new RecipientField('rfBcc');
+
+  // 侧边栏版本号旁的问题反馈入口
+  $('#feedbackBtn').addEventListener('click', openFeedbackCompose);
+
+  // 侧边栏邮箱拖拽排序
+  bindAccDrag();
   /* 认证：登录 / 注册 */
   $('#tabLogin').addEventListener('click', () => switchAuthTab('login'));
   $('#tabRegister').addEventListener('click', () => switchAuthTab('register'));
@@ -2703,6 +3032,13 @@ function bindEvents() {
 
   /* 添加账号 */
   $('#addForm').addEventListener('submit', submitAddAccount);
+  // 添加邮箱表单的主题色选择
+  $('#fColorPick').addEventListener('click', (e) => {
+    const dot = e.target.closest('.color-dot[data-color-idx]');
+    if (!dot) return;
+    state.newAccColor = parseInt(dot.dataset.colorIdx, 10);
+    for (const d of $('#fColorPick').querySelectorAll('.color-dot')) d.classList.toggle('is-active', d === dot);
+  });
   $('#fEmail').addEventListener('input', () => {
     const hint = $('#presetHint');
     const h = detectHint($('#fEmail').value.trim());
@@ -3038,9 +3374,32 @@ function bindEvents() {
     if (rs) { historySyncFlow(parseInt(rs.dataset.rangeSync, 10), rs); return; }
     const nm = e.target.closest('[data-naming-save]');
     if (nm) { saveNamingFlow(parseInt(nm.dataset.namingSave, 10), nm); return; }
+    // 主题色色点：点击即保存（复用 naming 接口，仅携带 color 字段）
+    const cd = e.target.closest('.color-dot[data-color-idx][data-acc-id]');
+    if (cd) { saveColorFlow(parseInt(cd.dataset.accId, 10), parseInt(cd.dataset.colorIdx, 10), cd); return; }
     const b = e.target.closest('[data-remove-id]');
     if (b) removeAccount(parseInt(b.dataset.removeId, 10), b);
   });
+
+  // 保存主题色：更新本地状态并同步侧边栏头像、列表徽标、设置页色点选中态
+  async function saveColorFlow(id, idx, dot) {
+    const pick = dot.closest('[data-color-pick]');
+    try {
+      await api.post('/api/accounts/' + id + '/naming', { color: idx });
+      const acc = state.accounts.find((a) => a.id === id);
+      if (acc) acc.color = idx;
+      if (state.current && state.current.id === id) state.current.color = idx;
+      if (pick) {
+        for (const d of pick.querySelectorAll('.color-dot')) d.classList.toggle('is-active', d === dot);
+      }
+      toast('主题色已更新', 'success');
+      renderFolders();
+      renderSettings();
+      updateListHeading();
+    } catch (err) {
+      toast(err.message || '主题色保存失败', 'error');
+    }
+  }
 
   async function saveNamingFlow(id, btn) {
     const remarkEl = $('#remarkInput-' + id);

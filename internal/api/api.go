@@ -49,6 +49,7 @@ type Server struct {
 
 	broker      *sseBroker
 	loginTokens *tokenStore
+	pushFan     *pushFan
 
 	// oauthTokens 暂存 OAuth2 授权完成的 token，key 为 state。
 	oauthMu     sync.Mutex
@@ -63,6 +64,7 @@ func NewServer(st *store.Store, mgr *mailbox.Manager, c *cryptox.Cipher, dataDir
 		restartCh:   make(chan struct{}, 1),
 		broker:      newSSEBroker(),
 		loginTokens: newTokenStore(),
+		pushFan:     newPushFan(st, c),
 		oauthTokens: make(map[string]*oauth2.Token),
 	}
 }
@@ -93,6 +95,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/oauth/start", s.requireAuth(s.oauthStart))
 	mux.HandleFunc("GET /api/oauth/status", s.requireAuth(s.oauthStatus))
 	mux.HandleFunc("DELETE /api/accounts/{id}", s.requireAuth(s.deleteAccount))
+	mux.HandleFunc("PUT /api/accounts/order", s.requireAuth(s.reorderAccounts))
 	mux.HandleFunc("POST /api/accounts/{id}/sync", s.requireAuth(s.syncAccount))
 	mux.HandleFunc("POST /api/accounts/{id}/history-sync", s.requireAuth(s.historySync))
 	mux.HandleFunc("GET /api/accounts/{id}/sync-progress", s.requireAuth(s.syncProgress))
@@ -111,6 +114,11 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/search", s.requireAuth(s.search))
 	mux.HandleFunc("GET /api/accounts/{id}/starred", s.requireAuth(s.starred))
 	mux.HandleFunc("GET /api/proxy", s.requireAuth(s.proxyImage))
+
+	// 手机微信提醒（PushPlus / Server酱 / WxPusher）
+	mux.HandleFunc("GET /api/push/config", s.requireAuth(s.getPushConfig))
+	mux.HandleFunc("PUT /api/push/config", s.requireAuth(s.savePushConfig))
+	mux.HandleFunc("POST /api/push/test", s.requireAuth(s.testPush))
 
 	// 系统：数据目录、重启
 	mux.HandleFunc("GET /api/system/data-dir", s.requireAuth(s.getDataDir))
@@ -185,6 +193,22 @@ func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, list)
 }
 
+// reorderAccounts 保存用户拖拽后的侧边栏邮箱排序。
+func (s *Server) reorderAccounts(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IDs []int64 `json:"ids"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, errors.New("请求数据无效"))
+		return
+	}
+	if err := s.st.ReorderAccounts(userFrom(r).ID, req.IDs); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 type addAccountReq struct {
 	DisplayName  string `json:"displayName"`
 	Remark       string `json:"remark"`
@@ -198,6 +222,16 @@ type addAccountReq struct {
 	SMTPHost     string `json:"smtpHost"`
 	SMTPPort     int    `json:"smtpPort"`
 	SMTPSecurity string `json:"smtpSecurity"`
+	// Color 为主题色序号（0-6），nil 或越界表示按名称哈希自动配色。
+	Color *int `json:"color"`
+}
+
+// normalizeColor 校验主题色序号：nil 或越界返回 -1（自动配色）。
+func normalizeColor(c *int) int {
+	if c == nil || *c < 0 || *c > 6 {
+		return -1
+	}
+	return *c
 }
 
 // normalizeSyncRange 校验首次收取历史邮件的范围，非法值默认最近一个月。
@@ -263,7 +297,7 @@ func (s *Server) addAccount(w http.ResponseWriter, r *http.Request) {
 		Email:       email, Username: strings.TrimSpace(req.Username),
 		IMAPHost: imapHost, IMAPPort: imapPort, IMAPSecurity: imapSec,
 		SMTPHost: smtpHost, SMTPPort: smtpPort, SMTPSecurity: smtpSec,
-		PasswordEnc: enc, CreatedAt: time.Now(),
+		PasswordEnc: enc, CreatedAt: time.Now(), Color: normalizeColor(req.Color),
 	}
 
 	// 保存前先验证连接可用
@@ -369,12 +403,19 @@ func (s *Server) oauthStatus(w http.ResponseWriter, r *http.Request) {
 	remark := strings.TrimSpace(r.URL.Query().Get("remark"))
 	syncRange := normalizeSyncRange(r.URL.Query().Get("range"))
 
+	// 主题色：query 参数携带 0-6 的序号，缺省或非法时自动配色
+	color := -1
+	if v, err := strconv.Atoi(r.URL.Query().Get("color")); err == nil && v >= 0 && v <= 6 {
+		color = v
+	}
+
 	p := preset.Detect(email)
 	a := &store.Account{
 		UserID:      userFrom(r).ID,
 		DisplayName: displayName,
 		Remark:      remark,
 		SyncRange:   syncRange,
+		Color:       color,
 		Email:       email,
 		IMAPHost:    p.IMAPHost,
 		IMAPPort:    p.IMAPPort,
@@ -485,6 +526,8 @@ func (s *Server) setSignature(w http.ResponseWriter, r *http.Request) {
 type setNamingReq struct {
 	Remark      string `json:"remark"`
 	DisplayName string `json:"displayName"`
+	// Color 为主题色序号（0-6），nil 表示本次不修改主题色。
+	Color *int `json:"color"`
 }
 
 func (s *Server) setNaming(w http.ResponseWriter, r *http.Request) {
@@ -507,13 +550,28 @@ func (s *Server) setNaming(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("发件人昵称过长，请控制在 100 字符以内"))
 		return
 	}
+	resp := map[string]any{"ok": true}
+	// 仅携带 color 字段时只更新主题色，避免把空备注/昵称覆盖进库
+	if req.Color != nil {
+		color := normalizeColor(req.Color)
+		if err := s.st.SetAccountColor(a.ID, color); err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		a.Color = color
+		resp["color"] = color
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
 	if err := s.st.SetAccountNaming(a.ID, req.Remark, req.DisplayName); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	a.Remark = req.Remark
 	a.DisplayName = req.DisplayName
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "remark": req.Remark, "displayName": req.DisplayName})
+	resp["remark"] = req.Remark
+	resp["displayName"] = req.DisplayName
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // NotifierDownload 返回托盘提醒客户端下载处理器（由 main.go 在根 mux 注册 /download/notifier）。
