@@ -36,33 +36,47 @@ func RangeRank(r string) int {
 
 // Account 是用户名下添加的一个邮箱账号。
 type Account struct {
-	ID           int64     `json:"id"`
-	UserID       int64     `json:"-"`
-	DisplayName  string    `json:"displayName"` // 发件人昵称：发邮件时 From 显示名
-	Remark       string    `json:"remark"`      // 邮箱备注名：仅本地界面显示，优先于邮箱地址
-	Email        string    `json:"email"`
-	Username     string    `json:"username"`
-	IMAPHost     string    `json:"imapHost"`
-	IMAPPort     int       `json:"imapPort"`
-	IMAPSecurity string    `json:"imapSecurity"`
-	SMTPHost     string    `json:"smtpHost"`
-	SMTPPort     int       `json:"smtpPort"`
-	SMTPSecurity string    `json:"smtpSecurity"`
-	Signature    string    `json:"signature"`
+	ID           int64  `json:"id"`
+	UserID       int64  `json:"-"`
+	DisplayName  string `json:"displayName"` // 发件人昵称：发邮件时 From 显示名
+	Remark       string `json:"remark"`      // 邮箱备注名：仅本地界面显示，优先于邮箱地址
+	Email        string `json:"email"`
+	Username     string `json:"username"`
+	IMAPHost     string `json:"imapHost"`
+	IMAPPort     int    `json:"imapPort"`
+	IMAPSecurity string `json:"imapSecurity"`
+	SMTPHost     string `json:"smtpHost"`
+	SMTPPort     int    `json:"smtpPort"`
+	SMTPSecurity string `json:"smtpSecurity"`
+	Signature    string `json:"signature"`
 	// SyncRange 为添加账号时选择的首次收取历史邮件范围：1w | 1m | 3m | all。
-	SyncRange    string    `json:"syncRange"`
+	SyncRange string `json:"syncRange"`
 	// MaxSyncedRange 为实际已成功收取到的最大历史范围（只增不减）。
 	// 设置里扩大范围时据此判断是否需要重新收取（new <= max 则不再收取）。
-	MaxSyncedRange string  `json:"maxSyncedRange"`
+	MaxSyncedRange string `json:"maxSyncedRange"`
 	// Color 为主题色序号：0-6 对应 7 个预设色，-1 表示未设置（按名称哈希自动配色）。
-	Color        int       `json:"color"`
-	PasswordEnc  []byte    `json:"-"`
+	Color       int    `json:"color"`
+	PasswordEnc []byte `json:"-"`
 	// AuthMethod 为 "password"（密码/授权码）或 "oauth2"（XOAUTH2，仅 Outlook 等支持）。
 	AuthMethod   string    `json:"authMethod"`
 	OAuthAccess  []byte    `json:"-"` // 加密的 access token
 	OAuthRefresh []byte    `json:"-"` // 加密的 refresh token
 	OAuthExpiry  time.Time `json:"-"`
 	CreatedAt    time.Time `json:"createdAt"`
+	// Health 是最近一次 IMAP 连接检测结果，由 mailbox.Manager 在运行时填充，
+	// 不落库；仅通过 GET /api/accounts 返回给前端用于侧栏异常提示。
+	Health *AccountHealth `json:"health,omitempty"`
+}
+
+// AccountHealth 描述一个邮箱账号最近一次连接检测的结果。
+// Status: ok（连接正常）/ error（连接失败）/ unknown（尚未检测）。
+type AccountHealth struct {
+	Status    string    `json:"status"`
+	Code      string    `json:"code,omitempty"` // network | tls | auth | timeout | server | other
+	Reason    string    `json:"reason,omitempty"`
+	Hint      string    `json:"hint,omitempty"`
+	Detail    string    `json:"detail,omitempty"`
+	CheckedAt time.Time `json:"checkedAt,omitempty"`
 }
 
 // Folder 是本地缓存的文件夹信息。
@@ -136,12 +150,12 @@ type Message struct {
 	Preview     string       `json:"preview"`
 	BodyText    string       `json:"bodyText,omitempty"`
 	BodyHTML    string       `json:"bodyHtml,omitempty"`
-	Attachments []Attachment   `json:"attachments"`
+	Attachments []Attachment `json:"attachments"`
 	// Hits 为搜索命中的范围标记（subject/from/to/body/attachment），仅搜索接口填充。
-	Hits        []string       `json:"hits,omitempty"`
-	HasAttach   bool         `json:"hasAttach"`
-	InReplyTo   string       `json:"inReplyTo,omitempty"`
-	MessageID   string       `json:"messageId,omitempty"`
-	BodyLoaded  bool         `json:"bodyLoaded"`
-	UpdatedAt   time.Time    `json:"updatedAt"`
+	Hits       []string  `json:"hits,omitempty"`
+	HasAttach  bool      `json:"hasAttach"`
+	InReplyTo  string    `json:"inReplyTo,omitempty"`
+	MessageID  string    `json:"messageId,omitempty"`
+	BodyLoaded bool      `json:"bodyLoaded"`
+	UpdatedAt  time.Time `json:"updatedAt"`
 }

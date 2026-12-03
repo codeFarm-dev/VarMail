@@ -278,6 +278,7 @@ async function init() {
       ? last.accountId : state.accounts[0].id;
     await enterApp(accId, last ? last.view : null);
   }
+  startHealthPolling();
 }
 
 /* ---------------- 认证视图 ---------------- */
@@ -609,6 +610,7 @@ const ICON = {
   forward: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m18.5 7 4 4-4 4" opacity=".3"/><path d="M16 7l5 5-5 5"/><path d="M3 12h18"/></svg>',
   unread: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2" fill="currentColor" fill-opacity=".2" stroke="none"/><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-10 5L2 7"/></svg>',
   move: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9L9.6 4H4a2 2 0 0 0-2 2v12c0 1.1.9 2 2 2Z" fill="currentColor" fill-opacity=".2" stroke="none"/><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9L9.6 4H4a2 2 0 0 0-2 2v12c0 1.1.9 2 2 2Z"/><path d="M12 11v6"/><path d="m9 14 3 3 3-3"/></svg>',
+  warn: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" fill="currentColor" fill-opacity=".18" stroke="none"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/></svg>',
 };
 
 function folderIcon(special) {
@@ -643,8 +645,10 @@ function renderFolders() {
     const folders = state.foldersMap[a.id] || [];
     const collapsed = state.collapsedAccs.has(a.id);
     const isCurrent = state.current && state.current.id === a.id;
+    const hasHealthError = a.health && a.health.status === 'error';
 
-    const block = el('div', 'acc-block' + (isCurrent ? ' is-current' : ''));
+    const block = el('div', 'acc-block' + (isCurrent ? ' is-current' : '') +
+      (hasHealthError ? ' has-health-error' : ''));
 
     // 账号头（点击折叠/展开）
     const totalUnread = folders.reduce((n, f) => n + (f.unread || 0), 0);
@@ -655,6 +659,7 @@ function renderFolders() {
           <span class="acc-head-name">${esc(a.remark || a.email)}</span>
           ${a.remark ? `<span class="acc-head-mail">${esc(a.email)}</span>` : ''}
         </span>
+        ${hasHealthError ? `<span class="acc-health-warn" data-health-acc="${a.id}" title="邮箱连接异常，点击查看原因" role="button" tabindex="0">${ICON.warn}</span>` : ''}
         ${totalUnread > 0 ? `<span class="fi-badge">${totalUnread > 999 ? '999+' : totalUnread}</span>` : ''}
         <svg class="acc-caret ${collapsed ? 'is-collapsed' : ''}" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
       </button>`;
@@ -693,6 +698,84 @@ function renderFolders() {
 
     nav.appendChild(block);
   }
+}
+
+/* ---------------- 邮箱连接状态提示 ---------------- */
+
+let healthAccId = null;
+let healthPollTimer = null;
+
+function openHealthDialog(id) {
+  const a = state.accounts.find((x) => x.id === id);
+  if (!a) return;
+  healthAccId = id;
+  $('#healthTitle').textContent = (a.remark || a.email) + ' · 连接状态';
+  renderHealthDialog();
+  $('#healthModal').classList.remove('is-hidden');
+}
+
+function closeHealthDialog() {
+  $('#healthModal').classList.add('is-hidden');
+}
+
+function renderHealthDialog() {
+  const a = state.accounts.find((x) => x.id === healthAccId);
+  if (!a) return;
+  const h = a.health || { status: 'unknown' };
+  const statusHtml = h.status === 'ok'
+    ? '<span class="health-state is-ok">● 连接正常</span>'
+    : (h.status === 'error'
+      ? '<span class="health-state is-error">● 连接异常</span>'
+      : '<span class="health-state">● 尚未检测</span>');
+  $('#healthBody').innerHTML = statusHtml +
+    (h.reason ? `<div class="health-row"><div class="health-row-label">问题原因</div><div class="health-reason">${esc(h.reason)}</div></div>` : '') +
+    (h.hint ? `<div class="health-row"><div class="health-row-label">建议处理方式</div><div class="health-hint">${esc(h.hint)}</div></div>` : '') +
+    (h.checkedAt ? `<div class="health-row-label" style="margin-top:15px">最后检测：${esc(fmtFullTime(new Date(h.checkedAt)))}</div>` : '') +
+    (h.detail ? `<details class="health-detail"><summary>查看原始错误信息</summary><pre>${esc(h.detail)}</pre></details>` : '');
+}
+
+async function recheckHealth() {
+  if (!healthAccId) return;
+  const btn = $('#healthRecheck');
+  btn.disabled = true;
+  btn.textContent = '检测中…';
+  try {
+    const h = await api.post('/api/accounts/' + healthAccId + '/health-check', {}, 25000);
+    const acc = state.accounts.find((x) => x.id === healthAccId);
+    if (acc) acc.health = h;
+    renderFolders();
+    renderHealthDialog();
+    toast(h.status === 'error' ? '仍然无法连接：' + (h.reason || '未知原因')
+      : '连接正常，可以正常收发邮件', h.status === 'error' ? 'error' : 'success');
+  } catch (e) {
+    toast('检测失败：' + e.message, 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '重新检测';
+  }
+}
+
+// 每 30 秒拉取一次账号健康状态；只在状态变化时重绘侧栏，避免影响正常操作。
+async function refreshHealth() {
+  if (!state.user || !state.accounts.length || document.visibilityState !== 'visible') return;
+  try {
+    const list = await api.get('/api/accounts');
+    let changed = false;
+    for (const fresh of list) {
+      const acc = state.accounts.find((x) => x.id === fresh.id);
+      if (!acc) continue;
+      const oldStatus = acc.health && acc.health.status;
+      acc.health = fresh.health;
+      if (oldStatus !== (fresh.health && fresh.health.status)) changed = true;
+    }
+    if (changed) renderFolders();
+    if (!$('#healthModal').classList.contains('is-hidden')) renderHealthDialog();
+  } catch (_) { /* 轮询失败不影响正常使用 */ }
+}
+
+function startHealthPolling() {
+  if (healthPollTimer) return;
+  healthPollTimer = setInterval(refreshHealth, 30000);
 }
 
 function specialOfFolderName(name) {
@@ -3255,6 +3338,14 @@ function bindEvents() {
   // 侧边栏版本号旁的问题反馈入口
   $('#feedbackBtn').addEventListener('click', openFeedbackCompose);
 
+  // 邮箱连接状态提示窗口
+  $('#healthClose').addEventListener('click', closeHealthDialog);
+  $('#healthDone').addEventListener('click', closeHealthDialog);
+  $('#healthRecheck').addEventListener('click', recheckHealth);
+  $('#healthModal').addEventListener('mousedown', (e) => {
+    if (e.target === $('#healthModal')) closeHealthDialog();
+  });
+
   // 侧边栏邮箱拖拽排序
   bindAccDrag();
   /* 认证：登录 / 注册 */
@@ -3367,6 +3458,13 @@ function bindEvents() {
   });
 
   $('#folderNav').addEventListener('click', async (e) => {
+    const warn = e.target.closest('[data-health-acc]');
+    if (warn) {
+      e.preventDefault();
+      e.stopPropagation();
+      openHealthDialog(parseInt(warn.dataset.healthAcc, 10));
+      return;
+    }
     const head = e.target.closest('[data-acc-head]');
     if (head) {
       const id = parseInt(head.dataset.accHead, 10);
@@ -3711,6 +3809,7 @@ function bindEvents() {
     if (e.key === 'Escape') {
       if (document.body.classList.contains('drawer-open')) { closeDrawer(); return; }
       if (!$('#composeModal').classList.contains('is-hidden')) closeCompose();
+      if (!$('#healthModal').classList.contains('is-hidden')) closeHealthDialog();
       if (!$('#settingsModal').classList.contains('is-hidden')) {
         $('#settingsModal').classList.add('is-hidden');
         stopSyncProgressTimer();

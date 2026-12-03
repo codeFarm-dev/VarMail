@@ -58,6 +58,12 @@
   3) 未改后端：web 资源 go:embed 进二进制，需重新编译部署才能让前端改动生效（版本号已升 1.4.6，待部署）。后续可考虑把 connect 阶段纳入后端总超时，避免账号锁被长期占用。
   4) 排查时用现有会话实测触发了真实标记操作：账号1 outlook 收件箱 8 封未读被标为已读、账号2 一封被标为已读（已如实告知用户）。
 
+- 2026-12-03：新增邮箱账号连接健康状态与侧栏异常提示（Server 1.4.7）：
+  1) 后端 `internal/mailbox/health.go`：Manager 新增 healthMu/health map；`withClientTimeout` 用命名返回值 + defer 统一记录每次 IMAP 连接结果（后台同步、打开邮件、标记/删除/移动均覆盖）；错误按 OAuth2 授权、TLS 握手、授权码/密码、超时、网络/DNS、网易 IMAP ID 等归类，生成 `reason`（原因）+ `hint`（处理建议）+ 原始错误详情 + 最后检测时间；成功时自动清除异常。
+  2) `CheckConnection` 用独立的完整登录探测（TCP dial 6s、总 deadline 15s），不复用持久连接、不影响现有会话；新增 `POST /api/accounts/{id}/health-check`；`GET /api/accounts` 为每个账号附带 `health` 字段（store.Account 新增非落库字段 AccountHealth）。
+  3) 前端：侧栏账号头对 `health.status==='error'` 显示红色警告图标与左侧红边，点击弹出连接状态窗口（原因/建议/最后检测/原始错误），可「重新检测」；每 30 秒轮询 `/api/accounts` 刷新状态（仅状态变化时重绘侧栏）；app.js/app.css 缓存参数升为 v=20261203b。
+  4) 用途：foxmail（imap.qq.com）这类服务器连不上时，用户无需点击操作即可在侧栏看到异常标记及原因/建议，不必再遇到「点了没反应」。
+
 ## 注意事项
 
 - gofmt 仓库约定 CRLF 换行，gofmt -l 会报全仓库文件属正常

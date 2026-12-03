@@ -50,6 +50,10 @@ type Manager struct {
 	progMu   sync.Mutex
 	progress map[int64]*SyncProgress
 
+	// 每账号最近一次 IMAP 连接结果（同步/用户操作/主动检测都会更新）。
+	healthMu sync.RWMutex
+	health   map[int64]*store.AccountHealth
+
 	// OnNewMail 在增量同步发现新邮件时触发（由上层注入，可为 nil）。
 	// 仅在常规增量同步（非首次/非异常回退）时、针对未读邮件触发。
 	OnNewMail func(NewMailEvent)
@@ -74,6 +78,7 @@ func NewManager(st *store.Store, c *cryptox.Cipher) *Manager {
 		entries:  map[int64]*connEntry{},
 		locks:    map[int64]*sync.Mutex{},
 		progress: map[int64]*SyncProgress{},
+		health:   map[int64]*store.AccountHealth{},
 	}
 }
 
@@ -173,7 +178,7 @@ func (m *Manager) credentialForce(a *store.Account) (string, error) {
 // ensureOAuthToken 返回有效的 access token，过期则用 refresh token 刷新并回存。
 // force 为 true 时无视缓存直接刷新。
 func (m *Manager) ensureOAuthToken(a *store.Account, force bool) (string, error) {
-	if !force && time.Now().Before(a.OAuthExpiry.Add(-1 * time.Minute)) {
+	if !force && time.Now().Before(a.OAuthExpiry.Add(-1*time.Minute)) {
 		// 未过期，直接解密返回
 		access, err := m.cipher.Decrypt(a.OAuthAccess)
 		if err != nil {
@@ -252,7 +257,11 @@ func (m *Manager) withClient(a *store.Account, fn func(c *imapclient.Client) err
 // withClientTimeout 与 withClient 相同，但整段操作（含等待连接锁）最长耗时
 // 不超过 total（total<=0 表示不限）。超时后强制关闭连接、中断卡住的命令，
 // 让重连逻辑在下一轮恢复，避免永久占用账号锁。
-func (m *Manager) withClientTimeout(a *store.Account, total time.Duration, fn func(c *imapclient.Client) error) error {
+func (m *Manager) withClientTimeout(a *store.Account, total time.Duration, fn func(c *imapclient.Client) error) (err error) {
+	// 同步、打开邮件、标记等操作共用此入口：无论在哪里失败，都更新账号健康状态，
+	// 前端据此在侧栏标出连不上服务器的邮箱。
+	defer func() { m.recordHealth(a.ID, err) }()
+
 	e := m.getEntry(a.ID)
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -452,7 +461,7 @@ func (m *Manager) CloseAll() {
 const (
 	fullFetchCount = 60  // 首次同步取全文的邮件数
 	metaFetchCount = 300 // 首次同步取元数据的邮件总数
-	maxSyncFolders  = 40
+	maxSyncFolders = 40
 )
 
 // FullMetaLimit 为"可完整缓存元数据"的文件夹邮件数上限：

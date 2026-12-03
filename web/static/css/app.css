@@ -1764,5 +1764,50 @@ body.select-mode .mail-item { cursor: default; }
 .theme-preview-dark::before { background: #20252d; border-right: 1px solid #333b47; }
 .theme-preview-dark::after { background: currentColor; color: #c3cdd9; }
 
+/* 邮箱连接异常：侧栏标记 + 详情窗口 */
+.acc-block.has-health-error .acc-head { border-left: 3px solid var(--danger); padding-left: 5px; }
+.acc-health-warn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 20px; height: 20px; flex: none; border-radius: 50%;
+  background: var(--danger-tint); color: var(--danger);
+  cursor: pointer;
+}
+.acc-health-warn:hover { filter: brightness(.94); }
+.health-window {
+  width: 460px; max-width: 100%;
+  max-height: calc(100vh - 48px);
+  background: var(--surface); border-radius: 14px;
+  display: flex; flex-direction: column;
+  box-shadow: 0 30px 80px rgba(15, 30, 45, .3);
+  animation: pop .22s cubic-bezier(.2,.8,.25,1);
+}
+.health-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 14px 18px; font-size: 15px; font-weight: 700;
+  border-bottom: 1px solid var(--border);
+}
+.health-body { padding: 18px 20px; overflow-y: auto; font-size: 13px; line-height: 1.6; }
+.health-state { display: inline-flex; align-items: center; gap: 7px; font-weight: 700; font-size: 14px; }
+.health-state.is-error { color: var(--danger); }
+.health-state.is-ok { color: #237a59; }
+.health-row { margin-top: 15px; }
+.health-row-label { color: var(--faint); font-size: 11.5px; margin-bottom: 4px; }
+.health-reason { color: var(--ink); }
+.health-hint {
+  color: var(--ink-2); background: var(--surface-2);
+  border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+}
+.health-detail { margin-top: 16px; font-size: 11.5px; color: var(--faint); }
+.health-detail summary { cursor: pointer; }
+.health-detail pre {
+  white-space: pre-wrap; word-break: break-all;
+  margin: 8px 0 0; padding: 9px 11px;
+  background: var(--surface-2); border-radius: 7px;
+}
+.health-foot {
+  display: flex; justify-content: flex-end; gap: 10px;
+  padding: 12px 18px; border-top: 1px solid var(--border);
+}
+
 
 

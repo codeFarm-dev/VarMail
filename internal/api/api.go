@@ -97,6 +97,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/accounts/{id}", s.requireAuth(s.deleteAccount))
 	mux.HandleFunc("PUT /api/accounts/order", s.requireAuth(s.reorderAccounts))
 	mux.HandleFunc("POST /api/accounts/{id}/sync", s.requireAuth(s.syncAccount))
+	mux.HandleFunc("POST /api/accounts/{id}/health-check", s.requireAuth(s.checkAccountHealth))
 	mux.HandleFunc("POST /api/accounts/{id}/history-sync", s.requireAuth(s.historySync))
 	mux.HandleFunc("GET /api/accounts/{id}/sync-progress", s.requireAuth(s.syncProgress))
 	mux.HandleFunc("GET /api/accounts/{id}/folders", s.requireAuth(s.listFolders))
@@ -190,7 +191,21 @@ func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {
 	if list == nil {
 		list = []*store.Account{}
 	}
+	// 附带最近一次连接检测结果，前端据此在侧栏标记异常邮箱。
+	for _, a := range list {
+		h := s.mgr.Health(a.ID)
+		a.Health = &h
+	}
 	writeJSON(w, http.StatusOK, list)
+}
+
+// checkAccountHealth 主动探测账号的 IMAP 连接（有总时长上限），返回最新状态。
+func (s *Server) checkAccountHealth(w http.ResponseWriter, r *http.Request) {
+	a := s.accountFromRequest(w, r)
+	if a == nil {
+		return
+	}
+	writeJSON(w, http.StatusOK, s.mgr.CheckConnection(a))
 }
 
 // reorderAccounts 保存用户拖拽后的侧边栏邮箱排序。
@@ -411,20 +426,20 @@ func (s *Server) oauthStatus(w http.ResponseWriter, r *http.Request) {
 
 	p := preset.Detect(email)
 	a := &store.Account{
-		UserID:      userFrom(r).ID,
-		DisplayName: displayName,
-		Remark:      remark,
-		SyncRange:   syncRange,
-		Color:       color,
-		Email:       email,
-		IMAPHost:    p.IMAPHost,
-		IMAPPort:    p.IMAPPort,
+		UserID:       userFrom(r).ID,
+		DisplayName:  displayName,
+		Remark:       remark,
+		SyncRange:    syncRange,
+		Color:        color,
+		Email:        email,
+		IMAPHost:     p.IMAPHost,
+		IMAPPort:     p.IMAPPort,
 		IMAPSecurity: string(p.IMAPSecurity),
-		SMTPHost:    p.SMTPHost,
-		SMTPPort:    p.SMTPPort,
+		SMTPHost:     p.SMTPHost,
+		SMTPPort:     p.SMTPPort,
 		SMTPSecurity: string(p.SMTPSecurity),
-		AuthMethod:  "oauth2",
-		CreatedAt:   time.Now(),
+		AuthMethod:   "oauth2",
+		CreatedAt:    time.Now(),
 	}
 
 	accessEnc, err := s.cipher.Encrypt([]byte(token.AccessToken))

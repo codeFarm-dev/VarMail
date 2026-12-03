@@ -7,7 +7,7 @@
   <link rel="icon" type="image/x-icon" href="/static/img/favicon.ico?v=20261013i" />
   <link rel="apple-touch-icon" href="/static/img/icon-256.png?v=20261013i" />
   <link rel="stylesheet" href="/static/vendor/ckeditor5/ckeditor5.css?v=48.5.2-gpl1" />
-  <link rel="stylesheet" href="/static/css/app.css?v=20261124a" />
+  <link rel="stylesheet" href="/static/css/app.css?v=20261203b" />
   <script>
     // 主题预应用：在首帧渲染前设置 data-theme，避免暗色模式闪白
     try {
@@ -444,9 +444,26 @@
   </div>
 </div>
 
+<!-- ============ 邮箱连接状态 ============ -->
+<div class="modal-overlay is-hidden" id="healthModal">
+  <div class="health-window" role="dialog" aria-modal="true" aria-label="邮箱连接状态">
+    <header class="health-head">
+      <span id="healthTitle">邮箱连接状态</span>
+      <button class="icon-btn" id="healthClose" aria-label="关闭">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </header>
+    <div class="health-body" id="healthBody"></div>
+    <footer class="health-foot">
+      <button class="btn-ghost" id="healthRecheck">重新检测</button>
+      <button class="btn-primary" id="healthDone">知道了</button>
+    </footer>
+  </div>
+</div>
+
 <div id="toast" class="toast is-hidden"></div>
 
 <script src="/static/vendor/ckeditor5/ckeditor5.umd.js?v=48.5.2-gpl1"></script>
-<script src="/static/js/app.js?v=20261203a"></script>
+<script src="/static/js/app.js?v=20261203b"></script>
 </body>
 </html>
