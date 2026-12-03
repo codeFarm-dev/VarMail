@@ -163,7 +163,8 @@ func resolveDataDir(explicit string) string {
 const maxConcurrentAccountSync = 4
 
 // backgroundSync 每 1 分钟为全部账号执行一次增量同步。
-// 账号之间并行同步；一轮全部结束后才处理下一个 tick，避免两轮叠加。
+// 账号之间并行同步，且每轮独立调度：卡住的账号不会延迟其他账号的下一轮同步。
+// TrySyncAccount 用 TryLock 保证同一账号不会被两轮同时同步。
 func backgroundSync(st *store.Store, mgr *mailbox.Manager) {
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
@@ -173,13 +174,15 @@ func backgroundSync(st *store.Store, mgr *mailbox.Manager) {
 		if err != nil {
 			continue
 		}
-		started := time.Now()
-		syncAccountsParallel(accounts, func(a *store.Account) (bool, error) {
-			// 账号正在执行首次收取（可能持续数分钟）时跳过本轮，避免同账号并发同步。
-			_, ok, err := mgr.TrySyncAccount(a)
-			return ok, err
-		})
-		log.Printf("账号自动同步完成：%d 个账号，耗时 %v", len(accounts), time.Since(started).Round(time.Millisecond))
+		go func(accounts []*store.Account) {
+			started := time.Now()
+			syncAccountsParallel(accounts, func(a *store.Account) (bool, error) {
+				// 账号正在执行首次收取或上一轮同步时跳过本轮，避免同账号并发。
+				_, ok, err := mgr.TrySyncAccount(a)
+				return ok, err
+			})
+			log.Printf("账号自动同步完成：%d 个账号，耗时 %v", len(accounts), time.Since(started).Round(time.Millisecond))
+		}(accounts)
 	}
 }
 
