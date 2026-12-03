@@ -65,6 +65,8 @@
   4) 用途：foxmail（imap.qq.com）这类服务器连不上时，用户无需点击操作即可在侧栏看到异常标记及原因/建议，不必再遇到「点了没反应」。
   5) 1.4.8 修正：首次部署实测发现 foxmail 的 health-check 超过 70 秒仍不返回。根因是 go-imap v2 的 `imapclient.read()` 会调用 `SetReadDeadline(30s)` / `SetReadDeadline(0)`，覆盖探测连接上预先设置的绝对 deadline，服务器静默时探测无限挂起。修复：新增 `boundedConn`，把 SetDeadline/SetReadDeadline/SetWriteDeadline 全部钳制到同一个绝对截止时间，探测连接先经它包装再交给 tls.Client / imapclient；新增 clamp 单测。主动检测现在稳定在 15 秒内返回。
 
+- 2026-12-03：后台账号同步改为并行（Server 1.4.9）：`main.go` 的 `backgroundSync` 原先串行遍历账号，`TrySyncAccount` 遇到无响应账号（如 foxmail 的 imap.qq.com）会阻塞整轮，其他账号的健康状态也因此延迟刷新。现抽出 `syncAccountsParallel`，每账号一个 goroutine，通过信号量限制最多 4 个并发（避免国内邮箱服务商对同 IP 连接数风控），单账号 panic 被 recover 隔离；一轮全部完成后才处理下一个 tick，避免两轮叠加；每轮结束打印账号数与耗时日志。新增 `main_test.go` 验证并行启动、并发上限与 panic 隔离；`go test ./...` 全部通过。
+
 ## 注意事项
 
 - gofmt 仓库约定 CRLF 换行，gofmt -l 会报全仓库文件属正常

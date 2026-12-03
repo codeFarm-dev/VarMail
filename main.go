@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"varmail/internal/api"
@@ -156,7 +157,13 @@ func resolveDataDir(explicit string) string {
 	return appconf.DefaultDir()
 }
 
+// maxConcurrentAccountSync 限制同时同步的账号数：
+// 各账号使用独立 IMAP 连接，并发可避免一个无响应账号拖住整轮；
+// 但国内邮箱服务商对同 IP 连接数敏感，故保留上限防止连接过多被风控。
+const maxConcurrentAccountSync = 4
+
 // backgroundSync 每 1 分钟为全部账号执行一次增量同步。
+// 账号之间并行同步；一轮全部结束后才处理下一个 tick，避免两轮叠加。
 func backgroundSync(st *store.Store, mgr *mailbox.Manager) {
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
@@ -166,16 +173,39 @@ func backgroundSync(st *store.Store, mgr *mailbox.Manager) {
 		if err != nil {
 			continue
 		}
-		for _, a := range accounts {
-			func() {
-				defer func() { _ = recover() }()
-				// 账号正在执行首次收取（可能持续数分钟）时跳过本轮，避免并发同步。
-				if _, ok, err := mgr.TrySyncAccount(a); !ok {
-					return
-				} else if err != nil {
-					log.Printf("账号 %s 自动同步失败：%v", a.Email, err)
+		started := time.Now()
+		syncAccountsParallel(accounts, func(a *store.Account) (bool, error) {
+			// 账号正在执行首次收取（可能持续数分钟）时跳过本轮，避免同账号并发同步。
+			_, ok, err := mgr.TrySyncAccount(a)
+			return ok, err
+		})
+		log.Printf("账号自动同步完成：%d 个账号，耗时 %v", len(accounts), time.Since(started).Round(time.Millisecond))
+	}
+}
+
+// syncAccountsParallel 并发对每个账号执行 syncOne，最多同时运行 maxConcurrentAccountSync 个。
+// 会等待全部账号结束后返回；单个账号的 panic 不会中断其他账号。
+func syncAccountsParallel(accounts []*store.Account, syncOne func(*store.Account) (bool, error)) {
+	sem := make(chan struct{}, maxConcurrentAccountSync)
+	var wg sync.WaitGroup
+	for _, a := range accounts {
+		a := a
+		sem <- struct{}{} // 达到上限时阻塞，直到有账号同步完成
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("账号 %s 自动同步异常：%v", a.Email, r)
 				}
 			}()
-		}
+			if ok, err := syncOne(a); !ok {
+				return
+			} else if err != nil {
+				log.Printf("账号 %s 自动同步失败：%v", a.Email, err)
+			}
+		}()
 	}
+	wg.Wait()
 }
