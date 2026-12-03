@@ -71,7 +71,8 @@
   1) 根因：`api.deleteAccount` 在删库前调用 `mgr.CloseAll()`，该方法逐个账号同步等待 `connEntry.mu`。线上 foxmail（imap.qq.com）自动同步每轮卡约 8 分钟并持有连接锁（journalctl 可见 8m0s 的同步轮次），CloseAll 卡在等待该锁上，DELETE 请求一直挂起；前端 `api.del` 无超时也无"处理中"提示，表现为点了没反应。线上数据库实测 4 个账号仍在，删除确未生效。
   2) 后端：`internal/mailbox/client.go` 新增 `CloseAccount(id)`——只关闭被删账号的连接，从 entries/health/progress 中清理该账号状态；若连接正被操作占用则用 goroutine 异步等锁关闭，绝不阻塞调用方。`api.deleteAccount` 改用该方法（保留 CloseAll 仅用于进程退出）。
   3) 前端：`api.del` 支持 timeoutMs；`removeAccount` 点击后立即 toast「正在删除账号，请稍候…」常驻提示，DELETE 超时 15 秒并在失败时恢复按钮状态、延长错误提示；index.html 缓存参数升为 v=20261203c。
-  4) 新增 `internal/mailbox/client_close_test.go` 验证连接被占用时 CloseAccount 不阻塞；`go test ./...` 全部通过。**修复尚未部署**，需重新编译服务端二进制并部署到服务器才生效。
+  4) 新增 `internal/mailbox/client_close_test.go` 验证连接被占用时 CloseAccount 不阻塞；`go test ./...` 全部通过。
+  5) 已部署（2026-12-03 19:45）：交叉编译后按「停服 → 备份 → 替换 → 启动」流程上线，原二进制备份为 `/opt/varmail/varmail.bak-20261203-194546`；服务 active、HTTP 200，线上二进制含 1.5.1 与 v=20261203c 资源。
 
 ## 注意事项
 
