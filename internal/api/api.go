@@ -503,7 +503,9 @@ func (s *Server) deleteAccount(w http.ResponseWriter, r *http.Request) {
 	if a == nil {
 		return
 	}
-	s.mgr.CloseAll() // 关闭持久连接（后续操作自动重连）
+	// 只关闭被删账号的连接；连接被卡住的 IMAP 操作占用时转后台关闭，
+	// 不再因等待其他账号的连接锁而让删除请求长时间挂起。
+	s.mgr.CloseAccount(a.ID)
 	if err := s.st.DeleteAccount(a.ID); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return

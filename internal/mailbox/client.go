@@ -442,14 +442,45 @@ func (m *Manager) TestConnection(a *store.Account) error {
 	return e.c.Logout().Wait()
 }
 
-// CloseAll 关闭全部持久连接。
+// CloseAccount 关闭指定账号的持久连接并清理该账号的内存状态。
+// 若连接正被 IMAP 操作占用（例如卡住的自动同步可能持有锁数分钟），
+// 关闭动作转到后台等待锁释放后执行，避免阻塞调用方（删除账号请求）。
+func (m *Manager) CloseAccount(id int64) {
+	m.mu.Lock()
+	e := m.entries[id]
+	delete(m.entries, id)
+	m.mu.Unlock()
+
+	// 健康状态与同步进度都以账号 ID 索引，账号删除后不再需要。
+	m.healthMu.Lock()
+	delete(m.health, id)
+	m.healthMu.Unlock()
+	m.progMu.Lock()
+	delete(m.progress, id)
+	m.progMu.Unlock()
+
+	if e == nil {
+		return
+	}
+	// 注意：此处不能同步等 e.mu，否则删除请求会被卡住的账号拖住。
+	go func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if e.c != nil {
+			_ = e.c.Close()
+			e.c = nil
+		}
+	}()
+}
+
+// CloseAll 关闭全部持久连接（进程退出时使用）。
 func (m *Manager) CloseAll() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, e := range m.entries {
 		e.mu.Lock()
 		if e.c != nil {
-			e.c.Close()
+			_ = e.c.Close()
 			e.c = nil
 		}
 		e.mu.Unlock()

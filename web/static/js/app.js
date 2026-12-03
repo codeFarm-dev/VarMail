@@ -153,7 +153,7 @@ const api = {
   get: (u) => request('GET', u),
   post: (u, b, timeoutMs) => request('POST', u, b, timeoutMs),
   put: (u, b) => request('PUT', u, b),
-  del: (u) => request('DELETE', u),
+  del: (u, timeoutMs) => request('DELETE', u, undefined, timeoutMs),
 };
 
 /* ---------------- 格式化工具 ---------------- */
@@ -2961,7 +2961,9 @@ async function removeAccount(id, btn) {
     return;
   }
   try {
-    await api.del('/api/accounts/' + id);
+    toast('正在删除账号，请稍候…', '', 0);
+    // 删除只操作本地库，15 秒足够；超时给出明确提示，避免点了像没反应。
+    await api.del('/api/accounts/' + id, 15000);
     state.accounts = state.accounts.filter((a) => a.id !== id);
     delete state.foldersMap[id];
     state.collapsedAccs.delete(id);
@@ -2982,7 +2984,9 @@ async function removeAccount(id, btn) {
     }
     toast('账号已删除', 'success');
   } catch (e) {
-    toast(e.message, 'error');
+    btn.dataset.confirm = '';
+    btn.textContent = '删除账号';
+    toast(e.message, 'error', 6000);
   }
 }
 
