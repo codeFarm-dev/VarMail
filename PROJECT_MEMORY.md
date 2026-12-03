@@ -74,6 +74,12 @@
   4) 新增 `internal/mailbox/client_close_test.go` 验证连接被占用时 CloseAccount 不阻塞；`go test ./...` 全部通过。
   5) 已部署（2026-12-03 19:45）：交叉编译后按「停服 → 备份 → 替换 → 启动」流程上线，原二进制备份为 `/opt/varmail/varmail.bak-20261203-194546`；服务 active、HTTP 200，线上二进制含 1.5.1 与 v=20261203c 资源。
 
+- 2026-12-03：修复「添加邮箱时服务器连不上，界面一直显示正在验证并连接」（Server 1.5.2）：
+  1) 根因：`addAccount` / `oauthStatus` 保存前调用 `mgr.TestConnection`，它走 `connEntry.connect` + `idleTimeoutConn`（120s 静默超时），但 go-imap 登录阶段会调用 `SetReadDeadline(0)` 覆盖它；foxmail（imap.qq.com）接受 TCP 后静默无 greeting 时登录可挂数分钟，前端 `api.post` 无超时，按钮一直转圈。
+  2) 后端：`probeConnection` 增加 dialTimeout/totalTimeout 参数，供健康检测与添加账号共用；`TestConnection` 改为复用这条 boundedConn 路径，拨号 20s、总时限 30s，超时返回中文提示「连接邮箱服务器超时（30s）…」，不再误报授权码错误。
+  3) 前端：添加账号请求带 35s 超时（留 5s 余量），按钮文案改为「正在验证并连接（最多 30 秒）…」；缓存参数升为 v=20261203d。
+  4) 新增 `internal/mailbox/test_connection_test.go`：用「接受 TCP 但永不回 greeting」的本地服务器验证 300ms 内返回错误；`go test ./...` 全通过。**尚未部署**，需重新编译部署。
+
 ## 注意事项
 
 - gofmt 仓库约定 CRLF 换行，gofmt -l 会报全仓库文件属正常
