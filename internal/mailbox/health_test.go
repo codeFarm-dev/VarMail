@@ -3,6 +3,7 @@ package mailbox
 import (
 	"errors"
 	"testing"
+	"time"
 )
 
 func TestClassifyHealthError(t *testing.T) {
@@ -36,5 +37,21 @@ func TestClassifyHealthError(t *testing.T) {
 func TestClassifyHealthErrorNil(t *testing.T) {
 	if code, _, _ := classifyHealthError(nil); code != "" {
 		t.Fatalf("nil error should have empty code, got %q", code)
+	}
+}
+
+func TestBoundedConnClamp(t *testing.T) {
+	deadline := time.Now().Add(5 * time.Second)
+	c := &boundedConn{deadline: deadline}
+	future := deadline.Add(time.Hour)
+	past := deadline.Add(-time.Hour)
+	if got := c.clamp(time.Time{}); !got.Equal(deadline) {
+		t.Fatalf("zero deadline should clamp to %v, got %v", deadline, got)
+	}
+	if got := c.clamp(future); !got.Equal(deadline) {
+		t.Fatalf("future deadline should clamp to %v, got %v", deadline, got)
+	}
+	if got := c.clamp(past); !got.Equal(past) {
+		t.Fatalf("earlier deadline should be kept, got %v", got)
 	}
 }

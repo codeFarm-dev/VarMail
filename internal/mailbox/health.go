@@ -114,7 +114,9 @@ func (m *Manager) probeConnection(a *store.Account, cred string) error {
 		return fmt.Errorf("连接邮件服务器失败（%s）：%w", addr, err)
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(healthCheckTimeout))
+	// go-imap 会自行调用 SetReadDeadline(30s / 0)，覆盖外部设置的绝对 deadline。
+	// 用包装连接把所有 deadline 钳制到同一个截止时间，保证探测一定在 15 秒内结束。
+	bounded := &boundedConn{Conn: conn, deadline: time.Now().Add(healthCheckTimeout)}
 
 	opts := &imapclient.Options{
 		WordDecoder: &mime.WordDecoder{CharsetReader: charset.Reader},
@@ -122,7 +124,7 @@ func (m *Manager) probeConnection(a *store.Account, cred string) error {
 	var c *imapclient.Client
 	switch preset.Security(a.IMAPSecurity) {
 	case preset.SecuritySSL:
-		tlsConn := tls.Client(conn, &tls.Config{
+		tlsConn := tls.Client(bounded, &tls.Config{
 			ServerName: a.IMAPHost, NextProtos: []string{"imap"}, MinVersion: tls.VersionTLS12,
 		})
 		if err := tlsConn.Handshake(); err != nil {
@@ -131,12 +133,12 @@ func (m *Manager) probeConnection(a *store.Account, cred string) error {
 		c = imapclient.New(tlsConn, opts)
 	case preset.SecurityStartTLS:
 		opts.TLSConfig = &tls.Config{ServerName: a.IMAPHost, MinVersion: tls.VersionTLS12}
-		c, err = imapclient.NewStartTLS(conn, opts)
+		c, err = imapclient.NewStartTLS(bounded, opts)
 		if err != nil {
 			return fmt.Errorf("连接邮件服务器失败（%s）：%w", addr, err)
 		}
 	default:
-		c = imapclient.New(conn, opts)
+		c = imapclient.New(bounded, opts)
 	}
 	defer c.Close()
 
@@ -160,4 +162,31 @@ func (m *Manager) probeConnection(a *store.Account, cred string) error {
 	}
 	_ = c.Logout().Wait()
 	return nil
+}
+
+// boundedConn 把所有 deadline 设置钳制到同一个绝对截止时间。
+// go-imap 内部会调用 SetReadDeadline(30s) 或 SetReadDeadline(0)，
+// 直接把外部设置的 deadline 覆盖掉，导致无响应的服务器让探测无限挂起。
+type boundedConn struct {
+	net.Conn
+	deadline time.Time
+}
+
+func (c *boundedConn) clamp(t time.Time) time.Time {
+	if t.IsZero() || t.After(c.deadline) {
+		return c.deadline
+	}
+	return t
+}
+
+func (c *boundedConn) SetDeadline(t time.Time) error {
+	return c.Conn.SetDeadline(c.clamp(t))
+}
+
+func (c *boundedConn) SetReadDeadline(t time.Time) error {
+	return c.Conn.SetReadDeadline(c.clamp(t))
+}
+
+func (c *boundedConn) SetWriteDeadline(t time.Time) error {
+	return c.Conn.SetWriteDeadline(c.clamp(t))
 }

@@ -63,6 +63,7 @@
   2) `CheckConnection` 用独立的完整登录探测（TCP dial 6s、总 deadline 15s），不复用持久连接、不影响现有会话；新增 `POST /api/accounts/{id}/health-check`；`GET /api/accounts` 为每个账号附带 `health` 字段（store.Account 新增非落库字段 AccountHealth）。
   3) 前端：侧栏账号头对 `health.status==='error'` 显示红色警告图标与左侧红边，点击弹出连接状态窗口（原因/建议/最后检测/原始错误），可「重新检测」；每 30 秒轮询 `/api/accounts` 刷新状态（仅状态变化时重绘侧栏）；app.js/app.css 缓存参数升为 v=20261203b。
   4) 用途：foxmail（imap.qq.com）这类服务器连不上时，用户无需点击操作即可在侧栏看到异常标记及原因/建议，不必再遇到「点了没反应」。
+  5) 1.4.8 修正：首次部署实测发现 foxmail 的 health-check 超过 70 秒仍不返回。根因是 go-imap v2 的 `imapclient.read()` 会调用 `SetReadDeadline(30s)` / `SetReadDeadline(0)`，覆盖探测连接上预先设置的绝对 deadline，服务器静默时探测无限挂起。修复：新增 `boundedConn`，把 SetDeadline/SetReadDeadline/SetWriteDeadline 全部钳制到同一个绝对截止时间，探测连接先经它包装再交给 tls.Client / imapclient；新增 clamp 单测。主动检测现在稳定在 15 秒内返回。
 
 ## 注意事项
 
