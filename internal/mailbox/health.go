@@ -98,7 +98,7 @@ func classifyHealthError(err error) (code, reason, hint string) {
 func (m *Manager) CheckConnection(a *store.Account) store.AccountHealth {
 	cred, err := m.credential(a)
 	if err == nil {
-		err = m.probeConnection(a, cred)
+		err = m.probeConnection(a, cred, healthProbeDial, healthCheckTimeout)
 	}
 	m.recordHealth(a.ID, err)
 	return m.Health(a.ID)
@@ -106,17 +106,18 @@ func (m *Manager) CheckConnection(a *store.Account) store.AccountHealth {
 
 // probeConnection 用绝对 deadline 完成一次完整登录探测，
 // 所有网络操作都在当前 goroutine 内，到点由 net.Conn 的 deadline 强制中断。
-func (m *Manager) probeConnection(a *store.Account, cred string) error {
+// 添加账号的 TestConnection 也复用此路径，避免无响应的服务器让界面一直等待。
+func (m *Manager) probeConnection(a *store.Account, cred string, dialTimeout, totalTimeout time.Duration) error {
 	addr := net.JoinHostPort(a.IMAPHost, strconv.Itoa(a.IMAPPort))
-	dialer := &net.Dialer{Timeout: healthProbeDial}
+	dialer := &net.Dialer{Timeout: dialTimeout}
 	conn, err := dialer.Dial("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("连接邮件服务器失败（%s）：%w", addr, err)
 	}
 	defer conn.Close()
 	// go-imap 会自行调用 SetReadDeadline(30s / 0)，覆盖外部设置的绝对 deadline。
-	// 用包装连接把所有 deadline 钳制到同一个截止时间，保证探测一定在 15 秒内结束。
-	bounded := &boundedConn{Conn: conn, deadline: time.Now().Add(healthCheckTimeout)}
+	// 用包装连接把所有 deadline 钳制到同一个截止时间，保证探测一定在 totalTimeout 内结束。
+	bounded := &boundedConn{Conn: conn, deadline: time.Now().Add(totalTimeout)}
 
 	opts := &imapclient.Options{
 		WordDecoder: &mime.WordDecoder{CharsetReader: charset.Reader},

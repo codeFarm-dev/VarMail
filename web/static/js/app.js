@@ -413,7 +413,7 @@ function resetAddForm() {
 function setAddLoading(on) {
   const btn = $('#addSubmit');
   btn.disabled = on;
-  btn.querySelector('.btn-label').textContent = on ? '正在验证并连接…' : '登录并同步邮件';
+  btn.querySelector('.btn-label').textContent = on ? '正在验证并连接（最多 30 秒）…' : '登录并同步邮件';
   btn.querySelector('.spinner').classList.toggle('is-hidden', !on);
   // Outlook 授权按钮同样显示加载态
   const oaBtn = $('#outlookOAuthBtn');
@@ -558,7 +558,8 @@ async function submitAddAccount(ev) {
 
   setAddLoading(true);
   try {
-    const acc = await api.post('/api/accounts', body);
+    // 后端验证连接最长 30 秒；前端留 5 秒余量，服务端异常时也不会一直转圈。
+    const acc = await api.post('/api/accounts', body, 35000);
     state.accounts.push(acc);
     await enterApp(acc.id);
     toast('账号添加成功，正在后台同步邮件', 'success');

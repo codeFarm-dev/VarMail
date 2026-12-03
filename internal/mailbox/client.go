@@ -428,18 +428,27 @@ func needsIMAPID(host string) bool {
 	return false
 }
 
+// testConnectionTimeout 添加账号时验证连接的总时长上限。
+// 连不上服务器（如 foxmail 的 imap.qq.com 静默丢包）时，
+// 必须在这个时间内返回错误，否则前端「正在验证并连接…」会一直转圈。
+const testConnectionTimeout = 30 * time.Second
+
 // TestConnection 测试账号的 IMAP 连接参数是否可用（用于添加账号时校验）。
+// 复用 health 探测的 boundedConn 路径：所有 deadline 被钳制到同一个绝对截止时间，
+// 不受 go-imap 内部 SetReadDeadline(0) 覆盖，保证一定在超时内返回。
 func (m *Manager) TestConnection(a *store.Account) error {
 	cred, err := m.credential(a)
 	if err != nil {
 		return err
 	}
-	e := &connEntry{}
-	if err := e.connect(a, cred); err != nil {
-		return err
+	err = m.probeConnection(a, cred, imapDialTimeout, testConnectionTimeout)
+	if err != nil {
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline exceeded") {
+			return fmt.Errorf("连接邮箱服务器超时（%v）：服务器未响应，请检查服务器参数或稍后重试", testConnectionTimeout)
+		}
 	}
-	defer e.c.Close()
-	return e.c.Logout().Wait()
+	return err
 }
 
 // CloseAccount 关闭指定账号的持久连接并清理该账号的内存状态。
