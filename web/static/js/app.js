@@ -92,17 +92,23 @@ function esc(s) {
 }
 
 let toastTimer = null;
-function toast(msg, type) {
+function toast(msg, type, ms) {
   const t = $('#toast');
   t.textContent = msg;
   t.className = 'toast' + (type ? ' toast-' + type : '');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.add('is-hidden'), 2600);
+  // ms=0 表示常驻，直到被下一条提示替换（用于"处理中"提示）
+  if (ms === 0) return;
+  toastTimer = setTimeout(() => t.classList.add('is-hidden'), ms || 2600);
 }
 
 /* ---------------- HTTP ---------------- */
 
-async function request(method, url, body) {
+// IMAP 写操作的等待上限：邮箱服务器异常时后端可能挂起 90 秒以上，
+// 前端提前中断并提示，避免按钮点了像没反应。
+const IMAP_OP_TIMEOUT = 25000;
+
+async function request(method, url, body, timeoutMs) {
   const opt = { method, headers: {} };
   if (body instanceof FormData) {
     opt.body = body; // 浏览器自动设置 multipart boundary
@@ -110,26 +116,42 @@ async function request(method, url, body) {
     opt.headers['Content-Type'] = 'application/json';
     opt.body = JSON.stringify(body);
   }
-  const resp = await fetch(url, opt);
-  let data = null;
-  const ct = resp.headers.get('content-type') || '';
-  if (ct.includes('application/json')) data = await resp.json();
-  if (resp.status === 401 && !url.startsWith('/api/auth/')) {
-    // 会话失效：回到登录页
-    state.user = null;
-    showAuth();
-    throw new Error((data && data.error) || '登录已过期，请重新登录');
+  let timer = null;
+  if (timeoutMs) {
+    const ctl = new AbortController();
+    opt.signal = ctl.signal;
+    timer = setTimeout(() => ctl.abort(), timeoutMs);
   }
-  if (!resp.ok) {
-    const msg = data && data.error ? data.error : ('请求失败（HTTP ' + resp.status + '）');
-    throw new Error(msg);
+  try {
+    const resp = await fetch(url, opt);
+    let data = null;
+    const ct = resp.headers.get('content-type') || '';
+    if (ct.includes('application/json')) data = await resp.json();
+    if (resp.status === 401 && !url.startsWith('/api/auth/')) {
+      // 会话失效：回到登录页
+      state.user = null;
+      showAuth();
+      throw new Error((data && data.error) || '登录已过期，请重新登录');
+    }
+    if (!resp.ok) {
+      const msg = data && data.error ? data.error : ('请求失败（HTTP ' + resp.status + '）');
+      throw new Error(msg);
+    }
+    return data;
+  } catch (e) {
+    if (e.name === 'AbortError') {
+      throw new Error('邮箱服务器响应超时（' + Math.round(timeoutMs / 1000) +
+        ' 秒），操作可能未生效，请检查该邮箱账号的连接后重试');
+    }
+    throw e;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  return data;
 }
 
 const api = {
   get: (u) => request('GET', u),
-  post: (u, b) => request('POST', u, b),
+  post: (u, b, timeoutMs) => request('POST', u, b, timeoutMs),
   put: (u, b) => request('PUT', u, b),
   del: (u) => request('DELETE', u),
 };
@@ -977,14 +999,16 @@ function updateSelectBar() {
 async function markAllReadFlow() {
   if (state.view.type !== 'folder') return;
   const mailbox = state.view.mailbox;
+  toast('正在标记全部已读，请稍候…', '', 0);
   try {
-    const r = await api.post('/api/accounts/' + state.current.id + '/read-all', { mailbox });
+    const r = await api.post('/api/accounts/' + state.current.id + '/read-all',
+      { mailbox }, IMAP_OP_TIMEOUT);
     if (r.marked > 0) toast('已将 ' + r.marked + ' 封邮件全部标为已读', 'success');
     else toast('该文件夹没有未读邮件');
     state.selected.clear();
     await Promise.all([loadFolders(), loadView(true)]);
   } catch (e) {
-    toast(e.message, 'error');
+    toast('全部已读失败：' + e.message, 'error', 6000);
   }
 }
 
@@ -1007,22 +1031,30 @@ async function bulkOp(kind) {
     groups.get(k).uids.push(i.uid);
   }
 
+  // move 需要先弹文件夹选择框，等选好目的地再显示"处理中"
+  if (kind !== 'move') {
+    toast(kind === 'read' ? '正在标记已读，请稍候…' : '正在删除，请稍候…', '', 0);
+  }
   try {
     if (kind === 'read') {
       for (const g of groups.values()) {
-        await api.post('/api/accounts/' + g.acc + '/flags', { mailbox: g.mailbox, uids: g.uids, op: 'read' });
+        await api.post('/api/accounts/' + g.acc + '/flags',
+          { mailbox: g.mailbox, uids: g.uids, op: 'read' }, IMAP_OP_TIMEOUT);
       }
       toast('已标为已读', 'success');
     } else if (kind === 'delete') {
       for (const g of groups.values()) {
-        await api.post('/api/accounts/' + g.acc + '/delete', { mailbox: g.mailbox, uids: g.uids });
+        await api.post('/api/accounts/' + g.acc + '/delete',
+          { mailbox: g.mailbox, uids: g.uids }, IMAP_OP_TIMEOUT);
       }
       toast('已删除 ' + items.length + ' 封邮件', 'success');
     } else if (kind === 'move') {
       const dest = await pickFolder('移动到哪个文件夹？', null);
       if (!dest) return;
+      toast('正在移动，请稍候…', '', 0);
       for (const g of groups.values()) {
-        await api.post('/api/accounts/' + g.acc + '/move', { mailbox: g.mailbox, uids: g.uids, dest });
+        await api.post('/api/accounts/' + g.acc + '/move',
+          { mailbox: g.mailbox, uids: g.uids, dest }, IMAP_OP_TIMEOUT);
       }
       toast('已移动到「' + mailboxShortName(dest) + '」', 'success');
     }
@@ -1030,7 +1062,7 @@ async function bulkOp(kind) {
     await Promise.all([loadFolders(), loadView(true)]);
     renderReadingEmpty();
   } catch (e) {
-    toast(e.message, 'error');
+    toast('操作失败：' + e.message, 'error', 6000);
   }
 }
 
@@ -1071,7 +1103,7 @@ async function openMessage(mailboxName, uid, accId) {
   if (!m.seen) {
     m.seen = true;
     api.post('/api/accounts/' + acc + '/flags',
-      { mailbox: mailboxName, uids: [uid], op: 'read' })
+      { mailbox: mailboxName, uids: [uid], op: 'read' }, IMAP_OP_TIMEOUT)
       .then(() => loadFolders())
       .catch((e) => {
         // 标记失败：回退本地状态，让用户看到未读仍在
@@ -1241,7 +1273,7 @@ function renderAttChips(m) {
 async function toggleStar(mailboxName, uid, on) {
   try {
     await api.post('/api/accounts/' + state.current.id + '/flags',
-      { mailbox: mailboxName, uids: [uid], op: on ? 'unstar' : 'star' });
+      { mailbox: mailboxName, uids: [uid], op: on ? 'unstar' : 'star' }, IMAP_OP_TIMEOUT);
     const curId = state.current ? state.current.id : 0;
     const cached = state.messages.find(
       (x) => (x.accountId || curId) === curId && x.mailbox === mailboxName && x.uid === uid);
@@ -1268,7 +1300,7 @@ async function readingAct(act) {
       await openCompose('forward', m);
     } else if (act === 'unread') {
       await api.post('/api/accounts/' + acc + '/flags',
-        { mailbox: mb, uids: [uid], op: 'unread' });
+        { mailbox: mb, uids: [uid], op: 'unread' }, IMAP_OP_TIMEOUT);
       if (m) m.seen = false;
       renderList();
       renderReadingEmpty();
@@ -1278,7 +1310,7 @@ async function readingAct(act) {
       const dest = await pickFolder('移动到哪个文件夹？', mb);
       if (!dest) return;
       await api.post('/api/accounts/' + acc + '/move',
-        { mailbox: mb, uids: [uid], dest });
+        { mailbox: mb, uids: [uid], dest }, IMAP_OP_TIMEOUT);
       state.messages = state.messages.filter(
         (x) => !(x.accountId === acc && x.mailbox === mb && x.uid === uid));
       renderList();
@@ -1290,7 +1322,7 @@ async function readingAct(act) {
         if (!window.confirm('邮件将被彻底删除，无法恢复。确定删除吗？')) return;
       }
       await api.post('/api/accounts/' + acc + '/delete',
-        { mailbox: mb, uids: [uid] });
+        { mailbox: mb, uids: [uid] }, IMAP_OP_TIMEOUT);
       state.messages = state.messages.filter(
         (x) => !(x.accountId === acc && x.mailbox === mb && x.uid === uid));
       renderList();
@@ -1593,6 +1625,7 @@ function ensureComposeEditor() {
         contentToolbar: ['tableColumn', 'tableRow', 'mergeTableCells', 'toggleTableCaption'],
       },
       fontFamily: {
+        supportAllValues: true,
         options: [
           { title: '默认字体', model: undefined },
           '宋体, SimSun, serif',
@@ -1605,7 +1638,10 @@ function ensureComposeEditor() {
           'Courier New, Courier, monospace',
         ],
       },
-      fontSize: { options: [9, 10, 10.5, 11, 12, 14, 16, 18, 20, 24, 28] },
+      fontSize: {
+        supportAllValues: true,
+        options: [9, 10, 10.5, 11, 12, 14, 16, 18, 20, 24, 28],
+      },
       // 通用 HTML 支持：最大程度保留 Word/Excel/网页粘贴的原始标签、类名与内联样式
       htmlSupport: {
         allow: [{ name: /.*/, attributes: true, classes: true, styles: true }],
@@ -1613,24 +1649,32 @@ function ensureComposeEditor() {
     });
 
     // 粘贴预处理（view.document clipboardInput，最早阶段，data.content 还是原始 HTML 字符串）：
-    // 把 Office <style> 里的类规则内联化，再交给 PasteFromOffice，
-    // 完整保留 Excel/WPS 表格颜色边框与 Word 字体颜色。
+    // 1. 纯文本粘贴（无 text/html）保留行首缩进空格，不被浏览器的空白折叠吞掉；
+    // 2. 富文本粘贴把 Office/网页 <style> 里的类规则内联化，并统一替换 windowtext 为 #000000，
+    //    完整保留外部字体、字号、颜色、背景、边框与排版。
     editor.editing.view.document.on('clipboardInput', (evt, data) => {
-      const html = data.content;
-      if (typeof html === 'string' && /<style/i.test(html)) {
-        data.content = inlineOfficeStyles(html);
+      if (typeof data.content !== 'string') return;
+      const dt = data.dataTransfer;
+      const rawHtml = dt ? (dt.getData('text/html') || '') : '';
+      if (!rawHtml) {
+        data.content = data.content.replace(/(<p>|<br\s*\/?>)([ ]+)/gi,
+          (_, tag, sp) => tag + '&nbsp;'.repeat(sp.length));
+        return;
       }
+      let next = data.content;
+      if (/<style/i.test(next)) next = inlineOfficeStyles(next);
+      if (/windowtext/i.test(next)) next = next.replace(/windowtext/gi, '#000000');
+      data.content = next;
     }, { priority: 'highest' });
 
-    // 粘贴兜底：部分 WPS 版本剪贴板 HTML 不含 <table>，但纯文本是标准 TSV
-    // （Tab 分列、换行分行、引号包裹多行单元格），此时用 TSV 重建表格。
-    // 正常 Word/Excel（含 <table> 或富文本）走 PasteFromOffice，不受影响。
+    // 粘贴兜底：仅当剪贴板明确带有电子表格（Excel/WPS ET）标记且 HTML 不含 <table> 时，
+    // 才尝试用矩形 TSV 重建表格；普通带换行的纯文本或非表格富文本一律保持原样，绝不误建表格。
     try {
       editor.plugins.get('ClipboardPipeline').on('inputTransformation', (evt, data) => {
         const dt = data.dataTransfer;
         if (!dt) return;
         const html = dt.getData('text/html') || '';
-        if (/<table/i.test(html)) return; // 源内容本身是表格，交给 PasteFromOffice
+        if (!html || /<table/i.test(html) || !isSpreadsheetClipboardHTML(html)) return;
         const tableHTML = buildTableFromPlainText(dt.getData('text/plain') || '');
         if (tableHTML) data.content = editor.data.htmlProcessor.toView(tableHTML);
       }, { priority: 'high' });
@@ -1643,9 +1687,16 @@ function ensureComposeEditor() {
   return ckCreating;
 }
 
-// inlineOfficeStyles 把 Office 剪贴板 HTML 的 <style> 类规则内联到元素 style 属性。
-// PasteFromOffice 不解析 <style> 中的类（Excel/WPS 的颜色、Word 的直接格式多以此定义），
-// 内联后再交给 PFO 即可完整保留原始颜色与边框。返回新的 HTML 字符串。
+// isSpreadsheetClipboardHTML 判断剪贴板 HTML 是否明确来自电子表格（Excel / WPS ET）且不含 <table>。
+function isSpreadsheetClipboardHTML(html) {
+  if (!html) return false;
+  if (/Word\.Document|urn:schemas-microsoft-com:office:word/i.test(html)) return false;
+  return /urn:schemas-microsoft-com:office:excel|Excel\.Sheet|ET\.Sheet|ProgId\s*=\s*["']?ET\.Sheet|xmlns:x=|\.xl\d+\s*\{/i.test(html);
+}
+
+// inlineOfficeStyles 把剪贴板 HTML 的 <style> 类/元素规则内联到元素 style 属性。
+// CKEditor/PasteFromOffice 不解析 <style> 中的类（Excel/WPS 的颜色、Word/网页的样式多以此定义），
+// 内联后再交给编辑器即可完整保留原始颜色、字号、字体与边框。返回新的 HTML 字符串。
 function inlineOfficeStyles(html) {
   if (!/<style/i.test(html)) return html;
   const doc = new DOMParser().parseFromString(html, 'text/html');
@@ -1653,18 +1704,20 @@ function inlineOfficeStyles(html) {
   doc.querySelectorAll('style').forEach((styleEl) => {
     const css = styleEl.textContent
       .replace(/<!--|-->/g, '')
-      .replace(/\/\*[\s\S]*?\*\//g, '');
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/@(?:page|font-face|keyframes|-webkit-keyframes)\b[^{]*\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}/gi, '')
+      .replace(/@media\s+print\b[^{]*\{(?:[^{}]|\{[^{}]*\})*\}/gi, '');
     const ruleRe = /([^{}]+)\{([^{}]*)\}/g;
     let rm;
     while ((rm = ruleRe.exec(css)) !== null) {
+      const selPart = rm[1].trim();
       const props = rm[2].trim();
-      if (!props) continue;
-      rm[1].split(',').forEach((selRaw) => {
+      if (!props || selPart.startsWith('@')) continue;
+      selPart.split(',').forEach((selRaw) => {
         const sel = selRaw.trim();
-        if (!sel) return;
-        // 后代/子选择器只取最后一个简单选择器（table .xl63 → .xl63）
+        if (!sel || /::|:(?:hover|active|focus|visited|before|after)\b/i.test(sel)) return;
         const simple = sel.split(/[\s>+~]+/).pop();
-        rules.push({ simple, props: props.replace(/windowtext/gi, '#000000') });
+        rules.push({ sel, simple, props: props.replace(/windowtext/gi, '#000000') });
       });
     }
   });
@@ -1685,7 +1738,9 @@ function inlineOfficeStyles(html) {
   doc.querySelectorAll('*').forEach((el) => {
     const matched = [];
     for (const r of rules) {
-      if (matchSimple(r.simple, el)) matched.push(r.props);
+      let ok = false;
+      try { ok = el.matches(r.sel); } catch (_) { ok = matchSimple(r.simple, el); }
+      if (ok) matched.push(r.props);
     }
     if (matched.length) {
       // 元素原有内联样式优先（同名属性后者覆盖）
@@ -1693,6 +1748,29 @@ function inlineOfficeStyles(html) {
       el.setAttribute('style', matched.join(';') + (existing ? ';' + existing : ''));
     }
   });
+
+  // CKEditor 只导入 <body> 的子节点，会把 <body> 上的样式丢掉；把可继承文字样式传给直接子元素
+  if (doc.body) {
+    const bodyStyle = doc.body.getAttribute('style') || '';
+    const inheritDecls = [];
+    bodyStyle.split(';').forEach((d) => {
+      const i = d.indexOf(':');
+      if (i <= 0) return;
+      const prop = d.slice(0, i).trim().toLowerCase();
+      if (prop === 'color' || prop === 'font-family' || prop === 'font-size' || prop === 'line-height') {
+        inheritDecls.push(prop + ':' + d.slice(i + 1).trim());
+      }
+    });
+    if (inheritDecls.length) {
+      const inheritCSS = inheritDecls.join(';');
+      Array.from(doc.body.children).forEach((child) => {
+        const tag = child.tagName.toLowerCase();
+        if (tag === 'style' || tag === 'script') return;
+        const ex = child.getAttribute('style') || '';
+        child.setAttribute('style', inheritCSS + (ex ? ';' + ex : ''));
+      });
+    }
+  }
   return '<html>' + doc.documentElement.innerHTML + '</html>';
 }
 
@@ -1730,11 +1808,14 @@ function parseTSV(text) {
   return rows.filter((r) => r.some((c) => c.trim().length));
 }
 
-// buildTableFromPlainText 用 TSV 纯文本重建表格。
-// 纯文本不含任何颜色信息，仅给中性细线边框、表头浅灰加粗（不臆造原始配色）。
+// buildTableFromPlainText 用严格矩形 TSV 纯文本重建表格（仅用于电子表格兜底）。
+// 要求至少 2 行且每行列数完全一致（>= 2），防止普通带 Tab/换行的文本误触发。
 function buildTableFromPlainText(plain) {
   const rows = parseTSV(plain);
-  if (!rows || rows.length < 1 || !rows.some((r) => r.length >= 2)) return '';
+  if (!rows || rows.length < 2) return '';
+  const cols = rows[0].length;
+  if (cols < 2 || rows.some((r) => r.length !== cols)) return '';
+  if (rows.every((r) => !r[0].trim())) return '';
   const ZW = new RegExp('[\\u200B-\\u200D\\uFEFF]', 'g');
   const cellHTML = (c) => esc(c.replace(ZW, '').replace(/\r/g, '')).replace(/\n/g, '<br>');
   const cellStyle = 'border:1px solid #b6bfc8;padding:3px 8px;vertical-align:top;';
@@ -2006,23 +2087,79 @@ function renderComposeAtts() {
 function composeText(html) {
   if (!html) return '';
   const doc = new DOMParser().parseFromString(html, 'text/html');
-  // 块级元素之间补换行，保留表格/段落的可读性
-  doc.body.querySelectorAll('p,div,br,tr').forEach((n) => n.append('\n'));
+  // 块级元素之间补换行，保留表格/段落/列表的可读性
+  doc.body.querySelectorAll('p,div,br,tr,li,h1,h2,h3,h4,h5,h6,blockquote').forEach((n) => n.append('\n'));
   return (doc.body.textContent || '').replace(/\n{3,}/g, '\n\n').trim();
 }
 
-// fixPastedTables 修复 CKEditor 粘贴 Office 表格时丢失的边框宽度/样式：
-// border-style:solid 但缺 border-*-width 时浏览器按 medium(~3px) 渲染（边框过粗）；
-// 只有 border-*-color 而无 style 的边则完全不显示（边框缺失）。
-// 按单元格残留的 style/color 补回每边 0.5pt 宽度与 solid 样式，还原 Office 原始细线表格。
-function fixPastedTables(html) {
-  if (!/<table/i.test(html)) return html;
+// appendMissingStyles 把 defaults 中尚未出现在 el 内联 style 的声明补全到末尾，不覆盖已有样式。
+function appendMissingStyles(el, defaults) {
+  const raw = (el.getAttribute('style') || '').replace(/windowtext/gi, '#000000');
+  const present = new Set();
+  raw.split(';').forEach((d) => {
+    const i = d.indexOf(':');
+    if (i > 0) present.add(d.slice(0, i).trim().toLowerCase());
+  });
+  const add = [];
+  for (const [prop, val, checkRe] of defaults) {
+    if (present.has(prop)) continue;
+    if (checkRe && checkRe.test(raw)) continue;
+    add.push(prop + ':' + val);
+  }
+  if (add.length || raw !== (el.getAttribute('style') || '')) {
+    const next = add.length
+      ? (raw ? raw.replace(/;?\s*$/, ';') + add.join(';') : add.join(';'))
+      : raw;
+    if (next) el.setAttribute('style', next);
+  }
+}
+
+// normalizeComposeHTML 将编辑器 HTML 归一化为与写信预览完全一致的内联样式邮件 HTML：
+// 1. 修复粘贴 Office 表格丢失的边框宽度/样式并拆掉 <figure class="table"> 外壳（继承尺寸/对齐）；
+// 2. 为无内联样式的段落、列表、表格、标题、引用、代码块、分割线、链接与签名补齐与编辑区相同的内联样式，
+//    保证收件方看到的排版与文本框预览一致，同时不覆盖外部粘贴带入的自定义格式。
+function normalizeComposeHTML(html) {
+  if (!html) return '';
   const doc = new DOMParser().parseFromString(html, 'text/html');
-  const cells = doc.querySelectorAll('table td, table th');
-  if (!cells.length) return html;
+
+  // 1) 拆掉 CKEditor <figure class="table"> 外壳，继承其 style 与对齐类到 <table>
+  const contentTables = new Set();
+  doc.querySelectorAll('figure.table').forEach((fig) => {
+    const tbl = fig.querySelector('table');
+    if (!tbl) { fig.remove(); return; }
+    const isLayout = fig.classList.contains('layout-table') || tbl.classList.contains('layout-table');
+    if (!isLayout) contentTables.add(tbl);
+    const figStyle = fig.getAttribute('style') || '';
+    if (figStyle) {
+      const decls = [];
+      figStyle.split(';').forEach((d) => {
+        const i = d.indexOf(':');
+        if (i > 0) decls.push([d.slice(0, i).trim().toLowerCase(), d.slice(i + 1).trim()]);
+      });
+      appendMissingStyles(tbl, decls);
+    }
+    if (fig.classList.contains('table-style-align-center')) {
+      appendMissingStyles(tbl, [['margin-left', 'auto', /\bmargin\b/i], ['margin-right', 'auto', /\bmargin\b/i]]);
+    } else if (fig.classList.contains('table-style-block-align-right')) {
+      appendMissingStyles(tbl, [['margin-left', 'auto', /\bmargin\b/i], ['margin-right', '0', /\bmargin\b/i]]);
+    } else if (fig.classList.contains('table-style-align-left')) {
+      appendMissingStyles(tbl, [['float', 'left'], ['margin-right', '16px', /\bmargin\b/i]]);
+    } else if (fig.classList.contains('table-style-align-right')) {
+      appendMissingStyles(tbl, [['float', 'right'], ['margin-left', '16px', /\bmargin\b/i]]);
+    }
+    const cap = fig.querySelector(':scope > figcaption');
+    if (cap && !tbl.querySelector(':scope > caption')) {
+      const c = doc.createElement('caption');
+      c.innerHTML = cap.innerHTML;
+      c.setAttribute('style', 'caption-side:top;padding:6px;font-size:0.85em;text-align:center;');
+      tbl.prepend(c);
+    }
+    fig.replaceWith(tbl);
+  });
+
+  // 2) 表格与单元格修复 + 默认边框/内边距/表头对齐补齐
   const STYLE_KW = new Set(['none', 'hidden', 'dotted', 'dashed', 'solid', 'double', 'groove', 'ridge', 'inset', 'outset']);
   const isLen = (t) => t === '0' || /^-?\d+(\.\d+)?(px|pt|em|rem|%|ex|ch|vw|vh|cm|mm|in|pc)$/i.test(t);
-  // 展开 1-4 值 shorthand 到 [top,right,bottom,left]
   const expand4 = (v) => {
     const p = v.trim().split(/\s+/);
     if (p.length === 1) return [p[0], p[0], p[0], p[0]];
@@ -2030,74 +2167,173 @@ function fixPastedTables(html) {
     if (p.length === 3) return [p[0], p[1], p[2], p[1]];
     return [p[0], p[1], p[2], p[3]];
   };
-  cells.forEach((el) => {
-    const style = el.getAttribute('style') || '';
-    if (!/border/i.test(style)) return;
-    const decls = [];
-    style.split(';').forEach((d) => {
-      const i = d.indexOf(':');
-      if (i > 0) decls.push([d.slice(0, i).trim().toLowerCase(), d.slice(i + 1).trim()]);
-    });
-    const get = (name) => {
-      for (let k = decls.length - 1; k >= 0; k--) if (decls[k][0] === name) return decls[k][1];
-      return '';
-    };
-    // 每边的 style/width/color：显式 per-edge > border-style/width/color shorthand > border shorthand
-    const edgeStyle = ['', '', '', ''];
-    const edgeWidth = ['', '', '', ''];
-    const edgeColor = ['', '', '', ''];
-    const names = ['top', 'right', 'bottom', 'left'];
-    names.forEach((n, idx) => {
-      let s = get('border-' + n + '-style');
-      let w = get('border-' + n + '-width');
-      let c = get('border-' + n + '-color');
-      if (!s && get('border-style')) s = expand4(get('border-style'))[idx];
-      if (!w && get('border-width')) w = expand4(get('border-width'))[idx];
-      if (!c && get('border-color')) c = expand4(get('border-color'))[idx];
-      const bs = get('border');
-      if (bs && (!s || !w || !c)) {
-        bs.split(/\s+/).forEach((t) => {
-          if (!t) return;
-          if (STYLE_KW.has(t.toLowerCase())) { if (!s) s = t; }
-          else if (isLen(t)) { if (!w) w = t; }
-          else if (!c) c = t;
-        });
-      }
-      edgeStyle[idx] = s; edgeWidth[idx] = w; edgeColor[idx] = c;
-    });
-    const add = [];
-    names.forEach((n, idx) => {
-      const s = edgeStyle[idx], w = edgeWidth[idx], c = edgeColor[idx];
-      const shown = s && s.toLowerCase() !== 'none' && s.toLowerCase() !== 'hidden';
-      if (shown && !w) add.push('border-' + n + '-width:0.5pt');
-      if (!s && c) {
-        add.push('border-' + n + '-style:solid');
-        if (!w) add.push('border-' + n + '-width:0.5pt');
-      }
-    });
-    if (add.length) el.setAttribute('style', style.replace(/;?\s*$/, ';') + add.join(';'));
-  });
-  // 去掉 CKEditor 的 <figure class="table"> 外壳：邮件客户端里 figure 有默认 margin:1em 40px，
-  // 会让表格相对正文缩进、上下多出留白（编辑器里只有 .ck-content 样式兜底，邮件里没有）
-  doc.querySelectorAll('figure.table').forEach((fig) => {
-    const tbl = fig.querySelector('table');
-    if (!tbl) { fig.remove(); return; }
-    fig.replaceWith(tbl);
-  });
-  // 表格显式写 border-collapse:collapse（编辑器靠 .ck-content 样式合并边框，邮件里没有这条规则，
-  // 浏览器默认 separate 会让相邻单元格的边框叠在一起显得更粗）
+
   doc.querySelectorAll('table').forEach((tbl) => {
-    const style = tbl.getAttribute('style') || '';
-    if (/border-collapse/i.test(style)) return;
-    const add = 'border-collapse:collapse;border-spacing:0';
-    tbl.setAttribute('style', style ? style.replace(/;?\s*$/, ';') + add : add);
+    const isLayout = tbl.classList.contains('layout-table') ||
+      tbl.getAttribute('border') === '0' || tbl.getAttribute('role') === 'presentation';
+    if (!isLayout && (tbl.classList.contains('table') || contentTables.has(tbl))) {
+      contentTables.add(tbl);
+    }
+    const tDefaults = [
+      ['border-collapse', 'collapse'],
+      ['border-spacing', '0'],
+    ];
+    if (contentTables.has(tbl)) {
+      tDefaults.push(['margin', '8px 0', /\bmargin(?:-(?:top|right|bottom|left))?\s*:/i]);
+    }
+    appendMissingStyles(tbl, tDefaults);
+
+    const isContentTbl = contentTables.has(tbl) && !isLayout;
+    const noCellPad = tbl.getAttribute('cellpadding') === '0';
+    tbl.querySelectorAll('td, th').forEach((el) => {
+      let style = (el.getAttribute('style') || '').replace(/windowtext/gi, '#000000');
+      if (/border/i.test(style)) {
+        const decls = [];
+        style.split(';').forEach((d) => {
+          const i = d.indexOf(':');
+          if (i > 0) decls.push([d.slice(0, i).trim().toLowerCase(), d.slice(i + 1).trim()]);
+        });
+        const get = (name) => {
+          for (let k = decls.length - 1; k >= 0; k--) if (decls[k][0] === name) return decls[k][1];
+          return '';
+        };
+        const edgeStyle = ['', '', '', ''];
+        const edgeWidth = ['', '', '', ''];
+        const edgeColor = ['', '', '', ''];
+        const names = ['top', 'right', 'bottom', 'left'];
+        names.forEach((n, idx) => {
+          let s = get('border-' + n + '-style');
+          let w = get('border-' + n + '-width');
+          let c = get('border-' + n + '-color');
+          if (!s && get('border-style')) s = expand4(get('border-style'))[idx];
+          if (!w && get('border-width')) w = expand4(get('border-width'))[idx];
+          if (!c && get('border-color')) c = expand4(get('border-color'))[idx];
+          const bs = get('border');
+          if (bs && (!s || !w || !c)) {
+            bs.split(/\s+/).forEach((t) => {
+              if (!t) return;
+              if (STYLE_KW.has(t.toLowerCase())) { if (!s) s = t; }
+              else if (isLen(t)) { if (!w) w = t; }
+              else if (!c) c = t;
+            });
+          }
+          edgeStyle[idx] = s; edgeWidth[idx] = w; edgeColor[idx] = c;
+        });
+        const add = [];
+        names.forEach((n, idx) => {
+          const s = edgeStyle[idx], w = edgeWidth[idx], c = edgeColor[idx];
+          const shown = s && s.toLowerCase() !== 'none' && s.toLowerCase() !== 'hidden';
+          if (shown && !w) add.push('border-' + n + '-width:0.5pt');
+          if (!s && c) {
+            add.push('border-' + n + '-style:solid');
+            if (!w) add.push('border-' + n + '-width:0.5pt');
+          }
+        });
+        if (add.length) style = (style ? style.replace(/;?\s*$/, ';') : '') + add.join(';');
+      }
+      if (style) el.setAttribute('style', style);
+
+      if (isContentTbl) {
+        const cDefaults = [];
+        if (!/\bborder\b/i.test(style)) cDefaults.push(['border', '1px solid #bfbfbf', /\bborder/i]);
+        if (!noCellPad) cDefaults.push(['padding', '6px 8px', /\bpadding/i]);
+        if (el.tagName.toLowerCase() === 'th') {
+          const tr = el.parentElement;
+          const trHasBg = tr && /\bbackground/i.test(tr.getAttribute('style') || '');
+          if (!trHasBg) cDefaults.push(['background-color', '#f2f2f2', /\bbackground/i]);
+          cDefaults.push(['font-weight', '700'], ['text-align', 'left']);
+        }
+        appendMissingStyles(el, cDefaults);
+      }
+    });
   });
+
+  // 3) 段落、列表、标题、引用、代码块、分割线、链接与签名（仅补齐未显式指定的值）
+  doc.querySelectorAll('p').forEach((p) => {
+    appendMissingStyles(p, [['margin', '0', /\bmargin(?:-(?:top|bottom))?\s*:/i]]);
+  });
+  doc.querySelectorAll('ul, ol').forEach((list) => {
+    appendMissingStyles(list, [
+      ['padding-left', '24px', /\bpadding\s*:/i],
+      ['margin', '6px 0', /\bmargin(?:-(?:top|bottom))?\s*:/i],
+    ]);
+  });
+  const headingSpec = {
+    h1: ['1.6em', '0.6em 0 0.35em', '1.35'],
+    h2: ['1.35em', '0.6em 0 0.35em', '1.35'],
+    h3: ['1.15em', '0.55em 0 0.3em', '1.4'],
+    h4: ['1em', '0.5em 0 0.25em', '1.4'],
+    h5: ['1em', '0.5em 0 0.25em', '1.4'],
+    h6: ['1em', '0.5em 0 0.25em', '1.4'],
+  };
+  doc.querySelectorAll('h1, h2, h3, h4, h5, h6').forEach((h) => {
+    const spec = headingSpec[h.tagName.toLowerCase()];
+    appendMissingStyles(h, [
+      ['font-size', spec[0]],
+      ['margin', spec[1], /\bmargin(?:-(?:top|bottom))?\s*:/i],
+      ['line-height', spec[2]],
+    ]);
+  });
+  doc.querySelectorAll('blockquote').forEach((bq) => {
+    appendMissingStyles(bq, [
+      ['border-left', '3px solid #d7dee4', /\bborder(?:-left)?\s*:/i],
+      ['padding-left', '12px', /\bpadding\s*:/i],
+      ['margin', '8px 0', /\bmargin(?:-(?:top|bottom|left|right))?\s*:/i],
+      ['color', '#62748a'],
+    ]);
+  });
+  doc.querySelectorAll('pre').forEach((pre) => {
+    appendMissingStyles(pre, [
+      ['background-color', '#f4f5f6', /\bbackground/i],
+      ['border', '1px solid #c4c4c4', /\bborder/i],
+      ['border-radius', '2px'],
+      ['padding', '12px 14px', /\bpadding/i],
+      ['margin', '10px 0', /\bmargin(?:-(?:top|bottom))?\s*:/i],
+      ['white-space', 'pre-wrap'],
+      ['font-family', 'Consolas, "Courier New", monospace'],
+      ['font-size', '13.5px'],
+      ['line-height', '1.55'],
+      ['color', '#353535'],
+    ]);
+  });
+  doc.querySelectorAll('code').forEach((code) => {
+    if (code.closest('pre')) return;
+    appendMissingStyles(code, [
+      ['background-color', '#f4f5f6', /\bbackground/i],
+      ['border-radius', '2px'],
+      ['padding', '1px 4px', /\bpadding/i],
+      ['font-family', 'Consolas, "Courier New", monospace'],
+      ['font-size', '0.92em'],
+    ]);
+  });
+  doc.querySelectorAll('hr').forEach((hr) => {
+    appendMissingStyles(hr, [
+      ['border', '0', /\bborder/i],
+      ['border-top', '1px solid #d7dee4', /\bborder(?:-top)?\s*:/i],
+      ['height', '0'],
+      ['margin', '14px 0', /\bmargin(?:-(?:top|bottom))?\s*:/i],
+    ]);
+  });
+  doc.querySelectorAll('a').forEach((a) => {
+    appendMissingStyles(a, [['color', '#0078d4']]);
+  });
+  doc.querySelectorAll('.c-signature').forEach((sig) => {
+    appendMissingStyles(sig, [
+      ['margin-top', '14px', /\bmargin\b/i],
+      ['padding-top', '10px', /\bpadding\b/i],
+      ['border-top', '1px solid #e8edf0', /\bborder\b/i],
+      ['color', '#62748a'],
+      ['font-size', '13.5px'],
+      ['line-height', '1.6'],
+    ]);
+  });
+
   return doc.body.innerHTML;
 }
 
 function collectMeta() {
   [rfTo, rfCc, rfBcc].forEach((f) => f.commitRaw());
-  const html = ckEditor ? fixPastedTables(ckEditor.getData()) : '';
+  const html = ckEditor ? normalizeComposeHTML(ckEditor.getData()) : '';
   return {
     to: rfTo.values(),
     cc: rfCc.values(),

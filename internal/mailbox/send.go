@@ -267,10 +267,11 @@ func parseInputAddresses(raw []string) []*gomail.Address {
 }
 
 func wrapHTML(body string) string {
-	if strings.Contains(strings.ToLower(body), "<html") {
+	trimmed := strings.ToLower(strings.TrimSpace(body))
+	if strings.HasPrefix(trimmed, "<html") || strings.HasPrefix(trimmed, "<!doctype") {
 		return body
 	}
 	return `<!DOCTYPE html>
-<html><head><meta charset="utf-8"></head>
-<body style="word-break:break-word;">` + body + `</body></html>`
+<html><head><meta charset="utf-8"><style>body{margin:0;padding:0;}p{margin:0;}img{max-width:100%;height:auto;}</style></head>
+<body style="margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Hiragino Sans GB','Microsoft YaHei','Helvetica Neue',Helvetica,Arial,sans-serif;font-size:14.5px;line-height:1.75;color:#1f2a36;word-break:break-word;">` + body + `</body></html>`
 }

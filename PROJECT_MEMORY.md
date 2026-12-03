@@ -6,8 +6,9 @@
 
 ## 部署（用户明确要求记住，每次要求部署就执行到这里）
 
-- 正式服务器：codefarm.site，SSH 端口 50022，用户 root
-- **服务器连接信息（含密码）统一存放在项目根目录的 `server.local.txt`（用户 2026-10-19 指定）**：该文件已加入 .gitignore、绝不提交；每次部署/运维都先从这个文件读取服务器信息，不要再向用户询问密码
+- 正式服务器：主机名 `starlord-s`（或 `10.126.126.6`，EasyTier 内网直连），SSH 端口 `22`，用户 `root`（`ssh root@starlord-s` / `ssh root@10.126.126.6`；已配置本机 ED25519 公钥免密登录）
+- 注：2026-11-24 起已关闭公网 `codefarm.site:50022` 的 lucky 端口转发（Web 对外域名仍为 `codefarm.site`）；若项目根目录存在未入库的 `server.local.txt`，需同步将其中的 `HOST` 改为 `starlord-s`（或 `10.126.126.6`）、`PORT` 改为 `22`
+- **服务器连接信息（含密码）统一存放在项目根目录的 `server.local.txt`（用户 2026-10-19 指定）**：该文件已加入 .gitignore、绝不提交；每次部署/运维都先从这个文件读取服务器信息（若当前机器无该文件则直接用 `root@starlord-s:22` 免密连接），不要再向用户询问密码
 - `server.local.txt` 字段：HOST/PORT/USER/PASSWORD，以及 SERVICE=varmail、INSTALL_DIR=/opt/varmail、DATA_DIR=/var/lib/varmail、BIN_PATH、HTTP_PORT=8947
 - 服务器上已有正在运行的万脉邮箱（systemd 服务名 varmail，安装目录 /opt/varmail，数据目录 /var/lib/varmail，端口 8947），含用户正常使用的数据
 - 部署流程（用户指定，必须遵守）：先停止原有服务 → 替换二进制文件 → 再启动服务
@@ -46,6 +47,16 @@
 - 2026-10-19：写信窗口"发件人"头像配色改为跟随该账号主题色（Server 1.4.2）：renderFromPicker 里触发按钮头像与下拉各账号头像均由内联样式取 accColor(a) 的 bg/fg，取代原先固定 var(--brand)+白字；与侧边栏账号头像配色统一；index.html 的 app.js 缓存参数升为 v=20261019a
 - 2026-10-19：修复写邮件窗口粘贴的表格只能居中、无法靠左（Server 1.4.3）：根因是 CKEditor 5 内置内容样式给表格容器 `figure.table` 设了 `display:table`（收缩到内容宽）+ `.ck-content .table:not(.layout-table){margin:.9em auto}`，窄表格被 auto 边距自动居中；且 alignment（text-align）工具栏在表格内 isEnabled=false、对表格无效，界面上也没有"表格属性"按钮，所以用户没有任何手段改成靠左。修复：app.css 加 `.editor-shell .ck-content .table:not(.layout-table){margin-left:0;margin-right:auto}`（4 类选择器，特异性高于 CKEditor 内置的 3 类，压过它）→ 表格默认贴左；index.html 的 app.css 缓存参数升为 v=20261019b。已用本地测试页（%TEMP%\cktest，加载同版本 ckeditor5.umd.js）验证：修复前 figure 边距 203/203px（居中），修复后 0/406px（贴左）
 - 2026-10-19：修复"编辑时表格正常、发出去后内线变粗且整体缩进"（Server 1.4.4）：根因是编辑器里的观感由 `.ck-content` 样式提供，而这两条样式邮件客户端里没有——①`figure.table` 在邮件客户端用浏览器默认 `margin:1em 40px`，导致表格相对正文左缩进约 41px、上下各 17px 留白；②CKEditor 的 `.ck-content ... >table{border-collapse:collapse}` 缺失，客户端默认 `separate`，相邻单元格各自 1px 边框叠成 2px 的"粗线"。修复：app.js 的 fixPastedTables（发送/存草稿前对 getData() 输出做归一化）新增两步——把 `<figure class="table">` 外壳替换为其中的 `<table>`；给没有 border-collapse 的 `<table>` 补上内联 `border-collapse:collapse;border-spacing:0`。本地验证（%TEMP%\cktest2，裸渲染模拟邮件客户端）：修复前 border-collapse=separate、相邻格间隙 2px、左偏移 41px/上偏移 17px；修复后 collapse、间隙 0、偏移 1px。index.html 的 app.js 缓存参数升为 v=20261019b
+- 2026-11-24：修复粘贴纯文本误转表格，并统一外部粘贴保真度与预览/发送一致性（Server 1.4.5）：
+  1) 原 `ClipboardPipeline.inputTransformation` 的 `buildTableFromPlainText` 只要任意一行出现 `\t` 就把整段纯文本甚至富文本强行替换成 `<table>`（导致外部复制带换行的普通文本自动变表格）。现改为仅当剪贴板 HTML 明确带电子表格标记（Excel/WPS ET）且不含 `<table>`、同时纯文本为至少 2 行且每行列数一致的矩形 TSV 时才触发兜底；纯文本（无 `text/html`）直接按默认文本格式显示，并在 `clipboardInput` 保留行首缩进空格不被折叠；
+  2) `fontFamily` 与 `fontSize` 开启 `supportAllValues: true`，`inlineOfficeStyles` 跳过 `@page/@font-face/@media print`、优先用 `el.matches()` 精确匹配选择器、把 `<body>` 可继承字体/字号/颜色/行高下发到子元素，并统一替换 `windowtext` 为 `#000000`；
+  3) 统一编辑区预览与发出邮件样式：`app.css` 统一 `.editor-shell .ck-content` 基础字体为 `var(--font)`（14.5px / 行高 1.75），恢复 `* { margin:0; padding:0 }` 抹掉的 `ul/ol` 缩进与 `h1-h6` 间距，修复暗色模式 `.mail-iframe` 拼写错误为 `.mail-frame`；`app.js` 将 `fixPastedTables` 升级为 `normalizeComposeHTML`，在拆 `<figure class="table">` 时继承尺寸与对齐类、为无内联样式的 `p/ul/ol/h1-h6/blockquote/pre/code/hr/a/table/td/th/.c-signature` 补齐与编辑区一致的内联样式（不覆盖外部粘贴自带样式）；`internal/mailbox/send.go` 的 `wrapHTML` 同步设置匹配的基础字体、字号、行高与正文色。index.html 的 `app.css`、`app.js` 缓存参数升为 `v=20261124a`
+
+- 2026-12-03：修复「标记已读类操作点击后无任何提示」（Server 1.4.6）：
+  1) 根因不在代码——线上前端 app.js 与本地逐字节一致，后端 /read-all、/flags 接口在 outlook/bycctec/126 账号实测 200 且 0.08–3.2s 内返回；只有 foxmail 账号（imap.qq.com，121.14.22.61/183.47.102.176:993）TCP 可连但不返回 IMAP greeting，请求稳定挂起 100s 无响应，journalctl 全天每 8 分钟报一次 i/o timeout。两个按钮共用「先连 IMAP 设 \Seen，成功后才写本地库」路径，故一起失效。
+  2) 前端改造（app.js）：toast 增加第三参数 ms=0 表示常驻；request 增加可选 timeoutMs，用 AbortController 超时中断，超时抛中文提示「邮箱服务器响应超时（25 秒），操作可能未生效，请检查该邮箱账号的连接后重试」；新增常量 IMAP_OP_TIMEOUT=25000，所有 IMAP 写操作（read-all、flags read/unread/star、move、delete）均传该超时；read-all/多选 read/delete/move 点击后立即 toast「正在…请稍候…」（常驻直到结果提示替换），失败提示延长到 6s。index.html 的 app.js 缓存参数升为 v=20261203a。
+  3) 未改后端：web 资源 go:embed 进二进制，需重新编译部署才能让前端改动生效（版本号已升 1.4.6，待部署）。后续可考虑把 connect 阶段纳入后端总超时，避免账号锁被长期占用。
+  4) 排查时用现有会话实测触发了真实标记操作：账号1 outlook 收件箱 8 封未读被标为已读、账号2 一封被标为已读（已如实告知用户）。
 
 ## 注意事项
 
