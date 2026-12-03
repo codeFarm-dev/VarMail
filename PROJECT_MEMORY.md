@@ -80,6 +80,13 @@
   3) 前端：添加账号请求带 35s 超时（留 5s 余量），按钮文案改为「正在验证并连接（最多 30 秒）…」；缓存参数升为 v=20261203d。
   4) 新增 `internal/mailbox/test_connection_test.go`：用「接受 TCP 但永不回 greeting」的本地服务器验证 300ms 内返回错误；`go test ./...` 全通过。**尚未部署**，需重新编译部署。
 
+- 2026-12-03：优化添加邮箱页手动设置（Server 1.5.3）：
+  1) 需求：邮箱地址能自动识别服务商时，服务器参数要预填到「手动设置服务器参数」面板里；未识别则留空。
+  2) `app.js` 新增 `findPreset()`（复用 `detectHint` 的查找逻辑）与 `fillAdvancedFromEmail()`，监听 `#fEmail` 的 input 事件按域名匹配 `window.__presets`，命中则回填 IMAP/SMTP 主机、端口、加密共 6 个字段，未命中全部清空（后端仍按通用 `imap.域名/smtp.域名` 默认值处理，行为不变）。
+  3) 用 `advancedFilledDomain` 记录上次填充的域名：域名不变时不重复覆盖，避免改邮箱前缀或手动微调参数后被冲掉；`resetAddForm()` 重置该状态。
+  4) `index.html` 给两个加密下拉框加 `<option value="">请选择</option>` 作为默认项（空值后端会回落到预设加密方式）；`app.js`/`app.css` 缓存参数升为 v=20261203e。未改后端。
+  5) Node 桩测验证：qq.com 命中回填 imap.qq.com/993/ssl 与 smtp.qq.com/465/ssl；未知域名 6 项全空；同域名手动改动不被覆盖；outlook.com 回填 587/starttls。`node --check` 通过。**尚未部署**，需重新编译部署。
+
 ## 注意事项
 
 - gofmt 仓库约定 CRLF 换行，gofmt -l 会报全仓库文件属正常

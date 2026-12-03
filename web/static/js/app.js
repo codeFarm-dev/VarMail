@@ -405,6 +405,7 @@ function resetAddForm() {
   $('#presetHint').classList.add('is-hidden');
   $('#advancedBox').classList.add('is-hidden');
   $('#addError').classList.add('is-hidden');
+  advancedFilledDomain = null;
   state.newAccColor = -1;
   $('#fColorPick').innerHTML = colorPickerHTML(-1, null, '邮');
   setAddLoading(false);
@@ -424,11 +425,19 @@ function setAddLoading(on) {
   }
 }
 
+function findPreset(emailAddr) {
+  const at = emailAddr.lastIndexOf('@');
+  if (at < 0) return null;
+  const domain = emailAddr.slice(at + 1).toLowerCase();
+  if (!domain) return null;
+  return (window.__presets || []).find((x) => x.domains.some((d) => d === domain)) || null;
+}
+
 function detectHint(emailAddr) {
   const at = emailAddr.lastIndexOf('@');
   if (at < 0) return null;
   const domain = emailAddr.slice(at + 1).toLowerCase();
-  const p = (window.__presets || []).find((x) => x.domains.some((d) => d === domain));
+  const p = findPreset(emailAddr);
   if (!p) {
     return {
       name: '自定义邮箱',
@@ -446,6 +455,25 @@ function detectHint(emailAddr) {
     extra = '<br><b>Outlook 已禁用密码登录</b>，请使用下方「Microsoft 账户授权登录」按钮。';
   }
   return { name: p.name, text: '已识别为：<b>' + esc(p.name) + '</b>，服务器参数将自动填写。' + extra };
+}
+
+// 上次按邮箱域名自动填充手动设置时的域名。域名不变时不重复覆盖，
+// 避免用户调整邮箱名前缀或手动改过参数后被再次冲掉。
+let advancedFilledDomain = null;
+
+function fillAdvancedFromEmail(emailAddr) {
+  const at = emailAddr.lastIndexOf('@');
+  const domain = at >= 0 ? emailAddr.slice(at + 1).toLowerCase() : '';
+  if (domain === advancedFilledDomain) return;
+  advancedFilledDomain = domain;
+  const p = findPreset(emailAddr);
+  // 识别到服务商则按预设填好全部参数；未识别则全部留空，由后端按域名通用默认值处理。
+  $('#fImapHost').value = p ? p.imapHost : '';
+  $('#fImapPort').value = p && p.imapPort ? p.imapPort : '';
+  $('#fImapSec').value = p && p.imapSecurity ? p.imapSecurity : '';
+  $('#fSmtpHost').value = p ? p.smtpHost : '';
+  $('#fSmtpPort').value = p && p.smtpPort ? p.smtpPort : '';
+  $('#fSmtpSec').value = p && p.smtpSecurity ? p.smtpSecurity : '';
 }
 
 /* Outlook OAuth2 授权登录（Device Code Flow） */
@@ -3372,12 +3400,15 @@ function bindEvents() {
     for (const d of $('#fColorPick').querySelectorAll('.color-dot')) d.classList.toggle('is-active', d === dot);
   });
   $('#fEmail').addEventListener('input', () => {
+    const email = $('#fEmail').value.trim();
     const hint = $('#presetHint');
-    const h = detectHint($('#fEmail').value.trim());
+    const h = detectHint(email);
     if (!h) { hint.classList.add('is-hidden'); } else {
       hint.innerHTML = h.text;
       hint.classList.remove('is-hidden');
     }
+    // 识别到服务商则把服务器参数预填到手动设置里，未识别则留空
+    fillAdvancedFromEmail(email);
     // Outlook 域名：隐藏密码输入框与密码登录按钮，改为 Microsoft 授权按钮
     const domain = ($('#fEmail').value.split('@')[1] || '').toLowerCase();
     const isOutlook = ['outlook.com', 'hotmail.com', 'live.com', 'msn.com'].includes(domain);
