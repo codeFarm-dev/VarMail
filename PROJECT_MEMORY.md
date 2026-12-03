@@ -85,7 +85,8 @@
   2) `app.js` 新增 `findPreset()`（复用 `detectHint` 的查找逻辑）与 `fillAdvancedFromEmail()`，监听 `#fEmail` 的 input 事件按域名匹配 `window.__presets`，命中则回填 IMAP/SMTP 主机、端口、加密共 6 个字段，未命中全部清空（后端仍按通用 `imap.域名/smtp.域名` 默认值处理，行为不变）。
   3) 用 `advancedFilledDomain` 记录上次填充的域名：域名不变时不重复覆盖，避免改邮箱前缀或手动微调参数后被冲掉；`resetAddForm()` 重置该状态。
   4) `index.html` 给两个加密下拉框加 `<option value="">请选择</option>` 作为默认项（空值后端会回落到预设加密方式）；`app.js`/`app.css` 缓存参数升为 v=20261203e。未改后端。
-  5) Node 桩测验证：qq.com 命中回填 imap.qq.com/993/ssl 与 smtp.qq.com/465/ssl；未知域名 6 项全空；同域名手动改动不被覆盖；outlook.com 回填 587/starttls。`node --check` 通过。**尚未部署**，需重新编译部署。
+  5) Node 桩测验证：qq.com 命中回填 imap.qq.com/993/ssl 与 smtp.qq.com/465/ssl；未知域名 6 项全空；同域名手动改动不被覆盖；outlook.com 回填 587/starttls。`node --check` 通过。
+  6) 已部署（2026-12-03 20:07）：交叉编译后按「停服 → 备份 → 替换 → 启动」流程上线，原二进制备份为 `/opt/varmail/varmail.bak-20261203-200731`；本次线上从 1.5.1 直接升到 1.5.3（含此前未部署的 1.5.2 连接超时修复）。验证：服务 active（PID 1008507）、HTTP 200、首页缓存参数 v=20261203e、运行二进制含 1.5.3、journalctl 重启日志干净无报错。
 
 ## 注意事项
 
