@@ -655,9 +655,17 @@ function isActiveStarred(accId) {
   return state.view.type === 'starred' && state.current && state.current.id === accId;
 }
 
+function isJunkFolder(f) {
+  if (!f) return false;
+  if (f.special === 'junk') return true;
+  const re = /^(junk|junk e-?mail|spam|bulk mail|垃圾邮件|垃圾信箱|垃圾箱)$/i;
+  return re.test(String(f.displayName || '').trim()) || re.test(String(f.name || '').trim());
+}
+
 function folderItemHTML(accId, f) {
+  const muted = isJunkFolder(f) ? ' is-muted' : '';
   const badge = f.unread > 0
-    ? `<span class="fi-badge">${f.unread > 999 ? '999+' : f.unread}</span>`
+    ? `<span class="fi-badge${muted}">${f.unread > 999 ? '999+' : f.unread}</span>`
     : '';
   return `<button class="folder-item ${isActiveFolder(accId, f.name) ? 'is-active' : ''}" data-acc="${accId}" data-folder="${esc(f.name)}">
     ${folderIcon(f.special)}
