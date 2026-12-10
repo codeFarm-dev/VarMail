@@ -146,6 +146,12 @@
   4) 同步更新 `README.md` 与 `PROJECT_MEMORY.md` 的版本号规则说明；重新编译内嵌客户端 `assets/varmail-notifier.exe`；`go test ./... -count=1` 与 `go build ./...` 全部通过。
   5) 已部署（2026-12-10 16:00）：交叉编译 Linux amd64（sha256 `89a5ffa0…`，26.6MB），按「备份 → 停服 → 替换 → 启动」上线至 `starlord-s`；服务 `active`（PID `1041463`）、HTTP `200`、二进制含 `1.0.0.0`。
 
+- 2026-12-10：优化邮件阅读区 HTML iframe 高度自适应与布局（Server `1.0.0.1`）：
+  1) `web/static/css/app.css` 将 `.reading-inner` 与 `.mail-frame-wrap` 改为 Flex 纵向布局（`min-height: 100%` / `flex: 1`），`.mail-frame` 设为 `display: block; flex: 1 0 auto; min-height: 240px`，移除 `.mail-text` 多余顶边距。
+  2) `web/static/js/app.js` 重构 `renderReading` 中 HTML 邮件 iframe 的高度计算：不再等待所有远程图片 `load` 才调整高度，通过 `requestAnimationFrame`（`watchDoc`）在 `srcdoc` 文档解析后立即绑定 `DOMContentLoaded`、图片 `load`/`error` 与 `ResizeObserver`，测量时先归零高度并保持滚动位置 `scrollTop` 不跳动。
+  3) `web/index.html` 的 `app.css` / `app.js` 缓存参数升为 `v=20261210e`；`go test ./... -count=1` 与 `go build ./...` 全部通过。
+  4) 已部署（2026-12-10 16:36）：交叉编译 Linux amd64（sha256 `df31a057…`，26.6MB），按「备份 → 停服 → 替换 → 启动」上线至 `starlord-s`；服务 `active`（PID `1041668`）、HTTP `200`、首页含 `v=20261210e`（2 处）、二进制含 `1.0.0.1`。
+
 ## 注意事项
 
 - gofmt 仓库约定 CRLF 换行，gofmt -l 会报全仓库文件属正常

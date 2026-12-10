@@ -1359,28 +1359,107 @@ function renderReading(m) {
     frame.referrerPolicy = 'no-referrer';
     wrap.appendChild(frame);
 
+    const initialDoc = frame.contentDocument;
+    let boundDoc = null;
+    let ro = null;
+    let rafId = 0;
+    let watchRafId = 0;
+
+    const cleanup = () => {
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      if (watchRafId) { cancelAnimationFrame(watchRafId); watchRafId = 0; }
+      if (ro) { ro.disconnect(); ro = null; }
+    };
+
     const resize = () => {
+      if (!frame.isConnected) { cleanup(); return; }
       try {
         const doc = frame.contentDocument;
-        frame.style.height = 'auto';
-        frame.style.height = (doc.documentElement.scrollHeight || doc.body.scrollHeight) + 'px';
+        if (!doc || !doc.documentElement) return;
+        const prevScrollTop = inner.scrollTop;
+        frame.style.height = '0px';
+        const h = Math.max(
+          doc.documentElement.scrollHeight || 0,
+          doc.body ? doc.body.scrollHeight : 0
+        );
+        if (h > 0) frame.style.height = h + 'px';
+        if (inner.scrollTop !== prevScrollTop) inner.scrollTop = prevScrollTop;
       } catch (_) { /* 跨域时忽略 */ }
     };
-    frame.addEventListener('load', () => {
-      resize();
-      const doc = frame.contentDocument;
-      if (doc) {
-        doc.addEventListener('click', (e) => {
-          const a = e.target.closest('a');
-          if (a) { a.target = '_blank'; a.rel = 'noopener noreferrer'; }
-        });
+
+    const scheduleResize = () => {
+      if (rafId || !frame.isConnected) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        resize();
+      });
+    };
+
+    const bindDoc = (force) => {
+      if (!frame.isConnected) { cleanup(); return false; }
+      let doc;
+      try {
+        doc = frame.contentDocument;
+      } catch (_) {
+        return false;
       }
-      // 图片陆续加载后重新计算高度
-      frame.contentDocument.querySelectorAll('img').forEach((im) =>
-        im.addEventListener('load', resize));
-      setTimeout(resize, 400);
+      if (!doc || (!force && doc === initialDoc) || !doc.body) return false;
+      if (doc === boundDoc) {
+        scheduleResize();
+        return true;
+      }
+      boundDoc = doc;
+
+      doc.addEventListener('click', (e) => {
+        const a = e.target.closest('a');
+        if (a) { a.target = '_blank'; a.rel = 'noopener noreferrer'; }
+      });
+
+      const bindImages = () => {
+        doc.querySelectorAll('img').forEach((im) => {
+          if (im.dataset._vResizeBound || im.complete) return;
+          im.dataset._vResizeBound = '1';
+          im.addEventListener('load', scheduleResize, { once: true });
+          im.addEventListener('error', scheduleResize, { once: true });
+        });
+      };
+
+      if (doc.readyState === 'loading') {
+        doc.addEventListener('DOMContentLoaded', () => {
+          bindImages();
+          resize();
+        }, { once: true });
+      }
+      bindImages();
+
+      if (typeof ResizeObserver !== 'undefined') {
+        if (ro) ro.disconnect();
+        ro = new ResizeObserver(scheduleResize);
+        ro.observe(doc.body);
+      }
+
+      resize();
+      return true;
+    };
+
+    // srcdoc 会异步切换为新文档：不等远程图片等资源全部 load 完，文档一解析就立刻撑开高度
+    const watchDoc = () => {
+      watchRafId = 0;
+      if (!frame.isConnected) { cleanup(); return; }
+      if (!bindDoc(false)) {
+        watchRafId = requestAnimationFrame(watchDoc);
+      }
+    };
+
+    frame.addEventListener('load', () => {
+      if (watchRafId) { cancelAnimationFrame(watchRafId); watchRafId = 0; }
+      bindDoc(true);
+      resize();
+      setTimeout(resize, 200);
     });
+
     frame.srcdoc = m.bodyHtml;
+    watchRafId = requestAnimationFrame(watchDoc);
   } else {
     wrap.appendChild(el('div', 'mail-text', esc(m.bodyText || '(这封邮件没有正文内容)')));
   }
