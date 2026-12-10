@@ -1464,6 +1464,8 @@ func (m *Manager) MoveMessages(a *store.Account, mailboxName string, uids []uint
 	if strings.TrimSpace(dest) == "" {
 		return errors.New("目标文件夹不能为空")
 	}
+	var dstUIDBySrc map[uint32]uint32
+	var dstUIDValidity uint32
 	err := m.withClientTimeout(a, userOpTimeout, func(c *imapclient.Client) error {
 		if _, err := c.Select(mailboxName, nil).Wait(); err != nil {
 			return err
@@ -1495,13 +1497,16 @@ func (m *Manager) MoveMessages(a *store.Account, mailboxName string, uids []uint
 			return err
 		}
 
-		// 移动完成后，在目标文件夹为原本已读的邮件补设 \Seen。
+		// 移动完成后，在目标文件夹为原本已读的邮件补设 \Seen，并记录源→目标 UID 映射。
 		// COPYUID 响应里源/目标 UID 列表按相同顺序一一对应。
 		if srcFlat && md != nil {
+			dstUIDValidity = md.UIDValidity
 			if dstSet, ok := md.DestUIDs.(imap.UIDSet); ok {
 				if dstUIDs, dstFlat := dstSet.Nums(); dstFlat && len(dstUIDs) == len(srcUIDs) {
+					dstUIDBySrc = make(map[uint32]uint32, len(srcUIDs))
 					mark := imap.UIDSet{}
 					for i, su := range srcUIDs {
+						dstUIDBySrc[uint32(su)] = uint32(dstUIDs[i])
 						if seenSet[uint32(su)] {
 							mark.AddNum(dstUIDs[i])
 						}
@@ -1522,7 +1527,22 @@ func (m *Manager) MoveMessages(a *store.Account, mailboxName string, uids []uint
 	if err != nil {
 		return err
 	}
-	return m.store.DeleteMessages(a.ID, mailboxName, uids)
+
+	// 若本地目标文件夹已有不同的 UIDVALIDITY，则不写入新 UID 映射，避免错位。
+	if len(dstUIDBySrc) > 0 && dstUIDValidity != 0 {
+		if df, ferr := m.store.GetFolder(a.ID, dest); ferr == nil && df.UIDValidity != 0 && df.UIDValidity != dstUIDValidity {
+			dstUIDBySrc = nil
+		}
+	}
+
+	if err := m.store.MoveMessages(a.ID, mailboxName, dest, uids, dstUIDBySrc); err != nil {
+		return err
+	}
+	_ = m.store.RefreshUnread(a.ID, mailboxName)
+	if len(dstUIDBySrc) > 0 {
+		_ = m.store.RefreshUnread(a.ID, dest)
+	}
+	return nil
 }
 
 // DeleteMessages 删除邮件：非垃圾箱/回收站中的邮件移动到回收站；

@@ -639,6 +639,7 @@ const ICON = {
   forward: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m18.5 7 4 4-4 4" opacity=".3"/><path d="M16 7l5 5-5 5"/><path d="M3 12h18"/></svg>',
   unread: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2" fill="currentColor" fill-opacity=".2" stroke="none"/><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-10 5L2 7"/></svg>',
   move: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9L9.6 4H4a2 2 0 0 0-2 2v12c0 1.1.9 2 2 2Z" fill="currentColor" fill-opacity=".2" stroke="none"/><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9L9.6 4H4a2 2 0 0 0-2 2v12c0 1.1.9 2 2 2Z"/><path d="M12 11v6"/><path d="m9 14 3 3 3-3"/></svg>',
+  notJunk: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" fill="currentColor" fill-opacity=".2" stroke="none"/><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>',
   warn: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" fill="currentColor" fill-opacity=".18" stroke="none"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/></svg>',
 };
 
@@ -660,6 +661,21 @@ function isJunkFolder(f) {
   if (f.special === 'junk') return true;
   const re = /^(junk|junk e-?mail|spam|bulk mail|垃圾邮件|垃圾信箱|垃圾箱)$/i;
   return re.test(String(f.displayName || '').trim()) || re.test(String(f.name || '').trim());
+}
+
+function isJunkMailbox(mailboxName, accId) {
+  if (!mailboxName) return false;
+  const folders = (accId && state.foldersMap[accId]) || state.folders || [];
+  const f = folders.find((x) => x.name === mailboxName);
+  if (f) return isJunkFolder(f);
+  return /^(junk|junk e-?mail|spam|bulk mail|垃圾邮件|垃圾信箱|垃圾箱)$/i.test(String(mailboxName).trim());
+}
+
+function inboxFolderName(accId) {
+  const folders = (accId && state.foldersMap[accId]) || state.folders || [];
+  const inbox = folders.find((f) => f.special === 'inbox') ||
+    folders.find((f) => f.name.toUpperCase() === 'INBOX');
+  return inbox ? inbox.name : 'INBOX';
 }
 
 function folderItemHTML(accId, f) {
@@ -1114,6 +1130,16 @@ function updateSelectBar() {
   const readAllBtn = bar.querySelector('[data-bulk="read-all"]');
   if (readAllBtn) readAllBtn.style.display =
     state.view.type === 'folder' ? '' : 'none';
+
+  // “移出垃圾箱”在垃圾邮件文件夹，或跨视图所选邮件均在垃圾邮件文件夹时可用
+  const notJunkBtn = bar.querySelector('[data-bulk="not-junk"]');
+  if (notJunkBtn) {
+    const curAccId = state.current ? state.current.id : 0;
+    const inJunkView = state.view.type === 'folder' && isJunkMailbox(state.view.mailbox, curAccId);
+    const allSelJunk = n > 0 && Array.from(state.selected.values())
+      .every((i) => isJunkMailbox(i.mailbox, i.acc || curAccId));
+    notJunkBtn.style.display = (inJunkView || allSelJunk) ? '' : 'none';
+  }
 }
 
 async function markAllReadFlow() {
@@ -1153,7 +1179,12 @@ async function bulkOp(kind) {
 
   // move 需要先弹文件夹选择框，等选好目的地再显示"处理中"
   if (kind !== 'move') {
-    toast(kind === 'read' ? '正在标记已读，请稍候…' : '正在删除，请稍候…', '', 0);
+    toast(
+      kind === 'read' ? '正在标记已读，请稍候…' :
+      kind === 'not-junk' ? '正在移出垃圾箱，请稍候…' :
+      '正在删除，请稍候…',
+      '', 0
+    );
   }
   try {
     if (kind === 'read') {
@@ -1162,6 +1193,13 @@ async function bulkOp(kind) {
           { mailbox: g.mailbox, uids: g.uids, op: 'read' }, IMAP_OP_TIMEOUT);
       }
       toast('已标为已读', 'success');
+    } else if (kind === 'not-junk') {
+      for (const g of groups.values()) {
+        const dest = inboxFolderName(g.acc);
+        await api.post('/api/accounts/' + g.acc + '/move',
+          { mailbox: g.mailbox, uids: g.uids, dest }, IMAP_OP_TIMEOUT);
+      }
+      toast('已将 ' + items.length + ' 封邮件移出垃圾箱至「收件箱」', 'success');
     } else if (kind === 'delete') {
       for (const g of groups.values()) {
         await api.post('/api/accounts/' + g.acc + '/delete',
@@ -1270,6 +1308,8 @@ function renderReading(m) {
   const r = $('#reading');
   r.innerHTML = '';
 
+  const inJunk = isJunkMailbox(m.mailbox, m.accountId);
+
   // 工具栏
   const bar = el('div', 'reading-toolbar');
   bar.innerHTML =
@@ -1281,6 +1321,7 @@ function renderReading(m) {
      <button class="tool-btn" data-act="forward">${ICON.forward}<span>转发</span></button>
      <span class="tool-sep"></span>
      <button class="tool-btn" data-act="unread">${ICON.unread}<span>标为未读</span></button>
+     ${inJunk ? `<button class="tool-btn is-brand" data-act="notJunk" title="移出垃圾箱并移至收件箱">${ICON.notJunk}<span>移出垃圾箱</span></button>` : ''}
      <button class="tool-btn" data-act="move">${ICON.move}<span>移动到</span></button>
      <span class="tool-spacer"></span>
      <button class="tool-btn is-danger" data-act="delete">
@@ -1291,6 +1332,11 @@ function renderReading(m) {
   // 内容
   const inner = el('div', 'reading-scroll');
   inner.innerHTML = `<div class="reading-inner">
+    ${inJunk ? `<div class="junk-banner">
+      <span class="junk-banner-ic">${ICON.junk}</span>
+      <span class="junk-banner-text">此邮件当前位于垃圾邮件文件夹中</span>
+      <button type="button" class="junk-banner-btn" data-act="notJunk">移出垃圾箱</button>
+    </div>` : ''}
     <h1 class="reading-subject">${esc(m.subject || '(无主题)')}</h1>
     <div class="sender-block">
       ${avatarHTML(addrName(m), 'av-lg')}
@@ -1426,6 +1472,17 @@ async function readingAct(act) {
       renderReadingEmpty();
       loadFolders();
       toast('已标为未读', 'success');
+    } else if (act === 'notJunk') {
+      const dest = inboxFolderName(acc);
+      toast('正在移出垃圾箱，请稍候…', '', 0);
+      await api.post('/api/accounts/' + acc + '/move',
+        { mailbox: mb, uids: [uid], dest }, IMAP_OP_TIMEOUT);
+      state.messages = state.messages.filter(
+        (x) => !(x.accountId === acc && x.mailbox === mb && x.uid === uid));
+      renderList();
+      renderReadingEmpty();
+      loadFolders();
+      toast('已移出垃圾箱至「收件箱」', 'success');
     } else if (act === 'move') {
       const dest = await pickFolder('移动到哪个文件夹？', mb);
       if (!dest) return;

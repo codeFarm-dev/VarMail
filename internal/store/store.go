@@ -984,6 +984,44 @@ func (s *Store) DeleteMessages(accountID int64, mailbox string, uids []uint32) e
 	return tx.Commit()
 }
 
+// MoveMessages 同步本地缓存中的邮件移动：若服务端通过 COPYUID 返回了目标 UID，
+// 则将源记录直接迁至目标文件夹的新 UID，避免目标文件夹在下次同步前看不到该邮件；
+// 否则删除源记录等待下次同步拉取。
+func (s *Store) MoveMessages(accountID int64, srcMailbox, destMailbox string, uids []uint32, dstUIDBySrc map[uint32]uint32) error {
+	if len(uids) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, srcUID := range uids {
+		if dstUID, ok := dstUIDBySrc[srcUID]; ok && dstUID > 0 {
+			if _, err := tx.Exec(
+				`DELETE FROM messages WHERE account_id=? AND mailbox=? AND uid=?`,
+				accountID, destMailbox, dstUID,
+			); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(
+				`UPDATE messages SET mailbox=?, uid=?, updated_at=? WHERE account_id=? AND mailbox=? AND uid=?`,
+				destMailbox, dstUID, time.Now().Unix(), accountID, srcMailbox, srcUID,
+			); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.Exec(
+				`DELETE FROM messages WHERE account_id=? AND mailbox=? AND uid=?`,
+				accountID, srcMailbox, srcUID,
+			); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
 // DeleteFolderCache 清空某文件夹的邮件缓存。
 func (s *Store) DeleteFolderCache(accountID int64, mailbox string) error {
 	_, err := s.db.Exec(`DELETE FROM messages WHERE account_id=? AND mailbox=?`, accountID, mailbox)

@@ -121,6 +121,12 @@
   3) `web/index.html` 将 `app.css`/`app.js` 缓存参数升为 `v=20261210a`。
   4) 已部署（2026-12-10 14:02）：交叉编译 Linux amd64（sha256 `4f1e522f…`，33.3MB），按「备份 → 停服 → 替换 → 启动」上线至 `starlord-s`，备份 `/opt/varmail/varmail.bak-20261210-140209`；服务 `active`（PID `1040404`）、HTTP `200`、首页含 `v=20261210a`、二进制含 `1.5.7`。
 
+- 2026-12-10：新增「将邮件移出垃圾邮箱」功能（Server 1.5.8）：
+  1) 前端（`web/static/js/app.js`、`web/index.html`、`web/static/css/app.css`）：新增 `isJunkMailbox(mailboxName, accId)` 与 `inboxFolderName(accId)`；在垃圾邮件阅读区工具栏新增「移出垃圾箱」按钮，正文顶部新增垃圾邮件提示横幅及快捷「移出垃圾箱」按钮；批量操作栏在垃圾邮件夹或选中邮件均为垃圾邮件时显示「移出垃圾箱」图标按钮，一键将单封/多封邮件移至对应账号的收件箱；`app.css`/`app.js` 缓存参数升为 `v=20261210b`。
+  2) 后端（`internal/mailbox/client.go`、`internal/store/store.go`）：优化 `MoveMessages`，在 IMAP `MOVE` 返回 `COPYUID` 且目标文件夹 `UIDVALIDITY` 一致时，直接将本地 SQLite 缓存迁移至目标文件夹新 UID（无 `COPYUID` 时退化为删除源缓存），并立即刷新源/目标文件夹未读计数，确保移出后切到收件箱立即可见且侧边栏未读角标实时更新。
+  3) 测试：新增 `internal/store/move_test.go`，`go test ./... -count=1` 与 `go build ./...` 全部通过。
+  4) 已部署（2026-12-10 15:17）：交叉编译 Linux amd64（sha256 `771f859a…`，33.3MB），按「备份 → 停服 → 替换 → 启动」上线至 `starlord-s`，备份 `/opt/varmail/varmail.bak-20261210-151701`；服务 `active`（PID `1041082`）、HTTP `200`、首页含 `v=20261210b`（2 处）、二进制含 `1.5.8`。
+
 ## 注意事项
 
 - gofmt 仓库约定 CRLF 换行，gofmt -l 会报全仓库文件属正常
