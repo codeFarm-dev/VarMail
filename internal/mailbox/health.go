@@ -18,6 +18,7 @@ import (
 	"varmail/internal/mailbox/sasl"
 	"varmail/internal/preset"
 	"varmail/internal/store"
+	"varmail/internal/version"
 )
 
 const (
@@ -101,6 +102,9 @@ func (m *Manager) CheckConnection(a *store.Account) store.AccountHealth {
 		err = m.probeConnection(a, cred, healthProbeDial, healthCheckTimeout)
 	}
 	m.recordHealth(a.ID, err)
+	if err == nil {
+		m.resetBackoff(a.ID)
+	}
 	return m.Health(a.ID)
 }
 
@@ -143,6 +147,12 @@ func (m *Manager) probeConnection(a *store.Account, cred string, dialTimeout, to
 	}
 	defer c.Close()
 
+	// 必须先等待服务端 greeting（* OK ...）再发送 LOGIN，
+	// 否则 QQ/Foxmail 等防抢跑服务端会静默丢弃提前发出的 LOGIN 导致超时。
+	if err := c.WaitGreeting(); err != nil {
+		return fmt.Errorf("等待邮件服务器响应失败（%s）：%w", addr, err)
+	}
+
 	username := a.Username
 	if username == "" {
 		username = a.Email
@@ -157,9 +167,11 @@ func (m *Manager) probeConnection(a *store.Account, cred string, dialTimeout, to
 		}
 	}
 	if needsIMAPID(a.IMAPHost) {
-		if _, err := c.ID(&imap.IDData{Name: "Varmail", Version: "1.0", Vendor: "Varmail"}).Wait(); err != nil {
+		if _, err := c.ID(&imap.IDData{Name: "Varmail", Version: version.Server, Vendor: "Varmail"}).Wait(); err != nil {
 			return fmt.Errorf("IMAP 身份注册失败：%w", err)
 		}
+	} else if supportsOptionalIMAPID(a.IMAPHost) && c.Caps().Has(imap.CapID) {
+		_, _ = c.ID(&imap.IDData{Name: "Varmail", Version: version.Server, Vendor: "Varmail"}).Wait()
 	}
 	_ = c.Logout().Wait()
 	return nil

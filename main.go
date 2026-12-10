@@ -162,11 +162,11 @@ func resolveDataDir(explicit string) string {
 // 但国内邮箱服务商对同 IP 连接数敏感，故保留上限防止连接过多被风控。
 const maxConcurrentAccountSync = 4
 
-// backgroundSync 每 1 分钟为全部账号执行一次增量同步。
-// 账号之间并行同步，且每轮独立调度：卡住的账号不会延迟其他账号的下一轮同步。
-// TrySyncAccount 用 TryLock 保证同一账号不会被两轮同时同步。
+// backgroundSync 按 mailbox.BackgroundSyncInterval（默认 3 分钟）为全部账号执行增量同步。
+// 账号之间并行同步，且每轮独立调度：卡住的账号不会延迟其他账号的下一轮同步；
+// TrySyncAccount 内置账号锁与连续失败指数退避，防止被限流账号持续重连加重风控。
 func backgroundSync(st *store.Store, mgr *mailbox.Manager) {
-	ticker := time.NewTicker(1 * time.Minute)
+	ticker := time.NewTicker(mailbox.BackgroundSyncInterval)
 	defer ticker.Stop()
 
 	for range ticker.C {

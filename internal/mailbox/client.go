@@ -33,6 +33,7 @@ import (
 	varmailoauth2 "varmail/internal/oauth2"
 	"varmail/internal/preset"
 	"varmail/internal/store"
+	"varmail/internal/version"
 )
 
 // Manager 管理全部账号的 IMAP 连接与邮件操作。
@@ -54,6 +55,12 @@ type Manager struct {
 	healthMu sync.RWMutex
 	health   map[int64]*store.AccountHealth
 
+	// 防风控节流状态：账号失败退避、文件夹 LIST 缓存时间、文件夹深度对齐时间。
+	throttleMu   sync.Mutex
+	backoffs     map[int64]*accountBackoff
+	lastListAt   map[int64]time.Time
+	lastDeepSync map[deepSyncKey]time.Time
+
 	// OnNewMail 在增量同步发现新邮件时触发（由上层注入，可为 nil）。
 	// 仅在常规增量同步（非首次/非异常回退）时、针对未读邮件触发。
 	OnNewMail func(NewMailEvent)
@@ -73,12 +80,15 @@ type NewMailEvent struct {
 // NewManager 创建 Manager。
 func NewManager(st *store.Store, c *cryptox.Cipher) *Manager {
 	return &Manager{
-		store:    st,
-		cipher:   c,
-		entries:  map[int64]*connEntry{},
-		locks:    map[int64]*sync.Mutex{},
-		progress: map[int64]*SyncProgress{},
-		health:   map[int64]*store.AccountHealth{},
+		store:        st,
+		cipher:       c,
+		entries:      map[int64]*connEntry{},
+		locks:        map[int64]*sync.Mutex{},
+		progress:     map[int64]*SyncProgress{},
+		health:       map[int64]*store.AccountHealth{},
+		backoffs:     map[int64]*accountBackoff{},
+		lastListAt:   map[int64]time.Time{},
+		lastDeepSync: map[deepSyncKey]time.Time{},
 	}
 }
 
@@ -259,8 +269,13 @@ func (m *Manager) withClient(a *store.Account, fn func(c *imapclient.Client) err
 // 让重连逻辑在下一轮恢复，避免永久占用账号锁。
 func (m *Manager) withClientTimeout(a *store.Account, total time.Duration, fn func(c *imapclient.Client) error) (err error) {
 	// 同步、打开邮件、标记等操作共用此入口：无论在哪里失败，都更新账号健康状态，
-	// 前端据此在侧栏标出连不上服务器的邮箱。
-	defer func() { m.recordHealth(a.ID, err) }()
+	// 前端据此在侧栏标出连不上服务器的邮箱；成功时顺便清除该账号的失败退避。
+	defer func() {
+		m.recordHealth(a.ID, err)
+		if err == nil {
+			m.resetBackoff(a.ID)
+		}
+	}()
 
 	e := m.getEntry(a.ID)
 	e.mu.Lock()
@@ -285,7 +300,9 @@ func (m *Manager) withClientTimeout(a *store.Account, total time.Duration, fn fu
 		}
 	}
 
+	justConnected := false
 	if e.c == nil {
+		justConnected = true
 		var (
 			cred    string
 			credErr error
@@ -314,11 +331,16 @@ func (m *Manager) withClientTimeout(a *store.Account, total time.Duration, fn fu
 		}
 	}
 	if err := run(e.c); err != nil {
-		// 连接可能已中断：关闭、重连、重试一次
+		// 先释放异常连接。
 		if e.c != nil {
 			e.c.Close()
 		}
 		e.c = nil
+		// 仅在复用旧持久连接且非超时错误时自动重连重试一次；
+		// 刚建连就失败或服务端超时（可能是限流/静默丢包）时不再立即二次重连，避免加重风控。
+		if justConnected || isTimeoutError(err) {
+			return err
+		}
 		cred, credErr := m.credential(a)
 		if credErr != nil {
 			return credErr
@@ -374,6 +396,14 @@ func (e *connEntry) connect(a *store.Account, password string) error {
 		c = imapclient.New(&idleTimeoutConn{Conn: rawConn}, opts)
 	}
 
+	// imapclient.New 不会自动等待服务端 greeting（* OK ...）；
+	// QQ/Foxmail 等服务端启用了防抢跑保护（early-talker），在收到 greeting 前发出的
+	// LOGIN 会被直接静默丢弃导致连接挂起超时。必须在发任何命令前显式 WaitGreeting。
+	if err := c.WaitGreeting(); err != nil {
+		c.Close()
+		return fmt.Errorf("等待邮件服务器响应失败（%s）：%w", addr, err)
+	}
+
 	username := a.Username
 	if username == "" {
 		username = a.Email
@@ -400,12 +430,19 @@ func (e *connEntry) connect(a *store.Account, password string) error {
 	if needsIMAPID(a.IMAPHost) {
 		if _, err := c.ID(&imap.IDData{
 			Name:    "Varmail",
-			Version: "1.0",
+			Version: version.Server,
 			Vendor:  "Varmail",
 		}).Wait(); err != nil {
 			c.Close()
 			return fmt.Errorf("IMAP 身份注册失败：%w", err)
 		}
+	} else if supportsOptionalIMAPID(a.IMAPHost) && c.Caps().Has(imap.CapID) {
+		// QQ / Foxmail 等在支持 ID 扩展时主动声明客户端身份，失败不影响连接。
+		_, _ = c.ID(&imap.IDData{
+			Name:    "Varmail",
+			Version: version.Server,
+			Vendor:  "Varmail",
+		}).Wait()
 	}
 
 	e.c = c
@@ -460,13 +497,14 @@ func (m *Manager) CloseAccount(id int64) {
 	delete(m.entries, id)
 	m.mu.Unlock()
 
-	// 健康状态与同步进度都以账号 ID 索引，账号删除后不再需要。
+	// 健康状态、同步进度与节流状态都以账号 ID 索引，账号删除后不再需要。
 	m.healthMu.Lock()
 	delete(m.health, id)
 	m.healthMu.Unlock()
 	m.progMu.Lock()
 	delete(m.progress, id)
 	m.progMu.Unlock()
+	m.clearThrottleState(id)
 
 	if e == nil {
 		return
@@ -516,49 +554,79 @@ type SyncResult struct {
 
 // syncAccountLocked 同步账号：刷新文件夹列表、各文件夹邮件与未读数。
 // prog 非 nil 时按文件夹维度汇报进度（用于“收取所有”的首次同步）。
-// opTimeout 限制整轮同步的墙钟时长。
+// opTimeout 限制整轮同步的墙钟时长；fullSync 为 false 时启用后台节流策略
+// （复用短期 LIST 缓存、非 INBOX 降频、STATUS 无变化快速跳过），手动/首次同步传 true。
 // 调用方必须持有该账号的同步锁。
-func (m *Manager) syncAccountLocked(a *store.Account, prog *SyncProgress, opTimeout time.Duration) (*SyncResult, error) {
+func (m *Manager) syncAccountLocked(a *store.Account, prog *SyncProgress, opTimeout time.Duration, fullSync bool) (*SyncResult, error) {
 	res := &SyncResult{}
 	err := m.withClientTimeout(a, opTimeout, func(c *imapclient.Client) error {
-		mailboxes, err := c.List("", "*", nil).Collect()
-		if err != nil {
-			return fmt.Errorf("获取文件夹列表失败：%w", err)
+		now := time.Now()
+		var syncable []string
+		cachedMap := map[string]*store.Folder{}
+
+		if cached, cerr := m.store.ListFolders(a.ID); cerr == nil {
+			for _, f := range cached {
+				cachedMap[f.Name] = f
+			}
+			// 后台定时同步：文件夹列表在缓存有效期内直接复用，省去每轮 LIST "" "*"。
+			if !fullSync && len(cached) > 0 && m.isListFresh(a.ID, now) {
+				for _, f := range cached {
+					if folderAttrsContain(f.Attrs, imap.MailboxAttrNoSelect) {
+						continue
+					}
+					syncable = append(syncable, f.Name)
+					if len(syncable) >= maxSyncFolders {
+						break
+					}
+				}
+			}
 		}
 
-		for i, mb := range mailboxes {
-			delim := ""
-			if mb.Delim != 0 {
-				delim = string(mb.Delim)
+		if len(syncable) == 0 {
+			mailboxes, err := c.List("", "*", nil).Collect()
+			if err != nil {
+				return fmt.Errorf("获取文件夹列表失败：%w", err)
 			}
-			f := &store.Folder{
-				AccountID: a.ID, Name: mb.Mailbox,
-				Attrs: joinAttrs(mb.Attrs), Delim: delim, SortOrder: i,
+			m.markListFresh(a.ID, time.Now())
+
+			for i, mb := range mailboxes {
+				delim := ""
+				if mb.Delim != 0 {
+					delim = string(mb.Delim)
+				}
+				f := &store.Folder{
+					AccountID: a.ID, Name: mb.Mailbox,
+					Attrs: joinAttrs(mb.Attrs), Delim: delim, SortOrder: i,
+				}
+				if err := m.store.UpsertFolder(f); err != nil {
+					res.Errors = append(res.Errors, mb.Mailbox+": "+err.Error())
+				}
 			}
-			if err := m.store.UpsertFolder(f); err != nil {
-				res.Errors = append(res.Errors, mb.Mailbox+": "+err.Error())
+
+			syncable = make([]string, 0, len(mailboxes))
+			for _, mb := range mailboxes {
+				if hasAttr(mb.Attrs, imap.MailboxAttrNoSelect) {
+					continue
+				}
+				syncable = append(syncable, mb.Mailbox)
+				if len(syncable) >= maxSyncFolders {
+					break
+				}
 			}
 		}
 
-		syncable := make([]*imap.ListData, 0, len(mailboxes))
-		for _, mb := range mailboxes {
-			if hasAttr(mb.Attrs, imap.MailboxAttrNoSelect) {
-				continue
-			}
-			syncable = append(syncable, mb)
-			if len(syncable) >= maxSyncFolders {
-				break
-			}
-		}
 		if prog != nil {
 			m.progMu.Lock()
 			prog.setTotals(0, len(syncable))
 			m.progMu.Unlock()
 		}
 
-		for _, mb := range syncable {
-			if err := m.syncFolder(c, a, mb.Mailbox, res); err != nil {
-				res.Errors = append(res.Errors, decodeUTF7(mb.Mailbox)+": "+err.Error())
+		for _, rawName := range syncable {
+			if !fullSync && shouldSkipFolderInBackground(cachedMap[rawName], now) {
+				continue
+			}
+			if err := m.syncFolder(c, a, rawName, res, fullSync); err != nil {
+				res.Errors = append(res.Errors, decodeUTF7(rawName)+": "+err.Error())
 			}
 			if prog != nil {
 				m.progMu.Lock()
@@ -571,11 +639,18 @@ func (m *Manager) syncAccountLocked(a *store.Account, prog *SyncProgress, opTime
 	return res, err
 }
 
-func (m *Manager) syncFolder(c *imapclient.Client, a *store.Account, rawName string, res *SyncResult) error {
-	if _, err := c.Select(rawName, nil).Wait(); err != nil {
-		return err
+func folderAttrsContain(attrs string, want imap.MailboxAttr) bool {
+	for _, field := range strings.Fields(attrs) {
+		if strings.EqualFold(field, string(want)) {
+			return true
+		}
 	}
+	return false
+}
 
+func (m *Manager) syncFolder(c *imapclient.Client, a *store.Account, rawName string, res *SyncResult, fullSync bool) error {
+	// 先查 STATUS：后台常规同步若 UIDVALIDITY/UIDNEXT/Total/Unread 均无变化
+	// 且仍在深度对齐有效期内，直接跳过 SELECT / UID SEARCH / FETCH，大幅降低请求量。
 	st, err := c.Status(rawName, &imap.StatusOptions{
 		NumMessages: true, NumUnseen: true, UIDValidity: true, UIDNext: true,
 	}).Wait()
@@ -586,6 +661,14 @@ func (m *Manager) syncFolder(c *imapclient.Client, a *store.Account, rawName str
 	f, _ := m.store.GetFolder(a.ID, rawName)
 	if f == nil {
 		f = &store.Folder{AccountID: a.ID, Name: rawName}
+	}
+
+	if canQuickSkipFolder(f, st, fullSync, m.isDeepSyncFresh(a.ID, rawName, time.Now())) {
+		return m.store.UpdateFolderStatus(f)
+	}
+
+	if _, err := c.Select(rawName, nil).Wait(); err != nil {
+		return err
 	}
 
 	// 判断是否为已发送文件夹（决定采集联系人的地址方向）
@@ -739,7 +822,7 @@ func (m *Manager) syncFolder(c *imapclient.Client, a *store.Account, rawName str
 	}
 
 	if fullStart <= highest {
-		msgs, err := m.fetchFull(c, a, rawName, fullStart, highest)
+		msgs, err := m.fetchSmart(c, a, rawName, fullStart, highest)
 		if err != nil {
 			return err
 		}
@@ -858,6 +941,7 @@ func (m *Manager) syncFolder(c *imapclient.Client, a *store.Account, rawName str
 	}
 
 	f.LastUID = highest
+	m.markDeepSyncFresh(a.ID, rawName, time.Now())
 	return m.store.UpdateFolderStatus(f)
 }
 
@@ -904,6 +988,74 @@ func fullFetchOptions(withBody bool) *imap.FetchOptions {
 		o.BodySection = []*imap.FetchItemBodySection{{Peek: true}}
 	}
 	return o
+}
+
+// fetchSmart 先拉取区间内邮件的轻量元数据，仅对体积不超过 maxAutoFullFetchBytes 的
+// 小邮件预拉全文；含大附件的大邮件仅缓存元数据，待用户点开时由 OpenMessage 懒加载，
+// 避免后台同步产生突发大流量触发邮箱服务商风控。
+func (m *Manager) fetchSmart(c *imapclient.Client, a *store.Account, name string, start, end uint32) ([]*store.Message, error) {
+	metas, err := m.fetchMeta(c, a, name, start, end)
+	if err != nil {
+		return nil, err
+	}
+	if len(metas) == 0 {
+		return metas, nil
+	}
+
+	smallUIDs := selectAutoFullUIDs(metas)
+	if len(smallUIDs) == 0 {
+		return metas, nil
+	}
+
+	fullByUID := make(map[uint32]*store.Message, len(smallUIDs))
+	fullMsgs, ferr := m.fetchFullUIDs(c, a, name, smallUIDs)
+	if ferr != nil {
+		// 元数据已成功拉回：全文预拉失败时降级保留元数据（点开可再拉），不中断整轮同步。
+		return metas, nil
+	}
+	for _, fm := range fullMsgs {
+		fullByUID[fm.UID] = fm
+	}
+	for i, meta := range metas {
+		if fm, ok := fullByUID[meta.UID]; ok {
+			metas[i] = fm
+		}
+	}
+	return metas, nil
+}
+
+// selectAutoFullUIDs 从元数据中筛出适合后台自动预拉全文的小邮件 UID（Size <= 256KB）。
+func selectAutoFullUIDs(metas []*store.Message) []uint32 {
+	out := make([]uint32, 0, len(metas))
+	for _, msg := range metas {
+		if msg.Size > 0 && msg.Size <= maxAutoFullFetchBytes {
+			out = append(out, msg.UID)
+		}
+	}
+	return out
+}
+
+func (m *Manager) fetchFullUIDs(c *imapclient.Client, a *store.Account, name string, uids []uint32) ([]*store.Message, error) {
+	set := uidSetFrom(uids)
+	bufs, err := c.Fetch(set, fullFetchOptions(true)).Collect()
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]*store.Message, 0, len(bufs))
+	for _, buf := range bufs {
+		raw := buf.FindBodySection(&imap.FetchItemBodySection{})
+		if raw == nil {
+			continue
+		}
+		pm, err := ParseMessage(raw, a.ID, name, uint32(buf.UID))
+		if err != nil {
+			continue
+		}
+		applyFlags(pm, buf.Flags)
+		out = append(out, pm)
+	}
+	return out, nil
 }
 
 func (m *Manager) fetchFull(c *imapclient.Client, a *store.Account, name string, start, end uint32) ([]*store.Message, error) {

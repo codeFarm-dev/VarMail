@@ -4,6 +4,7 @@ package mailbox
 
 import (
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"sync"
@@ -61,27 +62,40 @@ func (m *Manager) IsSyncing(id int64) bool {
 	return true
 }
 
-// TrySyncAccount 尝试执行一次常规同步；账号正忙（通常在首次收取）时返回 ok=false。
+// TrySyncAccount 尝试执行一次后台常规同步；账号正忙（通常在首次收取）
+// 或处于连续失败退避冷却期时返回 ok=false，不向服务器发起连接。
 func (m *Manager) TrySyncAccount(a *store.Account) (res *SyncResult, ok bool, err error) {
+	if cooling, _ := m.inBackoff(a.ID, time.Now()); cooling {
+		return nil, false, nil
+	}
 	l := m.accountLock(a.ID)
 	if !l.TryLock() {
 		return nil, false, nil
 	}
 	defer l.Unlock()
-	r, e := m.syncAccountLocked(a, nil, syncOpTimeout)
-	if e == nil {
+	r, e := m.syncAccountLocked(a, nil, syncOpTimeout, false)
+	if e != nil {
+		d, fails, paused := m.recordBackoffFailure(a.ID, e, time.Now())
+		if paused {
+			log.Printf("账号 %s 认证失败，已暂停后台自动同步（修复授权或重新检测成功后恢复）", a.Email)
+		} else {
+			log.Printf("账号 %s 后台同步连续失败 %d 次，冷却 %v 后再试", a.Email, fails, d.Round(time.Second))
+		}
+	} else {
+		m.resetBackoff(a.ID)
 		m.clearProgress(a.ID)
 	}
 	return r, true, e
 }
 
-// SyncAccount 执行常规同步（阻塞等待账号锁）。
+// SyncAccount 执行手动全量同步（阻塞等待账号锁，绕过退避与文件夹缓存节流）。
 func (m *Manager) SyncAccount(a *store.Account) (*SyncResult, error) {
 	l := m.accountLock(a.ID)
 	l.Lock()
 	defer l.Unlock()
-	r, err := m.syncAccountLocked(a, nil, syncOpTimeout)
+	r, err := m.syncAccountLocked(a, nil, syncOpTimeout, true)
 	if err == nil {
+		m.resetBackoff(a.ID)
 		m.clearProgress(a.ID)
 	}
 	return r, err
@@ -114,7 +128,7 @@ func (m *Manager) InitialSync(a *store.Account) (res *SyncResult, err error) {
 
 	if !limited {
 		// 收取“所有”：沿用常规全量逻辑，按文件夹维度汇报进度。
-		return m.syncAccountLocked(a, prog, initialSyncTimeout)
+		return m.syncAccountLocked(a, prog, initialSyncTimeout, true)
 	}
 	return m.initialSyncLimited(a, cutoff, prog)
 }
@@ -365,6 +379,7 @@ func (m *Manager) initialSyncFolderRange(c *imapclient.Client, a *store.Account,
 	if highest > 0 {
 		f.LastUID = highest
 	}
+	m.markDeepSyncFresh(a.ID, rawName, time.Now())
 	return m.store.UpdateFolderStatus(f)
 }
 
