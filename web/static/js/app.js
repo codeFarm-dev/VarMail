@@ -4044,19 +4044,21 @@ function bindEvents() {
 
 /* ---------------- 客户端更新检查 ---------------- */
 
-/* 三段式版本号转数组。旧版客户端上报单个数字（如 "8"），按 0.0.8 处理，
-   以便切换到三段式编号后旧客户端仍能被判定为需要更新。 */
+/* 四段式版本号转数组。
+   兼容旧版客户端上报的单数字（如 "8" → 0.0.0.8）与三段式（如 "1.2.8" → 0.1.2.8），
+   以便切换到四段式编号（1.0.0.0 起）后旧客户端仍能被判定为需要更新。 */
 function semverTuple(s) {
   const parts = String(s || '').split('.');
-  if (parts.length === 1) return [0, 0, parseInt(parts[0], 10) || 0];
   const n = parts.map((x) => parseInt(x, 10) || 0);
-  return [n[0] || 0, n[1] || 0, n[2] || 0];
+  if (parts.length === 1) return [0, 0, 0, n[0] || 0];
+  if (parts.length === 3) return [0, n[0] || 0, n[1] || 0, n[2] || 0];
+  return [n[0] || 0, n[1] || 0, n[2] || 0, n[3] || 0];
 }
 
 // semverLt 判断 a 是否低于 b。
 function semverLt(a, b) {
   const x = semverTuple(a), y = semverTuple(b);
-  for (let i = 0; i < 3; i += 1) if (x[i] !== y[i]) return x[i] < y[i];
+  for (let i = 0; i < 4; i += 1) if (x[i] !== y[i]) return x[i] < y[i];
   return false;
 }
 

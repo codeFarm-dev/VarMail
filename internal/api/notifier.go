@@ -305,11 +305,11 @@ func parseLastEventID(r *http.Request) int64 {
 	return n
 }
 
-// parseClientVersion 解析 SSE 请求中的客户端版本号（?v=x.y.z）。
-// 仅接受数字与点号构成的版本串（兼容旧版单数字格式），非法时返回空串。
+// parseClientVersion 解析 SSE 请求中的客户端版本号（?v=a.b.c.d）。
+// 仅接受数字与点号构成的版本串（兼容旧版三段式与单数字格式），非法时返回空串。
 func parseClientVersion(r *http.Request) string {
 	v := strings.TrimSpace(r.URL.Query().Get("v"))
-	if v == "" || len(v) > 16 {
+	if v == "" || len(v) > 32 {
 		return ""
 	}
 	for _, c := range v {
