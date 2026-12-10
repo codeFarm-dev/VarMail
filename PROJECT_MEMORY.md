@@ -12,6 +12,7 @@
 - `server.local.txt` 字段：HOST/PORT/USER/PASSWORD，以及 SERVICE=varmail、INSTALL_DIR=/opt/varmail、DATA_DIR=/var/lib/varmail、BIN_PATH、HTTP_PORT=8947
 - 服务器上已有正在运行的万脉邮箱（systemd 服务名 varmail，安装目录 /opt/varmail，数据目录 /var/lib/varmail，端口 8947），含用户正常使用的数据
 - 部署流程（用户指定，必须遵守）：先停止原有服务 → 替换二进制文件 → 再启动服务
+- **自动部署规则（用户 2026-12-10 指定）**：每次完成代码修改并通过验证后，直接自动执行部署到 `starlord-s`，无需再询问用户确认
 - Windows 本机无 plink，用 Posh-SSH PowerShell 模块做非交互 SSH/SFTP（已装，用户级）
 - 交叉编译：$env:GOOS="linux"; $env:GOARCH="amd64"; go build -o <输出> .（rsrc.syso 在 linux 构建下自动忽略）
 - 数据库 schema 用 CREATE TABLE IF NOT EXISTS 自动迁移，升级不破坏现有数据
@@ -27,6 +28,7 @@
 
 - 不要把所有改动合成一条提交：按功能拆分，每个独立的新功能或修复的问题各作为一条提交，提交信息用 feat:/fix:/test: 等前缀写清该条内容
 - 每条提交后立即推送到远程仓库（origin/main），不要攒批
+- **推送确认规则（用户 2026-12-10 指定）**：推送到远程仓库前必须先询问用户确认，经用户同意后再提交推送
 - 配合版本号规则：版本号在**功能完成时**已递增（见版本号规则），提交 git 时直接使用当前版本号，不再重复递增
 
 ## 功能记录
@@ -126,6 +128,12 @@
   2) 后端（`internal/mailbox/client.go`、`internal/store/store.go`）：优化 `MoveMessages`，在 IMAP `MOVE` 返回 `COPYUID` 且目标文件夹 `UIDVALIDITY` 一致时，直接将本地 SQLite 缓存迁移至目标文件夹新 UID（无 `COPYUID` 时退化为删除源缓存），并立即刷新源/目标文件夹未读计数，确保移出后切到收件箱立即可见且侧边栏未读角标实时更新。
   3) 测试：新增 `internal/store/move_test.go`，`go test ./... -count=1` 与 `go build ./...` 全部通过。
   4) 已部署（2026-12-10 15:17）：交叉编译 Linux amd64（sha256 `771f859a…`，33.3MB），按「备份 → 停服 → 替换 → 启动」上线至 `starlord-s`，备份 `/opt/varmail/varmail.bak-20261210-151701`；服务 `active`（PID `1041082`）、HTTP `200`、首页含 `v=20261210b`（2 处）、二进制含 `1.5.8`。
+
+- 2026-12-10：将「移出垃圾箱」改为邮件列表自定义右键菜单（Server 1.5.9）：
+  1) 移除阅读区工具栏/横幅与批量操作栏中的「移出垃圾箱」按钮，保留后端 `MoveMessages` 缓存迁移与未读计数刷新逻辑。
+  2) `web/static/js/app.js` 屏蔽页面默认鼠标右键（全局 `contextmenu` 阻止默认行为）；在邮件列表项（`#listScroll .mail-item`）上右键弹出自定义菜单（自动防溢出视口边界，支持 Esc/失焦/滚动关闭并高亮目标行）：普通邮件显示「标记已读」（已读邮件置灰禁用）与「删除」（回收站二次确认），垃圾邮件额外显示「这不是垃圾邮件」，点击后移出垃圾邮件文件夹至收件箱。
+  3) `web/static/css/app.css` 新增 `.ctx-menu`/`.ctx-item`/`.mail-item.is-ctx-target` 样式（适配浅色/暗色主题）；`web/index.html` 缓存参数升为 `v=20261210c`。
+  4) 已部署（2026-12-10 15:38）：交叉编译 Linux amd64（sha256 `0c029cd2…`，33.3MB），按「备份 → 停服 → 替换 → 启动」上线至 `starlord-s`，备份 `/opt/varmail/varmail.bak-20261210-153846`；服务 `active`（PID `1041261`）、HTTP `200`、首页含 `v=20261210c`（2 处）、二进制含 `1.5.9`。
 
 ## 注意事项
 
