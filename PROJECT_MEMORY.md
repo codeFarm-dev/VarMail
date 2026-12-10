@@ -88,6 +88,39 @@
   5) Node 桩测验证：qq.com 命中回填 imap.qq.com/993/ssl 与 smtp.qq.com/465/ssl；未知域名 6 项全空；同域名手动改动不被覆盖；outlook.com 回填 587/starttls。`node --check` 通过。
   6) 已部署（2026-12-03 20:07）：交叉编译后按「停服 → 备份 → 替换 → 启动」流程上线，原二进制备份为 `/opt/varmail/varmail.bak-20261203-200731`；本次线上从 1.5.1 直接升到 1.5.3（含此前未部署的 1.5.2 连接超时修复）。验证：服务 active（PID 1008507）、HTTP 200、首页缓存参数 v=20261203e、运行二进制含 1.5.3、journalctl 重启日志干净无报错。
 
+- 2026-12-10：防风控 IMAP 同步降频与失败退避优化（Server 1.5.4）：
+  1) 背景：原后台同步每 1 分钟遍历全部文件夹执行 `LIST` + `SELECT` + `STATUS` + `UID SEARCH NOT SEEN` + `UID SEARCH ALL` + `FETCH FLAGS`，且失败后无退避持续重连，极易触发 QQ/Foxmail 等邮箱服务商的频率限制或静默丢包。
+  2) 新增 `internal/mailbox/throttle.go` 与 `throttle_test.go`：
+     - 后台同步周期由 1 分钟调整为 3 分钟（`BackgroundSyncInterval`，`main.go` 引用）；
+     - 账号级连续失败指数退避（5m → 15m → 30m → 1h → 2h），冷却期内后台同步直接跳过不建连；手动同步、健康检测成功或任意 IMAP 操作成功时自动清零退避；删除账号时同步清理节流状态；
+     - `withClientTimeout` 仅在复用旧持久连接且非超时错误时才自动重连重试一次，避免刚建连或服务端超时时立即二次重连；
+     - 后台分级同步：文件夹列表 `LIST` 缓存 15 分钟复用；`INBOX` 每轮检查，非 `INBOX` 文件夹至少间隔 15 分钟再同步；手动同步（`SyncAccount`）与首次同步（`InitialSync`）仍执行全量同步；
+     - 文件夹 `STATUS` 优先快速跳过：后台同步先查 `STATUS`，若 `UIDVALIDITY/UIDNEXT/Total/Unread` 均无变化且距上次深度对齐不足 30 分钟，直接更新同步时间返回，跳过 `SELECT` / `UID SEARCH ALL` / `FETCH FLAGS`（不返回 `UIDNEXT` 的网易 Coremail 不会误跳过）；
+     - 为 QQ/Foxmail 账号在服务端支持 `ID` 扩展时发送可选 `IMAP ID` 客户端身份声明（使用 `version.Server`），失败不中断连接。
+  3) 验证：`go test ./... -count=1` 与 `go build ./...` 全部通过。
+
+- 2026-12-10：参考主流开源邮件客户端进一步增强防风控能力（Server 1.5.5）：
+  1) 认证失败熔断 + 退避随机抖动（`internal/mailbox/throttle.go`）：
+     - `recordBackoffFailure` 区分明确认证失败（授权码/密码错误、OAuth2 失效，排除超时）与网络/超时失败：认证失败直接熔断后台自动同步（`authPaused=true`），不再反复用错误凭据敲服务器导致封 IP；手动同步、重新检测或任意操作恢复成功时自动解除；
+     - 普通网络/超时退避阶梯（5m → 15m → 30m → 1h → 2h）叠加 ±20% 随机抖动（`jitteredBackoff`），防止多账号同时重连。
+  2) 增量同步大邮件按需懒加载正文（`internal/mailbox/client.go`）：
+     - 新增 `fetchSmart` / `selectAutoFullUIDs` / `fetchFullUIDs`，常规与增量同步先拉轻量元数据，仅对体积 `<= 256KB`（`maxAutoFullFetchBytes`）的小邮件自动预拉全文；含大附件的大邮件仅缓存元数据，点开时由 `OpenMessage` 懒加载正文，避免后台同步突发大流量触发国内邮箱风控；全文预拉失败时自动降级保留元数据不中断同步。
+  3) 测试：`internal/mailbox/throttle_test.go` 补充抖动区间、认证失败熔断与解除、`selectAutoFullUIDs` 大小过滤单测，`go test ./... -count=1` 全部通过。
+  4) 已部署（2026-12-10 13:18）：交叉编译 `GOOS=linux GOARCH=amd64`（sha256 `b26bfd94…`，33.2MB），按「备份 → 停服 → 替换 → 启动」上线至 `starlord-s`，备份 `/opt/varmail/varmail.bak-20261210-131802`；本次线上从 `1.5.3` 直升 `1.5.5`（含 `1.5.4` 与 `1.5.5` 全部防风控改动）。验证：服务 `active`（PID 1039364）、HTTP `200`、二进制含 `1.5.5`。
+
+- 2026-12-10：定位并根治 Foxmail / QQ 邮箱连接稳定超时 30s 的真正原因（Server 1.5.6）：
+  1) **真正根因（并非 IP 被封！）**：在 `starlord-s` 上实测 `openssl s_client -connect imap.qq.com:993` 及带 `DebugWriter` 的 Go 探针发现，TLS 握手与 `* OK ... QQMail XMIMAP4Server ready` 均在 200ms 内正常返回；真正原因是 `client.go` 与 `health.go` 为了包装 `idleTimeoutConn`/`boundedConn`，改用 `imapclient.New(tlsConn, opts)` 后**漏调了 `c.WaitGreeting()`**！`go-imap/v2` 的 `imapclient.New` 不等待服务端 greeting 就会立即返回，导致客户端在收到 `* OK` 前抢先发出 `T1 LOGIN ...`（RFC 3501 early-talker 违规）。Outlook/126 宽容缓冲了抢跑命令，而 QQ 邮箱（`XMIMAP4Server`）启用了防抢跑保护，直接静默丢弃提前发出的 `LOGIN`，导致后续一直干等直至超时。
+  2) 修复：`internal/mailbox/client.go`（`connEntry.connect`）与 `internal/mailbox/health.go`（`probeConnection`）在 `imapclient.New` 后统一显式调用 `c.WaitGreeting()`，确认收到 greeting 后再发 `LOGIN` / `AUTHENTICATE`。
+  3) 验证：在 `starlord-s` 实测加 `WaitGreeting()` 后 `imap.qq.com:993` 341ms 即返回 `LOGIN` 响应；`internal/mailbox/test_connection_test.go` 新增 `TestProbeConnectionWaitsForGreetingBeforeLogin` 模拟防抢跑服务器防回归；`go test ./... -count=1` 全部通过。
+  4) 已部署（2026-12-10 13:50）：交叉编译 Linux amd64（sha256 `156e1614…`），按「备份 → 停服 → 替换 → 启动」上线至 `starlord-s`，备份 `/opt/varmail/varmail.bak-20261210-135038`；服务 `active`（PID 1040255）、HTTP `200`、二进制含 `1.5.6`。用户实测添加并登录 Foxmail 邮箱已恢复正常。
+  5) 同步将 `starlord-s` 主机信息写入并重构为规范表格格式的 `D:\workspace\dev\host_env.txt`。
+
+- 2026-12-10：垃圾邮件文件夹未读角标改为低调灰底样式（Server 1.5.7）：
+  1) `web/static/js/app.js` 新增 `isJunkFolder(f)`（优先判断 `f.special === 'junk'`，并兼容常见中英文垃圾邮件夹名称回退），在 `folderItemHTML()` 中为垃圾邮件文件夹的 `.fi-badge` 添加 `is-muted` 类。
+  2) `web/static/css/app.css` 调整 `.folder-item .fi-badge.is-muted` 为半透明浅灰底色（浅色 `rgba(98, 116, 138, .14)`、暗色 `rgba(147, 160, 176, .16)`）、`color: var(--muted)` 与 `font-weight: 500`，与收件箱的绿色高亮角标形成区分。
+  3) `web/index.html` 将 `app.css`/`app.js` 缓存参数升为 `v=20261210a`。
+  4) 已部署（2026-12-10 14:02）：交叉编译 Linux amd64（sha256 `4f1e522f…`，33.3MB），按「备份 → 停服 → 替换 → 启动」上线至 `starlord-s`，备份 `/opt/varmail/varmail.bak-20261210-140209`；服务 `active`（PID `1040404`）、HTTP `200`、首页含 `v=20261210a`、二进制含 `1.5.7`。
+
 ## 注意事项
 
 - gofmt 仓库约定 CRLF 换行，gofmt -l 会报全仓库文件属正常
