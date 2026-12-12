@@ -394,3 +394,36 @@ func TestWebEventStream(t *testing.T) {
 		t.Fatalf("缺少 messages 事件细节：%q", buf)
 	}
 }
+
+// TestAuthStatus 验证 /api/auth/status：空库返回 hasUsers=false，有账号后返回 hasUsers=true。
+func TestAuthStatus(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "varmail.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	s := &Server{st: st}
+
+	rec := httptest.NewRecorder()
+	s.authStatus(rec, httptest.NewRequest(http.MethodGet, "/api/auth/status", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"hasUsers":false`) {
+		t.Fatalf("空库应返回 hasUsers=false，实际 %d %s", rec.Code, rec.Body.String())
+	}
+
+	u := &store.User{
+		Username:     "first_user",
+		DisplayName:  "首个用户",
+		PasswordHash: mustHash(t, "pass1234"),
+		CreatedAt:    time.Now(),
+	}
+	if err := st.CreateUser(u); err != nil {
+		t.Fatal(err)
+	}
+
+	rec2 := httptest.NewRecorder()
+	s.authStatus(rec2, httptest.NewRequest(http.MethodGet, "/api/auth/status", nil))
+	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), `"hasUsers":true`) {
+		t.Fatalf("有账号后应返回 hasUsers=true，实际 %d %s", rec2.Code, rec2.Body.String())
+	}
+}

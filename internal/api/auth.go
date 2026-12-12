@@ -254,3 +254,13 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, userFrom(r))
 }
+
+// authStatus 返回认证页初始化状态（数据库中是否已存在本地账号）。
+func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
+	hasUsers, err := s.st.HasAnyUser()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"hasUsers": hasUsers})
+}

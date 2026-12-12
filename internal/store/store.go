@@ -296,6 +296,15 @@ FROM users WHERE id=?`, id).
 	return u, nil
 }
 
+// HasAnyUser 返回数据库中是否已存在至少一个本地账号（用于首次启动默认定位到注册页）。
+func (s *Store) HasAnyUser() (bool, error) {
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(1) FROM users`).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 // CreateSession 创建登录会话（token 由调用方生成）。
 func (s *Store) CreateSession(token string, userID int64, ttl time.Duration) error {
 	now := time.Now()

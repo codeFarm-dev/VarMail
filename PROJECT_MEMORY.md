@@ -171,6 +171,11 @@
      - `watchCurrentSync` 增加 `foldersTotal` 变化检测与 `newlyAdded` 模式（15 秒宽限期）：即使在反代缓冲 SSE 或极速同步完成的场景下，新加账号也会自动补刷文件夹与邮件列表；`app.js` 缓存参数升为 `v=20261212b`。
   4) 测试与部署：`internal/api/notifier_test.go` 新增 `TestWebEventStream`，`go test ./... -count=1` 与 `go build ./...` 全部通过；交叉编译 Linux amd64（sha256 `7b8a9553…`，26.7MB），按「停服 → 备份 → 替换 → 启动」部署至 `starlord-s`，备份 `/opt/varmail/varmail.bak-20261212-192032`，验证服务 `active`（PID `1053824`）、HTTP `200`、首页含 `v=20261212b`。
 
+- 2026-12-12：首次安装无账号时认证页默认定位到「注册」标签（Server `1.0.1.1`，原 `1.0.0.4` 后按用户指令升级为 `1.0.1.1`）：
+  1) 后端：`internal/store/store.go` 新增 `HasAnyUser()`；`internal/api/auth.go` 与 `internal/api/api.go` 新增公开接口 `GET /api/auth/status` 返回 `{"hasUsers": bool}`。
+  2) 前端：`web/static/js/app.js` 的 `showAuth()` 在显示认证页前查询 `/api/auth/status`，`hasUsers === false` 时默认切到「注册」标签并聚焦 `#rUsername`，已有账号（或请求异常兜底）时切到「登录」标签并聚焦 `#lUsername`；`web/index.html` 的 `app.js` 缓存参数升为 `v=20261212c`。
+  3) 测试与部署：`internal/api/notifier_test.go` 新增 `TestAuthStatus`，`go test ./... -count=1` 与 `go build ./...` 全部通过；交叉编译 Linux amd64（sha256 `1e9deaa6…`，26.7MB），按「停服 → 备份 → 替换 → 启动」部署至 `starlord-s`，备份 `/opt/varmail/varmail.bak-20261212-192803`，验证服务 `active`（PID `1053989`）、HTTP `200`、`/api/auth/status` 返回 `{"hasUsers":true}`、首页含 `v=20261212c`。
+
 ## 注意事项
 
 - gofmt 仓库约定 CRLF 换行，gofmt -l 会报全仓库文件属正常

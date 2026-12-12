@@ -79,6 +79,7 @@ func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 
 	// 公开：认证与服务商预设
+	mux.HandleFunc("GET /api/auth/status", s.authStatus)
 	mux.HandleFunc("POST /api/auth/register", s.register)
 	mux.HandleFunc("POST /api/auth/login", s.login)
 	mux.HandleFunc("POST /api/auth/logout", s.logout)

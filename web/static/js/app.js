@@ -283,14 +283,20 @@ async function init() {
 
 /* ---------------- 认证视图 ---------------- */
 
-function showAuth() {
+async function showAuth() {
+  let tab = 'login';
+  try {
+    const st = await api.get('/api/auth/status');
+    if (st && st.hasUsers === false) tab = 'register';
+  } catch (_) {}
+  switchAuthTab(tab);
   $('#app').classList.add('is-hidden');
   $('#welcome').classList.add('is-hidden');
   $('#auth').classList.remove('is-hidden');
   $('#loginError').classList.add('is-hidden');
   $('#registerError').classList.add('is-hidden');
   setAuthLoading(false);
-  setTimeout(() => $('#lUsername').focus(), 50);
+  setTimeout(() => $(tab === 'register' ? '#rUsername' : '#lUsername').focus(), 50);
 }
 
 function switchAuthTab(which) {
