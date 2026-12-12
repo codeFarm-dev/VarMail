@@ -279,16 +279,21 @@ async function init() {
     await enterApp(accId, last ? last.view : null);
   }
   startHealthPolling();
+  loadServerVer();
+  checkNotifierUpdate();
 }
 
 /* ---------------- 认证视图 ---------------- */
 
 async function showAuth() {
+  // 已处于登录/注册页时不重复重置标签页或抢夺光标焦点
+  if (!$('#auth').classList.contains('is-hidden')) return;
   let tab = 'login';
   try {
     const st = await api.get('/api/auth/status');
     if (st && st.hasUsers === false) tab = 'register';
   } catch (_) {}
+  if (!$('#auth').classList.contains('is-hidden')) return;
   switchAuthTab(tab);
   $('#app').classList.add('is-hidden');
   $('#welcome').classList.add('is-hidden');
@@ -4418,9 +4423,7 @@ function bindEvents() {
     } catch (_) { /* 忽略后台刷新错误 */ }
   }, 4 * 60 * 1000);
 
-  /* 客户端更新检查 */
-  loadServerVer();
-  checkNotifierUpdate();
+  /* 客户端更新定时检查（实际首轮调用在登录后的 init() 中触发，未登录时不请求） */
   setInterval(checkNotifierUpdate, 5 * 60 * 1000);
 }
 
@@ -4448,18 +4451,20 @@ function semverLt(a, b) {
    登录后立即调用一次；失败时启动 5s 重试，避免首屏显示占位符「—」。
    与 checkNotifierUpdate 解耦，避免该函数的网络异常影响版本号展示。 */
 async function loadServerVer() {
+  if (!state.user) return;
   const sv = $('#serverVer');
   if (!sv) return;
   try {
     const d = await api.get('/api/notifier/client-version');
     if (d && d.server) sv.textContent = String(d.server);
   } catch (_) {
-    // 第一次登录时偶发 401/网络未就绪：5 秒后重试一次
-    setTimeout(loadServerVer, 5000);
+    // 第一次登录时偶发网络未就绪：仍处于登录态时 5 秒后重试一次
+    if (state.user) setTimeout(loadServerVer, 5000);
   }
 }
 
 async function checkNotifierUpdate() {
+  if (!state.user) return;
   const bar = $('#updateBar');
   try {
     const d = await api.get('/api/notifier/client-version');

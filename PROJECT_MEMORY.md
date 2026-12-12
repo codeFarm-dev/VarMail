@@ -176,6 +176,11 @@
   2) 前端：`web/static/js/app.js` 的 `showAuth()` 在显示认证页前查询 `/api/auth/status`，`hasUsers === false` 时默认切到「注册」标签并聚焦 `#rUsername`，已有账号（或请求异常兜底）时切到「登录」标签并聚焦 `#lUsername`；`web/index.html` 的 `app.js` 缓存参数升为 `v=20261212c`。
   3) 测试与部署：`internal/api/notifier_test.go` 新增 `TestAuthStatus`，`go test ./... -count=1` 与 `go build ./...` 全部通过；交叉编译 Linux amd64（sha256 `1e9deaa6…`，26.7MB），按「停服 → 备份 → 替换 → 启动」部署至 `starlord-s`，备份 `/opt/varmail/varmail.bak-20261212-192803`，验证服务 `active`（PID `1053989`）、HTTP `200`、`/api/auth/status` 返回 `{"hasUsers":true}`、首页含 `v=20261212c`。
 
+- 2026-12-12：修复注册/登录页每 5 秒光标自动跳回用户名输入框（保持 Server `1.0.1.1` 不变）：
+  1) 根因：`boot()` 中 `bindEvents()` 在检查登录态之前就立即调用了 `loadServerVer()` 与 `checkNotifierUpdate()`，两者均请求需鉴权的 `/api/notifier/client-version`；未登录时返回 401，全局 `request()` 拦截器触发 `showAuth()` 把焦点强行拉回 `#rUsername` / `#lUsername`，且 `loadServerVer()` 捕获错误后每 5 秒循环重试，导致填写昵称/密码时光标反复被抢回用户名框。
+  2) 修复（`web/static/js/app.js`、`web/index.html`）：将 `loadServerVer()` / `checkNotifierUpdate()` 的首轮调用移至登录后的 `init()`，并在两函数内增加 `if (!state.user) return;` 守卫；同时在 `showAuth()` 入口判断认证页已可见时直接返回，不再重复切换标签或抢夺焦点；`app.js` 缓存参数升为 `v=20261212d`。
+  3) 验证与部署：`go test ./... -count=1` 全通过；交叉编译 Linux amd64（sha256 `3968e1d2…`，26.7MB），按「停服 → 备份 → 替换 → 启动」部署至 `starlord-s`，备份 `/opt/varmail/varmail.bak-20261212-193636`，验证服务 `active`（PID `1054265`）、HTTP `200`、首页含 `v=20261212d`。
+
 ## 注意事项
 
 - gofmt 仓库约定 CRLF 换行，gofmt -l 会报全仓库文件属正常
