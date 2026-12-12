@@ -67,6 +67,9 @@ func classifyHealthError(err error) (code, reason, hint string) {
 		strings.Contains(s, "响应超时")
 
 	switch {
+	case isTransientOAuth2Error(err):
+		return "server", "Microsoft 邮箱服务器临时拒绝连接",
+			"微软 Outlook 服务器偶发路由抖动（并非授权失效），后台会自动重试恢复，也可点击「重新检测」立即重试。"
 	case strings.Contains(s, "OAuth2 登录失败"):
 		return "auth", "Microsoft 账号授权已失效或被拒绝",
 			"到「设置 → 该邮箱」重新用 Microsoft 账户授权登录，再重试。"
@@ -100,6 +103,15 @@ func (m *Manager) CheckConnection(a *store.Account) store.AccountHealth {
 	cred, err := m.credential(a)
 	if err == nil {
 		err = m.probeConnection(a, cred, healthProbeDial, healthCheckTimeout)
+		if a.AuthMethod == "oauth2" && isTransientOAuth2Error(err) {
+			if oauth2RetryDelay > 0 {
+				time.Sleep(oauth2RetryDelay)
+			}
+			if cred2, err2 := m.credentialForce(a); err2 == nil {
+				cred = cred2
+			}
+			err = m.probeConnection(a, cred, healthProbeDial, healthCheckTimeout)
+		}
 	}
 	m.recordHealth(a.ID, err)
 	if err == nil {

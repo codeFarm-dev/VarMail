@@ -337,31 +337,8 @@ func (m *Manager) withClientTimeout(a *store.Account, total time.Duration, fn fu
 	justConnected := false
 	if e.c == nil {
 		justConnected = true
-		var (
-			cred    string
-			credErr error
-		)
-		// OAuth2 连续认证失败：大概率缓存的 token 被微软后端间歇拒绝，
-		// 直接强制换新 token 建连。
-		if a.AuthMethod == "oauth2" && e.oauthFails >= 2 {
-			cred, credErr = m.credentialForce(a)
-		} else {
-			cred, credErr = m.credential(a)
-		}
-		if credErr != nil {
-			return credErr
-		}
-		if err := e.connect(a, cred); err != nil {
-			// OAuth2 认证被拒：强制刷新一个新 token（相当于重新签发）立即重试，
-			// 多数情况下即可命中接受该 token 的后端。
-			if a.AuthMethod == "oauth2" && isOAuth2AuthError(err) {
-				if cred2, err2 := m.credentialForce(a); err2 == nil {
-					_ = e.connect(a, cred2)
-				}
-			}
-			if e.c == nil {
-				return err
-			}
+		if err := m.connectEntry(e, a); err != nil {
+			return err
 		}
 	}
 	if err := run(e.c); err != nil {
@@ -375,16 +352,69 @@ func (m *Manager) withClientTimeout(a *store.Account, total time.Duration, fn fu
 		if justConnected || isTimeoutError(err) {
 			return err
 		}
-		cred, credErr := m.credential(a)
-		if credErr != nil {
-			return credErr
-		}
-		if err := e.connect(a, cred); err != nil {
+		if err := m.connectEntry(e, a); err != nil {
 			return err
 		}
 		return run(e.c)
 	}
 	return nil
+}
+
+// oauth2RetryDelay 是 OAuth2 IMAP 认证遇到后端拒绝后，重试前的短暂等待时长。
+// 定义为包级变量便于单元测试缩短等待时间。
+var oauth2RetryDelay = 1500 * time.Millisecond
+
+// connectEntry 为账号建立 IMAP 连接；对 OAuth2 账号内置连续失败强制刷新与
+// 认证被拒后的短暂延迟重试（覆盖首次建连与旧持久连接断开后的重连两条路径）。
+// 调用方必须已持有 e.mu。
+func (m *Manager) connectEntry(e *connEntry, a *store.Account) error {
+	var (
+		cred    string
+		credErr error
+	)
+	// OAuth2 连续认证失败：大概率缓存的 token 被微软后端间歇拒绝，
+	// 直接强制换新 token 建连。
+	if a.AuthMethod == "oauth2" && e.oauthFails >= 2 {
+		cred, credErr = m.credentialForce(a)
+	} else {
+		cred, credErr = m.credential(a)
+	}
+	if credErr != nil {
+		return credErr
+	}
+	err := e.connect(a, cred)
+	if err == nil {
+		return nil
+	}
+	if a.AuthMethod != "oauth2" || !isOAuth2AuthError(err) {
+		return err
+	}
+
+	// OAuth2 认证被拒：稍作等待避开微软后端瞬时路由抖动，强制刷新 token 后重试。
+	// 若刷新本身失败，则回退用原 token 重试一次新连接。
+	if oauth2RetryDelay > 0 {
+		time.Sleep(oauth2RetryDelay)
+	}
+	retryCred := cred
+	if cred2, err2 := m.credentialForce(a); err2 == nil {
+		retryCred = cred2
+	}
+	err2 := e.connect(a, retryCred)
+	if err2 == nil {
+		return nil
+	}
+	// 微软偶发连续两次命中异常后端节点，对瞬态路由错误再短暂等待做最后一次重试。
+	if isTransientOAuth2Error(err2) {
+		if oauth2RetryDelay > 0 {
+			time.Sleep(oauth2RetryDelay)
+		}
+		if err3 := e.connect(a, retryCred); err3 == nil {
+			return nil
+		} else {
+			return err3
+		}
+	}
+	return err2
 }
 
 // connect 建立 IMAP 连接并完成登录。
@@ -486,6 +516,16 @@ func (e *connEntry) connect(a *store.Account, password string) error {
 // isOAuth2AuthError 判断错误是否为 OAuth2 IMAP 认证被拒（区别于网络/超时错误）。
 func isOAuth2AuthError(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "OAuth2 登录失败")
+}
+
+// isTransientOAuth2Error 判断错误是否为微软 Outlook/Exchange Online IMAP 后端
+// 常见的瞬态路由/会话错误（"User is authenticated but not connected"）。
+// 这类错误并非授权失效，短暂等待后重连或换新 token 重试通常即可恢复。
+func isTransientOAuth2Error(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "user is authenticated but not connected")
 }
 
 // needsIMAPID 判断 IMAP 主机是否要求登录后先发 IMAP ID（网易系邮箱的风控策略）。

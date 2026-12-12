@@ -77,10 +77,10 @@ func jitteredBackoff(base time.Duration) time.Duration {
 	return time.Duration(float64(base) * factor)
 }
 
-// isAuthFailure 判断错误是否为明确的账号认证/授权码失败（排除网络超时）。
+// isAuthFailure 判断错误是否为明确的账号认证/授权码失败（排除网络超时与微软瞬态路由错误）。
 // 这类错误重试无法自愈，持续尝试反而极易触发邮箱服务商封 IP。
 func isAuthFailure(err error) bool {
-	if err == nil || isTimeoutError(err) {
+	if err == nil || isTimeoutError(err) || isTransientOAuth2Error(err) {
 		return false
 	}
 	s := err.Error()

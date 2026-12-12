@@ -199,6 +199,28 @@ func TestIsTimeoutErrorAndOptionalIMAPID(t *testing.T) {
 	if isAuthFailure(errors.New("登录失败，请检查邮箱地址与授权码/密码：read tcp: i/o timeout")) {
 		t.Fatal("登录阶段超时不应误判为认证失败")
 	}
+
+	transientOAuthErr := errors.New("OAuth2 登录失败：imap: NO User is authenticated but not connected.")
+	if !isTransientOAuth2Error(transientOAuthErr) {
+		t.Fatal("微软瞬态路由错误应被 isTransientOAuth2Error 识别")
+	}
+	if isAuthFailure(transientOAuthErr) {
+		t.Fatal("微软瞬态路由错误不应判定为永久认证失败")
+	}
+	if !isAuthFailure(errors.New("OAuth2 登录失败：invalid_token")) {
+		t.Fatal("真实 OAuth2 授权错误应识别为认证失败")
+	}
+	if !isAuthFailure(errors.New("刷新 token 失败（400）：invalid_grant")) {
+		t.Fatal("refresh token 失效仍应识别为认证失败")
+	}
+
+	// 微软瞬态路由错误应走普通指数退避而非永久熔断
+	mgr := NewManager(nil, nil)
+	base := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
+	d, fails, paused := mgr.recordBackoffFailure(9, transientOAuthErr, base)
+	if paused || fails != 1 || d <= 0 {
+		t.Fatalf("微软瞬态路由错误应走指数退避而非永久熔断，got=(%v, %d, %v)", d, fails, paused)
+	}
 }
 
 func TestSelectAutoFullUIDs(t *testing.T) {

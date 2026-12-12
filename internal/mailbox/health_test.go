@@ -18,6 +18,7 @@ func TestClassifyHealthError(t *testing.T) {
 		{"授权码错误", errors.New("登录失败，请检查邮箱地址与授权码/密码：AUTHENTICATE failed"), "auth"},
 		{"登录超时", errors.New("登录失败，请检查邮箱地址与授权码/密码：read tcp: i/o timeout"), "timeout"},
 		{"命令超时", errors.New("邮箱服务器响应超时（1m30s），连接已重置，请稍后重试"), "timeout"},
+		{"OAuth 微软瞬态路由", errors.New("OAuth2 登录失败：imap: NO User is authenticated but not connected."), "server"},
 		{"OAuth 失效", errors.New("OAuth2 登录失败：invalid_token"), "auth"},
 		{"其他", errors.New("Unexpected EOF"), "other"},
 	}
