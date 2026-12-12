@@ -48,6 +48,7 @@ type Server struct {
 	notifierVer atomic.Value // string
 
 	broker      *sseBroker
+	webBroker   *sseBroker
 	loginTokens *tokenStore
 	pushFan     *pushFan
 
@@ -63,6 +64,7 @@ func NewServer(st *store.Store, mgr *mailbox.Manager, c *cryptox.Cipher, dataDir
 		http:        &http.Client{Timeout: 15 * time.Second},
 		restartCh:   make(chan struct{}, 1),
 		broker:      newSSEBroker(),
+		webBroker:   newSSEBroker(),
 		loginTokens: newTokenStore(),
 		pushFan:     newPushFan(st, c),
 		oauthTokens: make(map[string]*oauth2.Token),
@@ -90,6 +92,7 @@ func (s *Server) Routes() http.Handler {
 
 	// 需登录
 	mux.HandleFunc("GET /api/auth/me", s.requireAuth(s.me))
+	mux.HandleFunc("GET /api/events", s.requireAuth(s.webEventStream))
 	mux.HandleFunc("GET /api/accounts", s.requireAuth(s.listAccounts))
 	mux.HandleFunc("POST /api/accounts", s.requireAuth(s.addAccount))
 	mux.HandleFunc("GET /api/oauth/start", s.requireAuth(s.oauthStart))
@@ -330,11 +333,8 @@ func (s *Server) addAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 后台开始首次收取（按选择的时间范围，进度可查询）
-	go func(acc *store.Account) {
-		defer func() { _ = recover() }()
-		_, _ = s.mgr.InitialSync(acc)
-	}(a)
+	// 后台开始首次收取（先同步标记进度为运行中，避免前端首轮查询误判已结束）
+	s.mgr.StartInitialSync(a)
 
 	writeJSON(w, http.StatusCreated, a)
 }
@@ -471,11 +471,8 @@ func (s *Server) oauthStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 后台开始首次收取（按选择的时间范围，进度可查询）
-	go func(acc *store.Account) {
-		defer func() { _ = recover() }()
-		_, _ = s.mgr.InitialSync(acc)
-	}(a)
+	// 后台开始首次收取（先同步标记进度为运行中，避免前端首轮查询误判已结束）
+	s.mgr.StartInitialSync(a)
 
 	writeJSON(w, http.StatusCreated, a)
 }
@@ -691,11 +688,8 @@ func (s *Server) historySync(w http.ResponseWriter, r *http.Request) {
 	}
 	a.SyncRange = rang
 
-	// 后台按新范围收取（范围账号走 SINCE 差集补漏；all 走全量补漏）
-	go func(acc *store.Account) {
-		defer func() { _ = recover() }()
-		_, _ = s.mgr.InitialSync(acc)
-	}(a)
+	// 后台按新范围收取（先同步标记进度为运行中）
+	s.mgr.StartInitialSync(a)
 
 	writeJSON(w, http.StatusOK, map[string]any{"started": true})
 }

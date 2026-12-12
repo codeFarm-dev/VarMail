@@ -108,6 +108,16 @@ func (m *Manager) clearProgress(id int64) {
 	m.progMu.Unlock()
 }
 
+// StartInitialSync 预先标记进度为运行中，再在后台异步启动 InitialSync。
+// 这样调用方返回 HTTP 响应后，前端立即查询 /sync-progress 不会因 goroutine 尚未调度而误判为已结束。
+func (m *Manager) StartInitialSync(a *store.Account) {
+	m.startProgress(a.ID)
+	go func(acc *store.Account) {
+		defer func() { _ = recover() }()
+		_, _ = m.InitialSync(acc)
+	}(a)
+}
+
 // InitialSync 执行添加账号后的首次收取，按 a.SyncRange 限定历史邮件时间范围，
 // 全程更新进度（可通过 GetSyncProgress 查询）。
 func (m *Manager) InitialSync(a *store.Account) (res *SyncResult, err error) {
@@ -117,6 +127,12 @@ func (m *Manager) InitialSync(a *store.Account) (res *SyncResult, err error) {
 
 	cutoff, limited := SyncCutoff(a.SyncRange)
 	prog := m.startProgress(a.ID)
+	m.emitSyncEvent(SyncEvent{
+		UserID:    a.UserID,
+		AccountID: a.ID,
+		Kind:      "progress",
+		Progress:  m.progressSnapshot(a.ID),
+	})
 	defer func() {
 		if err != nil {
 			log.Printf("账号 %s 首次同步失败：%v", a.Email, err)
@@ -129,6 +145,12 @@ func (m *Manager) InitialSync(a *store.Account) (res *SyncResult, err error) {
 			// 供设置界面判断所选范围是否已被覆盖、无需重复收取。
 			_ = m.store.RaiseMaxSyncedRange(a.ID, a.SyncRange)
 		}
+		m.emitSyncEvent(SyncEvent{
+			UserID:    a.UserID,
+			AccountID: a.ID,
+			Kind:      "done",
+			Progress:  m.progressSnapshot(a.ID),
+		})
 	}()
 
 	if !limited {
@@ -270,6 +292,18 @@ func (m *Manager) initialSyncLimited(a *store.Account, cutoff time.Time, prog *S
 		}
 		prioritizeInboxListData(syncable)
 
+		// 文件夹列表已落库：立即更新 FoldersTotal 并通知前端刷新侧边栏，
+		// 不必等待后续逐文件夹 SEARCH 完成后才显示完整文件夹列表。
+		m.progMu.Lock()
+		prog.setTotals(0, len(syncable))
+		m.progMu.Unlock()
+		m.emitSyncEvent(SyncEvent{
+			UserID:    a.UserID,
+			AccountID: a.ID,
+			Kind:      "folders",
+			Progress:  m.progressSnapshot(a.ID),
+		})
+
 		// 第一轮：统计每个文件夹范围内的 UID，汇总待收取总数。
 		// 过滤本地已缓存的 UID：设置里扩大范围补收时只拉增量，不重复拉取已有邮件。
 		targets := make(map[string][]uint32, len(syncable))
@@ -299,6 +333,12 @@ func (m *Manager) initialSyncLimited(a *store.Account, cutoff time.Time, prog *S
 		m.progMu.Lock()
 		prog.setTotals(total, len(syncable))
 		m.progMu.Unlock()
+		m.emitSyncEvent(SyncEvent{
+			UserID:    a.UserID,
+			AccountID: a.ID,
+			Kind:      "progress",
+			Progress:  m.progressSnapshot(a.ID),
+		})
 
 		// 第二轮：按文件夹分批拉取（先落元数据让列表立刻可见，再对近期小邮件按小批预拉正文）。
 		for _, mb := range syncable {
@@ -405,6 +445,14 @@ func (m *Manager) initialSyncFolderRange(c *imapclient.Client, a *store.Account,
 			res.Errors = append(res.Errors, rawName+": 联系人采集失败")
 		}
 		res.Fetched += len(batch)
+		m.emitSyncEvent(SyncEvent{
+			UserID:    a.UserID,
+			AccountID: a.ID,
+			Kind:      "messages",
+			Folder:    rawName,
+			Fetched:   len(batch),
+			Progress:  m.progressSnapshot(a.ID),
+		})
 		return nil
 	}
 
@@ -453,7 +501,17 @@ func (m *Manager) initialSyncFolderRange(c *imapclient.Client, a *store.Account,
 		f.LastUID = highest
 	}
 	m.markDeepSyncFresh(a.ID, rawName, time.Now())
-	return m.store.UpdateFolderStatus(f)
+	if err := m.store.UpdateFolderStatus(f); err != nil {
+		return err
+	}
+	m.emitSyncEvent(SyncEvent{
+		UserID:    a.UserID,
+		AccountID: a.ID,
+		Kind:      "folders",
+		Folder:    rawName,
+		Progress:  m.progressSnapshot(a.ID),
+	})
+	return nil
 }
 
 // highestFromStatus 返回文件夹当前最高 UID：优先用 STATUS UIDNEXT-1；

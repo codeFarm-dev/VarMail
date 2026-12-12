@@ -64,6 +64,20 @@ type Manager struct {
 	// OnNewMail 在增量同步发现新邮件时触发（由上层注入，可为 nil）。
 	// 仅在常规增量同步（非首次/非异常回退）时、针对未读邮件触发。
 	OnNewMail func(NewMailEvent)
+
+	// OnSyncEvent 在同步过程中（文件夹落库、邮件批次入库、进度推进/结束）触发，
+	// 供 Web 前端通过 SSE 实时刷新界面（由上层注入，可为 nil）。
+	OnSyncEvent func(SyncEvent)
+}
+
+// SyncEvent 描述一次同步过程中的实时增量事件（供 Web 前端 SSE 实时推送）。
+type SyncEvent struct {
+	UserID    int64         `json:"-"`
+	AccountID int64         `json:"accountId"`
+	Kind      string        `json:"kind"` // "folders" | "messages" | "progress" | "done"
+	Folder    string        `json:"folder,omitempty"`
+	Fetched   int           `json:"fetched,omitempty"`
+	Progress  *SyncProgress `json:"progress,omitempty"`
 }
 
 // NewMailEvent 描述一封新到邮件，用于实时提醒。
@@ -107,6 +121,26 @@ func (m *Manager) emitNewMail(a *store.Account, folder string, msg *store.Messag
 		FromAddr:  msg.FromAddr,
 		Subject:   msg.Subject,
 	})
+}
+
+// emitSyncEvent 安全地触发同步实时事件回调。
+func (m *Manager) emitSyncEvent(ev SyncEvent) {
+	if m.OnSyncEvent == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	m.OnSyncEvent(ev)
+}
+
+// progressSnapshot 返回账号当前进度副本（无记录时返回 nil）。
+func (m *Manager) progressSnapshot(id int64) *SyncProgress {
+	m.progMu.Lock()
+	defer m.progMu.Unlock()
+	if p := m.progress[id]; p != nil {
+		cp := *p
+		return &cp
+	}
+	return nil
 }
 
 // connEntry 是单账号的持久化 IMAP 连接（串行使用）。
@@ -622,6 +656,14 @@ func (m *Manager) syncAccountLocked(a *store.Account, prog *SyncProgress, opTime
 			prog.setTotals(0, len(syncable))
 			m.progMu.Unlock()
 		}
+		if len(syncable) > 0 {
+			m.emitSyncEvent(SyncEvent{
+				UserID:    a.UserID,
+				AccountID: a.ID,
+				Kind:      "folders",
+				Progress:  m.progressSnapshot(a.ID),
+			})
+		}
 
 		attempted := 0
 		failed := 0
@@ -630,6 +672,7 @@ func (m *Manager) syncAccountLocked(a *store.Account, prog *SyncProgress, opTime
 				continue
 			}
 			attempted++
+			prevFetched := res.Fetched
 			if err := m.syncFolder(c, a, rawName, res, fullSync); err != nil {
 				failed++
 				res.Errors = append(res.Errors, decodeUTF7(rawName)+": "+err.Error())
@@ -638,6 +681,24 @@ func (m *Manager) syncAccountLocked(a *store.Account, prog *SyncProgress, opTime
 				m.progMu.Lock()
 				prog.folderDone()
 				m.progMu.Unlock()
+			}
+			if res.Fetched > prevFetched {
+				m.emitSyncEvent(SyncEvent{
+					UserID:    a.UserID,
+					AccountID: a.ID,
+					Kind:      "messages",
+					Folder:    rawName,
+					Fetched:   res.Fetched - prevFetched,
+					Progress:  m.progressSnapshot(a.ID),
+				})
+			} else if prog != nil {
+				m.emitSyncEvent(SyncEvent{
+					UserID:    a.UserID,
+					AccountID: a.ID,
+					Kind:      "progress",
+					Folder:    rawName,
+					Progress:  m.progressSnapshot(a.ID),
+				})
 			}
 		}
 		if attempted > 0 && failed >= attempted {

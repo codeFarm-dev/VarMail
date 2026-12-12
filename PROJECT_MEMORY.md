@@ -19,12 +19,10 @@
 
 ## 版本号规则（用户指定，必须遵守）
 
-- 四段式 `a.b.c.d`（2026-12-10 起由三段式切换，基线重置为 `1.0.0.0`）：
-  - 第一位（a）：当前固定为 `1`，**除非用户明确要求修改，否则不要主动修改**
-  - 第二位（b）：当前固定为 `0`，**除非用户明确要求修改，否则不要主动修改**
-  - 第三位（c）：从 `0` 开始，由第四位进位递增，**无最大数值限制，可以一直往上增加**
-  - 第四位（d）：从 `0` 开始、最大 `9`
-- 触发时机：**每完成一个功能修改或问题修复后，立即把第四位版本号 +1**（不等提交 git），这样部署到服务器的二进制始终显示当前版本；提交 git 时不再额外递增，直接随提交入库；当第四位为 `9` 时再升级则第三位 `+1`、第四位归 `0`（如 `1.0.0.9 → 1.0.1.0`，`1.0.9.9 → 1.0.10.0`）
+- 四段式 `a.b.c.d`（2026-12-10 起由三段式切换，基线重置为 `1.0.0.0`；2026-12-12 调整为仅第四位自动递增）：
+  - 前三位（`a`、`b`、`c`）：**均不自动修改、也不自动进位，只有用户明确要求升级时才修改**
+  - 第四位（`d`）：**唯一自动递增的位**，从 `0` 开始、**无最大数值限制**（不向第三位进位，如 `1.0.0.9 → 1.0.0.10`、`1.0.0.99 → 1.0.0.100`）
+- 触发时机：**每完成一个功能修改或问题修复后，立即把第四位版本号 +1**（不等提交 git），这样部署到服务器的二进制始终显示当前版本；提交 git 时不再额外递增，直接随提交入库
 - 服务端（Server）与 Windows 托盘客户端（Notifier）各自独立计数，按本次改动涉及的组件递增，两端都改则都加
 - 版本号唯一来源：`internal/version/version.go` 的 `Server` / `Notifier` 常量（2026-12-10 四段式基线：Server `1.0.0.0`，Notifier `1.0.0.0`）
 
@@ -161,6 +159,17 @@
      - 邮件列表顶部新增 `#listSyncBanner` 与 `watchCurrentSync` 轮询，进入/切换账号或触发历史补收时实时展示同步进度条与错误重试按钮，并在有新邮件/文件夹完成时自动刷新列表；手动刷新遇到 409（正在后台收取）时自动衔接进度条；
      - 空列表状态在同步中显示「正在同步邮件…」，对 QQ/Foxmail/网易等默认仅开放近 30 天 IMAP 窗口的邮箱及非全量收取范围账号给出清晰提示与「前往设置调整收取范围」快捷入口；`app.css` / `app.js` 缓存参数升为 `v=20261212a`。
   3) 测试与部署：新增 `internal/mailbox/initial_test.go`，`go test ./... -count=1` 与 `go build ./...` 全部通过；交叉编译 Linux amd64（sha256 `dcc43079…`，31.8MB），按「停服 → 备份 → 替换 → 启动」部署至 `starlord-s`，备份 `/opt/varmail/varmail.bak-20261212-182108`，验证服务 `active`（PID `1053395`）、HTTP `200`、首页含 `v=20261212a`（2 处）。
+
+- 2026-12-12：修复首次添加邮箱仅显示“收件箱/星标”两个文件夹，新增 Web 前端 SSE 实时推送（Server `1.0.0.3`）：
+  1) 根因：`addAccount`/`oauthStatus` 异步启动 `InitialSync` 时 `startProgress` 在 goroutine 内调用，存在竞态——前端进入主界面立即查 `/sync-progress` 可能拿到 `running: false` 从而停止轮询；且 `initialSyncLimited` 落库全部文件夹后未立即更新 `FoldersTotal`，前端也不会在 `SEARCH` 阶段刷新侧边栏。
+  2) 后端实时推送与竞态消除（`internal/mailbox/client.go`、`internal/mailbox/initial.go`、`internal/api/api.go`、`internal/api/notifier.go`、`main.go`）：
+     - 新增 `Manager.StartInitialSync`，在返回 HTTP 响应前先同步将进度置为 `running: true`；
+     - 新增 `Manager.OnSyncEvent` 回调，在文件夹 `LIST` 落库、`initialSyncFolderRange` 每批邮件入库、文件夹状态更新、同步进度变化与同步完成时触发 `SyncEvent`；
+     - 新增需登录鉴权的 Web SSE 接口 `GET /api/events`（独立 `webBroker`，不干扰桌面客户端的 `/api/notifier/stream`），实时推送 `folders`/`messages`/`progress`/`done` 事件；后台常规增量同步发现新邮件（`PublishNewMail`）也同步推送至 Web SSE。
+  3) 前端实时刷新与首加兜底（`web/static/js/app.js`、`web/index.html`）：
+     - 进入主界面自动建立 `EventSource('/api/events')`，收到 `folders`/`messages`/`done` 事件后防抖（250ms）自动刷新侧边栏文件夹列表、当前邮件列表与顶部同步进度条；登出时自动断开；
+     - `watchCurrentSync` 增加 `foldersTotal` 变化检测与 `newlyAdded` 模式（15 秒宽限期）：即使在反代缓冲 SSE 或极速同步完成的场景下，新加账号也会自动补刷文件夹与邮件列表；`app.js` 缓存参数升为 `v=20261212b`。
+  4) 测试与部署：`internal/api/notifier_test.go` 新增 `TestWebEventStream`，`go test ./... -count=1` 与 `go build ./...` 全部通过；交叉编译 Linux amd64（sha256 `7b8a9553…`，26.7MB），按「停服 → 备份 → 替换 → 启动」部署至 `starlord-s`，备份 `/opt/varmail/varmail.bak-20261212-192032`，验证服务 `active`（PID `1053824`）、HTTP `200`、首页含 `v=20261212b`。
 
 ## 注意事项
 

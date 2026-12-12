@@ -195,8 +195,75 @@ func (s *Server) PublishNewMail(e mailbox.NewMailEvent) {
 	}
 	s.broker.publish(e.UserID, evID, data)
 
+	// 同步通知已登录的 Web 前端实时刷新列表与未读角标
+	s.PublishSyncEvent(mailbox.SyncEvent{
+		UserID:    e.UserID,
+		AccountID: e.AccountID,
+		Kind:      "messages",
+		Folder:    e.Folder,
+		Fetched:   1,
+	})
+
 	// 手机微信提醒：并入该用户的聚合批次（内部按窗口合并、读配置、异步发送）。
 	s.pushFan.Enqueue(e, accountEmail)
+}
+
+// PublishSyncEvent 将后台同步进展（文件夹落库、邮件入库、进度更新/完成）实时推送给该用户的 Web 前端。
+func (s *Server) PublishSyncEvent(e mailbox.SyncEvent) {
+	if s.webBroker == nil || e.UserID == 0 {
+		return
+	}
+	data, err := json.Marshal(e)
+	if err != nil {
+		return
+	}
+	s.webBroker.publish(e.UserID, 0, data)
+}
+
+// webEventStream 为已登录的 Web 前端提供 SSE 实时事件流（/api/events）。
+func (s *Server) webEventStream(w http.ResponseWriter, r *http.Request) {
+	u := userFrom(r)
+	if u == nil {
+		writeError(w, http.StatusUnauthorized, errors.New("未登录"))
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, errStreamingUnsupported)
+		return
+	}
+
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-cache")
+	h.Set("Connection", "keep-alive")
+	h.Set("X-Accel-Buffering", "no")
+
+	ch, cancel := s.webBroker.subscribe(u.ID)
+	defer cancel()
+
+	_, _ = fmt.Fprintf(w, "event: hello\ndata: {\"ok\":true}\n\n")
+	flusher.Flush()
+
+	ping := time.NewTicker(25 * time.Second)
+	defer ping.Stop()
+
+	ctx := r.Context()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case msg, open := <-ch:
+			if !open {
+				return
+			}
+			_, _ = fmt.Fprintf(w, "event: sync\ndata: %s\n\n", msg.data)
+			flusher.Flush()
+		case <-ping.C:
+			_, _ = fmt.Fprintf(w, ": ping\n\n")
+			flusher.Flush()
+		}
+	}
 }
 
 // authBasic 用 HTTP Basic Auth 校验用户名密码，返回用户。

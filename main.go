@@ -66,8 +66,10 @@ func main() {
 	apiServer := api.NewServer(st, mgr, cipher, dataDir, notifierEXE)
 	restartCh := apiServer.RegisterRestart()
 
-	// 增量同步发现新邮件时推送给已连接的提醒客户端。
+	// 增量同步发现新邮件时推送给已连接的提醒客户端与 Web 前端；
+	// 首次/历史同步过程中的文件夹落库、邮件批次入库与进度变化通过 SSE 实时推送给 Web 前端。
 	mgr.OnNewMail = apiServer.PublishNewMail
+	mgr.OnSyncEvent = apiServer.PublishSyncEvent
 
 	mux := http.NewServeMux()
 	mux.Handle("/api/", apiServer.Routes())

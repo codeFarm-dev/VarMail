@@ -299,3 +299,98 @@ func jsonStringField(body, field string) string {
 	}
 	return body[start : start+end]
 }
+
+// TestWebEventStream 验证 Web 前端实时事件流 /api/events：
+// 未登录返回 401；登录后建立 SSE，收到问候帧与 PublishSyncEvent 推送的 folders/messages 事件。
+func TestWebEventStream(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "varmail.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	s := &Server{
+		st:        st,
+		broker:    newSSEBroker(),
+		webBroker: newSSEBroker(),
+		restartCh: make(chan struct{}, 1),
+	}
+
+	u := &store.User{
+		Username:     "web_sse_tester",
+		DisplayName:  "前端测试",
+		PasswordHash: mustHash(t, "pass1234"),
+		CreatedAt:    time.Now(),
+	}
+	if err := st.CreateUser(u); err != nil {
+		t.Fatal(err)
+	}
+	const tok = "tok_web_sse_test"
+	if err := st.CreateSession(tok, u.ID, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/events", s.requireAuth(s.webEventStream))
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// 未登录：401
+	unauthResp, err := http.Get(srv.URL + "/api/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("未登录应返回 401，实际 %d", unauthResp.StatusCode)
+	}
+
+	// 已登录：建立 SSE 连接
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/events", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: tok})
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("已登录应返回 200，实际 %d", resp.StatusCode)
+	}
+
+	reader := bufio.NewReader(resp.Body)
+	hello := ""
+	for !strings.Contains(hello, `"ok":true`) {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("读取问候帧失败：%v", err)
+		}
+		hello += line
+	}
+
+	// 推送 folders 与 messages 事件
+	s.PublishSyncEvent(mailbox.SyncEvent{
+		UserID: u.ID, AccountID: 7, Kind: "folders",
+		Progress: &mailbox.SyncProgress{Running: true, FoldersTotal: 6},
+	})
+	s.PublishSyncEvent(mailbox.SyncEvent{
+		UserID: u.ID, AccountID: 7, Kind: "messages", Folder: "INBOX", Fetched: 10,
+		Progress: &mailbox.SyncProgress{Running: true, Total: 20, Done: 10, Percent: 50, FoldersTotal: 6},
+	})
+
+	buf := ""
+	for !strings.Contains(buf, `"kind":"messages"`) {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("读取同步事件失败：%v", err)
+		}
+		buf += line
+	}
+	if !strings.Contains(buf, `"kind":"folders"`) || !strings.Contains(buf, `"foldersTotal":6`) {
+		t.Fatalf("缺少 folders 事件：%q", buf)
+	}
+	if !strings.Contains(buf, `"folder":"INBOX"`) || !strings.Contains(buf, `"fetched":10`) {
+		t.Fatalf("缺少 messages 事件细节：%q", buf)
+	}
+}
