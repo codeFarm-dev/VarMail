@@ -118,8 +118,13 @@ func (m *Manager) InitialSync(a *store.Account) (res *SyncResult, err error) {
 	cutoff, limited := SyncCutoff(a.SyncRange)
 	prog := m.startProgress(a.ID)
 	defer func() {
-		m.finishProgress(a.ID, err)
-		if err == nil {
+		if err != nil {
+			log.Printf("账号 %s 首次同步失败：%v", a.Email, err)
+		} else if res != nil && len(res.Errors) > 0 {
+			log.Printf("账号 %s 首次同步部分文件夹失败（%d 处）：%s", a.Email, len(res.Errors), strings.Join(res.Errors, "; "))
+		}
+		m.finishProgress(a.ID, res, err)
+		if err == nil && (res == nil || len(res.Errors) == 0 || res.Fetched > 0) {
 			// 收取成功后提升「实际已收取的最大范围」（只增不减），
 			// 供设置界面判断所选范围是否已被覆盖、无需重复收取。
 			_ = m.store.RaiseMaxSyncedRange(a.ID, a.SyncRange)
@@ -151,7 +156,7 @@ func (m *Manager) startProgress(id int64) *SyncProgress {
 	return p
 }
 
-func (m *Manager) finishProgress(id int64, err error) {
+func (m *Manager) finishProgress(id int64, res *SyncResult, err error) {
 	m.progMu.Lock()
 	defer m.progMu.Unlock()
 	p := m.progress[id]
@@ -161,12 +166,40 @@ func (m *Manager) finishProgress(id int64, err error) {
 	p.Running = false
 	if err != nil {
 		p.Error = err.Error()
+		return
+	}
+	p.Percent = 100
+	if p.Total > 0 {
+		p.Done = p.Total
+	}
+	if res != nil && len(res.Errors) > 0 {
+		p.Error = "部分文件夹同步失败：" + summarizeSyncErrors(res.Errors)
 	} else {
-		p.Percent = 100
-		if p.Total > 0 {
-			p.Done = p.Total
-		}
 		p.Error = ""
+	}
+}
+
+// summarizeSyncErrors 把多条文件夹错误压缩成简短可读摘要（最多展示前 2 条）。
+func summarizeSyncErrors(errs []string) string {
+	if len(errs) == 0 {
+		return ""
+	}
+	if len(errs) <= 2 {
+		return strings.Join(errs, "；")
+	}
+	return fmt.Sprintf("%s；%s（共 %d 处错误）", errs[0], errs[1], len(errs))
+}
+
+// prioritizeInboxListData 把 INBOX 调整到最前，确保首次同步优先拉取收件箱邮件。
+func prioritizeInboxListData(list []*imap.ListData) {
+	for i, mb := range list {
+		if strings.EqualFold(mb.Mailbox, "INBOX") {
+			if i > 0 {
+				copy(list[1:i+1], list[0:i])
+				list[0] = mb
+			}
+			return
+		}
 	}
 }
 
@@ -235,14 +268,19 @@ func (m *Manager) initialSyncLimited(a *store.Account, cutoff time.Time, prog *S
 				break
 			}
 		}
+		prioritizeInboxListData(syncable)
 
 		// 第一轮：统计每个文件夹范围内的 UID，汇总待收取总数。
 		// 过滤本地已缓存的 UID：设置里扩大范围补收时只拉增量，不重复拉取已有邮件。
 		targets := make(map[string][]uint32, len(syncable))
+		searchFailed := make(map[string]bool)
 		total := 0
+		failedFolders := 0
 		for _, mb := range syncable {
 			uids, err := m.searchSince(c, mb.Mailbox, cutoff)
 			if err != nil {
+				searchFailed[mb.Mailbox] = true
+				failedFolders++
 				res.Errors = append(res.Errors, decodeUTF7(mb.Mailbox)+": "+err.Error())
 				continue
 			}
@@ -262,15 +300,27 @@ func (m *Manager) initialSyncLimited(a *store.Account, cutoff time.Time, prog *S
 		prog.setTotals(total, len(syncable))
 		m.progMu.Unlock()
 
-		// 第二轮：按文件夹分批拉取（元数据全量、近期邮件取全文）。
+		// 第二轮：按文件夹分批拉取（先落元数据让列表立刻可见，再对近期小邮件按小批预拉正文）。
 		for _, mb := range syncable {
+			if searchFailed[mb.Mailbox] {
+				// 第一轮 SEARCH 失败的文件夹跳过，避免空拉后误推进 LastUID 导致后续永远漏收。
+				m.progMu.Lock()
+				prog.folderDone()
+				m.progMu.Unlock()
+				continue
+			}
 			uids := targets[mb.Mailbox]
 			if err := m.initialSyncFolderRange(c, a, mb.Mailbox, uids, res, prog, 0); err != nil {
+				failedFolders++
 				res.Errors = append(res.Errors, decodeUTF7(mb.Mailbox)+": "+err.Error())
 			}
 			m.progMu.Lock()
 			prog.folderDone()
 			m.progMu.Unlock()
+		}
+		if len(syncable) > 0 && failedFolders >= len(syncable) {
+			// 全部文件夹均失败时向 withClientTimeout 返回错误，触发断连重置并标记账号健康异常。
+			return fmt.Errorf("同步文件夹失败：%s", summarizeSyncErrors(res.Errors))
 		}
 		return nil
 	})
@@ -360,19 +410,42 @@ func (m *Manager) initialSyncFolderRange(c *imapclient.Client, a *store.Account,
 
 	n := len(uids)
 	if n > 0 {
-		// 最近 fullFetchCount 封取全文（便于立即打开），其余只取元数据（正文按需懒加载）。
-		fullCount := fullFetchCount
-		if n < fullCount {
-			fullCount = n
+		// 先按新到旧顺序分批拉取全部元数据并立即落库，确保列表尽快展示邮件；
+		// 同时记录最近 fullFetchCount 封的元数据，随后仅对小邮件（<= 256KB）按小批预拉正文，
+		// 避免单条 UID FETCH 一次拉 60 封含大附件原文触发 QQ 等邮箱断连或整批失败。
+		descUIDs := make([]uint32, n)
+		for i := range uids {
+			descUIDs[i] = uids[n-1-i]
 		}
-		metaUIDs := uids[:n-fullCount]
-		fullUIDs := uids[n-fullCount:]
+		recentSet := make(map[uint32]bool, min(n, fullFetchCount))
+		for i := 0; i < n && i < fullFetchCount; i++ {
+			recentSet[descUIDs[i]] = true
+		}
+		recentMetas := make([]*store.Message, 0, len(recentSet))
 
-		if err := m.fetchInBatches(metaUIDs, false, c, a, rawName, prog, advance); err != nil {
+		metaAdvance := func(batch []*store.Message) error {
+			for _, msg := range batch {
+				if recentSet[msg.UID] {
+					recentMetas = append(recentMetas, msg)
+				}
+			}
+			return advance(batch)
+		}
+		if err := m.fetchInBatches(descUIDs, false, c, a, rawName, prog, metaAdvance); err != nil {
 			return err
 		}
-		if err := m.fetchInBatches(fullUIDs, true, c, a, rawName, prog, advance); err != nil {
-			return err
+
+		// 对近期小邮件按小批预拉正文（尽力而为：失败不丢弃已入库的元数据，点开仍可懒加载）。
+		smallUIDs := selectAutoFullUIDs(recentMetas)
+		if len(smallUIDs) > 0 {
+			bodyAdvance := func(batch []*store.Message) error {
+				m.normalizeTrashSeen(c, a.ID, rawName, batch, isTrash)
+				return m.store.UpsertMessages(batch)
+			}
+			if berr := m.fetchInBatches(smallUIDs, true, c, a, rawName, nil, bodyAdvance); berr != nil {
+				log.Printf("账号 %s 文件夹 %s 预拉正文失败（已保留元数据，点开时懒加载）：%v",
+					a.Email, decodeUTF7(rawName), berr)
+			}
 		}
 	}
 
@@ -402,19 +475,33 @@ func highestFromStatus(c *imapclient.Client, st *imap.StatusData) uint32 {
 	return uint32(uids[len(uids)-1])
 }
 
-const initialFetchBatch = 150
+const (
+	initialMetaBatch = 100
+	initialBodyBatch = 10
+)
 
 // fetchInBatches 按 UID 分批拉取并逐批落库、上报进度。
 func (m *Manager) fetchInBatches(uids []uint32, withBody bool, c *imapclient.Client,
 	a *store.Account, name string, prog *SyncProgress, advance func([]*store.Message) error) error {
-	for start := 0; start < len(uids); start += initialFetchBatch {
-		end := start + initialFetchBatch
+	batchSize := initialMetaBatch
+	if withBody {
+		batchSize = initialBodyBatch
+	}
+	for start := 0; start < len(uids); start += batchSize {
+		end := start + batchSize
 		if end > len(uids) {
 			end = len(uids)
 		}
 		want := end - start
 		set := uidSetFrom(uids[start:end])
 		bufs, err := c.Fetch(set, fullFetchOptions(withBody)).Collect()
+		if err != nil && !withBody {
+			// 部分服务器（如 QQ 邮箱）偶发返回非标准 BODYSTRUCTURE 导致整批解析失败，
+			// 降级为不拉取 BODYSTRUCTURE 重试一次（附件信息在点开邮件时补齐）。
+			if fallbackBufs, ferr := c.Fetch(set, metaFallbackOptions()).Collect(); ferr == nil {
+				bufs, err = fallbackBufs, nil
+			}
+		}
 		if err != nil {
 			return err
 		}

@@ -394,6 +394,133 @@ async function enterApp(accountID, restoreView) {
     await openMessage(savedOpen.mailbox, savedOpen.uid);
   }
   document.body.classList.remove('reading-active');
+  // 联动当前账号的首次/历史同步进度，邮件陆续入库时自动刷新列表
+  watchCurrentSync(acc.id);
+}
+
+/* ---------------- 主界面同步进度联动 ---------------- */
+
+function stopListSyncWatch() {
+  state.listSyncToken = null;
+  state.listSyncing = false;
+  if (state.listSyncTimer) {
+    clearInterval(state.listSyncTimer);
+    state.listSyncTimer = null;
+  }
+  const bar = $('#listSyncBanner');
+  if (bar) {
+    bar.classList.add('is-hidden');
+    bar.classList.remove('is-error');
+    bar.innerHTML = '';
+  }
+}
+
+function watchCurrentSync(accId) {
+  stopListSyncWatch();
+  if (!accId) return;
+  const token = { accId, wasRunning: false, lastDone: -1, lastFoldersDone: -1 };
+  state.listSyncToken = token;
+
+  const renderBanner = (p) => {
+    const bar = $('#listSyncBanner');
+    if (!bar) return;
+    if (p && p.running) {
+      const pct = Math.max(0, Math.min(100, p.percent || 0));
+      let label = '正在同步邮件…';
+      if (p.total > 0) {
+        label = `正在同步邮件… 已收取 ${p.done || 0} / ${p.total} 封`;
+      } else if (p.foldersTotal > 0) {
+        label = `正在扫描文件夹（${p.foldersDone || 0} / ${p.foldersTotal}）…`;
+      }
+      bar.classList.remove('is-hidden', 'is-error');
+      bar.innerHTML =
+        `<div class="lsb-head">` +
+          `<span class="lsb-text">${esc(label)}</span>` +
+          `<span class="lsb-pct">${pct}%</span>` +
+        `</div>` +
+        `<div class="lsb-track"><div class="lsb-fill" style="width:${pct}%"></div></div>`;
+      return;
+    }
+    if (p && p.error) {
+      bar.classList.remove('is-hidden');
+      bar.classList.add('is-error');
+      bar.innerHTML =
+        `<div class="lsb-head"><span class="lsb-text">同步异常：${esc(p.error)}</span></div>` +
+        `<div class="lsb-actions">` +
+          `<button type="button" class="lsb-btn" data-lsb="retry">重试同步</button>` +
+          `<button type="button" class="lsb-btn lsb-btn-muted" data-lsb="dismiss">关闭</button>` +
+        `</div>`;
+      bar.querySelector('[data-lsb="retry"]')?.addEventListener('click', () => {
+        bar.classList.add('is-hidden');
+        manualSync();
+      });
+      bar.querySelector('[data-lsb="dismiss"]')?.addEventListener('click', () => {
+        bar.classList.add('is-hidden');
+      });
+      return;
+    }
+    bar.classList.add('is-hidden');
+    bar.classList.remove('is-error');
+    bar.innerHTML = '';
+  };
+
+  const tick = async () => {
+    if (state.listSyncToken !== token || !state.current || state.current.id !== accId) {
+      stopListSyncWatch();
+      return;
+    }
+    let p;
+    try {
+      p = await api.get('/api/accounts/' + accId + '/sync-progress');
+    } catch (_) { return; }
+    if (state.listSyncToken !== token || !state.current || state.current.id !== accId) return;
+
+    const prevSyncing = !!state.listSyncing;
+    if (p && p.running) {
+      token.wasRunning = true;
+      state.listSyncing = true;
+      renderBanner(p);
+      const progressed = (p.done !== token.lastDone) || (p.foldersDone !== token.lastFoldersDone);
+      token.lastDone = p.done;
+      token.lastFoldersDone = p.foldersDone;
+      if (progressed) {
+        try {
+          await loadFolders();
+          if (state.mode !== 'contacts' && state.view.type === 'folder') {
+            await loadView(true);
+          }
+        } catch (_) {}
+      } else if (!prevSyncing && !state.messages.length) {
+        renderList();
+      }
+      return;
+    }
+
+    state.listSyncing = false;
+    if (state.listSyncTimer) {
+      clearInterval(state.listSyncTimer);
+      state.listSyncTimer = null;
+    }
+    renderBanner(p);
+    if (token.wasRunning) {
+      try {
+        await loadFolders();
+        if (state.mode !== 'contacts' && state.view.type === 'folder') {
+          await loadView(true);
+        }
+      } catch (_) {}
+      if (p && p.error) {
+        toast('同步异常：' + p.error, 'error', 6000);
+      } else {
+        toast('邮件同步完成', 'success');
+      }
+    } else if (prevSyncing && !state.messages.length) {
+      renderList();
+    }
+  };
+
+  tick();
+  state.listSyncTimer = setInterval(tick, 2000);
 }
 
 /* =====================================================================
@@ -1050,9 +1177,35 @@ function renderList() {
     const empty = el('div', 'list-empty');
     let title = '这里空空如也';
     let sub = '该文件夹中暂时没有邮件';
-    if (state.view.type === 'search') { title = '没有找到相关邮件'; sub = '换个关键词试试'; }
-    if (state.view.type === 'starred') { title = '还没有星标邮件'; sub = '点击邮件旁的星星即可收藏'; }
-    empty.innerHTML = EMPTY_SVG + '<div class="le-title">' + title + '</div><div class="le-sub">' + sub + '</div>';
+    let tipHTML = '';
+    if (state.view.type === 'search') {
+      title = '没有找到相关邮件'; sub = '换个关键词试试';
+    } else if (state.view.type === 'starred') {
+      title = '还没有星标邮件'; sub = '点击邮件旁的星星即可收藏';
+    } else if (state.listSyncing) {
+      title = '正在同步邮件…'; sub = '首次同步正在后台进行，邮件会陆续显示，请稍候';
+    } else if (state.view.type === 'folder' && state.current) {
+      const email = (state.current.email || '').toLowerCase();
+      const domain = email.includes('@') ? email.split('@')[1] : '';
+      const isDomesticLimited = ['qq.com', 'foxmail.com', '163.com', '126.com', 'yeah.net'].includes(domain);
+      if (isDomesticLimited) {
+        tipHTML =
+          '<div class="le-tip">提示：QQ / 网易邮箱网页端默认仅开放「最近 30 天」邮件给客户端收取。若近 30 天无邮件，请在网页端「设置 → 账户 → 收取选项」改为「全部」，再在 Varmail 设置中扩大收取范围。</div>' +
+          '<button type="button" class="le-action" id="emptyOpenSettings">前往设置调整收取范围</button>';
+      } else if (state.current.syncRange && state.current.syncRange !== 'all') {
+        tipHTML =
+          '<div class="le-tip">当前仅收取了「' + esc(rangeName(state.current.syncRange)) + '」内的邮件，如需查看更早的历史邮件可在设置中扩大收取范围。</div>' +
+          '<button type="button" class="le-action" id="emptyOpenSettings">前往设置调整收取范围</button>';
+      }
+    }
+    empty.innerHTML = EMPTY_SVG + '<div class="le-title">' + title + '</div><div class="le-sub">' + sub + '</div>' + tipHTML;
+    const openBtn = empty.querySelector('#emptyOpenSettings');
+    if (openBtn && state.current) {
+      openBtn.addEventListener('click', () => {
+        state.settingsSel = state.current.id;
+        openSettings();
+      });
+    }
     box.appendChild(empty);
     updateSelectBar();
     return;
@@ -3312,9 +3465,15 @@ async function manualSync() {
   try {
     await api.post('/api/accounts/' + state.current.id + '/sync');
     await Promise.all([loadFolders(), loadView(true)]);
+    stopListSyncWatch();
     toast('同步完成', 'success');
   } catch (e) {
-    toast('同步失败：' + e.message, 'error');
+    if (e.message && e.message.includes('正在后台收取') && state.current) {
+      watchCurrentSync(state.current.id);
+      toast('正在后台同步邮件，请留意上方进度条', 'success');
+    } else {
+      toast('同步失败：' + e.message, 'error');
+    }
   } finally {
     btn.classList.remove('is-spinning');
   }
@@ -3739,8 +3898,10 @@ function bindEvents() {
     if (state.current && accId && accId !== state.current.id) {
       const acc = state.accounts.find((a) => a.id === accId);
       if (acc) {
+        const switched = !state.current || state.current.id !== acc.id;
         state.current = acc;
         state.folders = state.foldersMap[accId] || [];
+        if (switched) watchCurrentSync(acc.id);
       }
     }
 
@@ -4061,6 +4222,7 @@ function bindEvents() {
         toast('已开始收取' + rangeName(rang) + '的邮件，请稍候', 'success');
         // 重启进度轮询（打开面板时若无收取任务轮询已停）
         if (acc) startSyncProgressTimer(acc);
+        if (state.current && state.current.id === id) watchCurrentSync(id);
       } else {
         // reason=covered：已收取范围已覆盖所选范围，无需重复收取
         if (acc) { acc.syncRange = rang; }

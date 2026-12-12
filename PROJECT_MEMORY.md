@@ -152,6 +152,16 @@
   3) `web/index.html` 的 `app.css` / `app.js` 缓存参数升为 `v=20261210e`；`go test ./... -count=1` 与 `go build ./...` 全部通过。
   4) 已部署（2026-12-10 16:36）：交叉编译 Linux amd64（sha256 `df31a057…`，26.6MB），按「备份 → 停服 → 替换 → 启动」上线至 `starlord-s`；服务 `active`（PID `1041668`）、HTTP `200`、首页含 `v=20261210e`（2 处）、二进制含 `1.0.0.1`。
 
+- 2026-12-12：修复 QQ 等邮箱首次同步“有文件夹无邮件/静默失败”问题并完善主界面同步联动（Server `1.0.0.2`）：
+  1) 后端（`internal/mailbox/initial.go`、`internal/mailbox/client.go`）：
+     - `InitialSync` 不再静默吞掉文件夹同步错误：打印服务端日志、在 `SyncProgress.Error` 透出可读错误摘要，且无邮件入库并伴随失败时不提升 `max_synced_range`；
+     - `initialSyncLimited` / `syncAccountLocked` 优先同步 `INBOX`，并在第一轮 `SEARCH SINCE` 失败时跳过该文件夹（避免空拉后误推进 `LastUID` 导致永久漏收）；若全部文件夹均失败则向 `withClientTimeout` 返回错误以重置断连并更新健康状态；
+     - 重构 `initialSyncFolderRange`：先按新到旧分批（100 封/批）拉取并立即落库全部元数据（遇到非标准 `BODYSTRUCTURE` 解析失败自动降级重试 `metaFallbackOptions`），再仅对近期 60 封中 `<= 256KB` 的小邮件按 10 封/批尽力预拉正文（失败保留元数据、点开懒加载），避免单次 `UID FETCH` 拉 60 封大邮件触发 QQ 邮箱断连导致整批作废。
+  2) 前端（`web/index.html`、`web/static/js/app.js`、`web/static/css/app.css`）：
+     - 邮件列表顶部新增 `#listSyncBanner` 与 `watchCurrentSync` 轮询，进入/切换账号或触发历史补收时实时展示同步进度条与错误重试按钮，并在有新邮件/文件夹完成时自动刷新列表；手动刷新遇到 409（正在后台收取）时自动衔接进度条；
+     - 空列表状态在同步中显示「正在同步邮件…」，对 QQ/Foxmail/网易等默认仅开放近 30 天 IMAP 窗口的邮箱及非全量收取范围账号给出清晰提示与「前往设置调整收取范围」快捷入口；`app.css` / `app.js` 缓存参数升为 `v=20261212a`。
+  3) 测试与部署：新增 `internal/mailbox/initial_test.go`，`go test ./... -count=1` 与 `go build ./...` 全部通过；交叉编译 Linux amd64（sha256 `dcc43079…`，31.8MB），按「停服 → 备份 → 替换 → 启动」部署至 `starlord-s`，备份 `/opt/varmail/varmail.bak-20261212-182108`，验证服务 `active`（PID `1053395`）、HTTP `200`、首页含 `v=20261212a`（2 处）。
+
 ## 注意事项
 
 - gofmt 仓库约定 CRLF 换行，gofmt -l 会报全仓库文件属正常

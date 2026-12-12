@@ -615,17 +615,23 @@ func (m *Manager) syncAccountLocked(a *store.Account, prog *SyncProgress, opTime
 			}
 		}
 
+		prioritizeInboxNames(syncable)
+
 		if prog != nil {
 			m.progMu.Lock()
 			prog.setTotals(0, len(syncable))
 			m.progMu.Unlock()
 		}
 
+		attempted := 0
+		failed := 0
 		for _, rawName := range syncable {
 			if !fullSync && shouldSkipFolderInBackground(cachedMap[rawName], now) {
 				continue
 			}
+			attempted++
 			if err := m.syncFolder(c, a, rawName, res, fullSync); err != nil {
+				failed++
 				res.Errors = append(res.Errors, decodeUTF7(rawName)+": "+err.Error())
 			}
 			if prog != nil {
@@ -634,9 +640,24 @@ func (m *Manager) syncAccountLocked(a *store.Account, prog *SyncProgress, opTime
 				m.progMu.Unlock()
 			}
 		}
+		if attempted > 0 && failed >= attempted {
+			return fmt.Errorf("同步文件夹失败：%s", summarizeSyncErrors(res.Errors))
+		}
 		return nil
 	})
 	return res, err
+}
+
+func prioritizeInboxNames(names []string) {
+	for i, name := range names {
+		if strings.EqualFold(name, "INBOX") {
+			if i > 0 {
+				copy(names[1:i+1], names[0:i])
+				names[0] = name
+			}
+			return
+		}
+	}
 }
 
 func folderAttrsContain(attrs string, want imap.MailboxAttr) bool {
@@ -990,6 +1011,17 @@ func fullFetchOptions(withBody bool) *imap.FetchOptions {
 	return o
 }
 
+// metaFallbackOptions 在服务器返回非标准 BODYSTRUCTURE 导致解析失败时的元数据降级选项。
+func metaFallbackOptions() *imap.FetchOptions {
+	return &imap.FetchOptions{
+		UID:          true,
+		Flags:        true,
+		Envelope:     true,
+		InternalDate: true,
+		RFC822Size:   true,
+	}
+}
+
 // fetchSmart 先拉取区间内邮件的轻量元数据，仅对体积不超过 maxAutoFullFetchBytes 的
 // 小邮件预拉全文；含大附件的大邮件仅缓存元数据，待用户点开时由 OpenMessage 懒加载，
 // 避免后台同步产生突发大流量触发邮箱服务商风控。
@@ -1088,6 +1120,11 @@ func (m *Manager) fetchMeta(c *imapclient.Client, a *store.Account, name string,
 	set.AddRange(imap.UID(start), imap.UID(end))
 
 	bufs, err := c.Fetch(set, fullFetchOptions(false)).Collect()
+	if err != nil {
+		if fallbackBufs, ferr := c.Fetch(set, metaFallbackOptions()).Collect(); ferr == nil {
+			bufs, err = fallbackBufs, nil
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
