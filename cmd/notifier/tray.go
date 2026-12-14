@@ -20,6 +20,11 @@ import (
 // unreadPollInterval 是托盘菜单未读数的轮询间隔。
 const unreadPollInterval = 30 * time.Second
 
+// maxMenuAccounts 是托盘菜单直接平铺显示的邮箱数量上限。
+// 超过此数量时仅展开有未读的邮箱（最多同样展示此数量），其余折叠为汇总行，
+// 避免邮箱过多时菜单撑出屏幕导致底部操作项无法点击。
+const maxMenuAccounts = 8
+
 // 状态圆点颜色（walk.Color，与网页端一致）。
 var (
 	statusGreen = walk.RGB(0x22, 0xC5, 0x5E) // 已连接
@@ -122,17 +127,7 @@ func (a *trayApp) buildMenuItems() []popMenuItem {
 		{text: "版本 " + version.Notifier, info: true},
 		{sep: true},
 	}
-	if len(a.accounts) == 0 {
-		items = append(items, popMenuItem{text: "（暂无邮箱账号）", info: true})
-	}
-	for _, s := range a.accounts {
-		name := orFallback(s.Remark, s.Email)
-		text := fmt.Sprintf("%s：无未读", name)
-		if s.Unread > 0 {
-			text = fmt.Sprintf("%s：%d 封未读", name, s.Unread)
-		}
-		items = append(items, popMenuItem{text: text, fn: a.openWeb}) // 点击任意邮箱项直接打开网页
-	}
+	items = append(items, buildAccountMenuItems(a.accounts, a.openWeb)...)
 	return append(items,
 		popMenuItem{sep: true},
 		popMenuItem{text: "打开邮件网页", fn: a.openWeb},
@@ -141,6 +136,63 @@ func (a *trayApp) buildMenuItems() []popMenuItem {
 		popMenuItem{sep: true},
 		popMenuItem{text: "退出", fn: a.quit},
 	)
+}
+
+// buildAccountMenuItems 生成菜单中的邮箱未读区块。
+// 账号数不超过 maxMenuAccounts 时全部平铺；超过时仅展开有未读的邮箱
+// （最多展示 maxMenuAccounts 个），其余折叠为汇总行。
+func buildAccountMenuItems(accounts []accountUnread, openWeb func()) []popMenuItem {
+	if len(accounts) == 0 {
+		return []popMenuItem{{text: "（暂无邮箱账号）", info: true}}
+	}
+	if len(accounts) <= maxMenuAccounts {
+		items := make([]popMenuItem, 0, len(accounts))
+		for _, s := range accounts {
+			name := orFallback(s.Remark, s.Email)
+			text := fmt.Sprintf("%s：无未读", name)
+			if s.Unread > 0 {
+				text = fmt.Sprintf("%s：%d 封未读", name, s.Unread)
+			}
+			items = append(items, popMenuItem{text: text, fn: openWeb})
+		}
+		return items
+	}
+
+	var unread []accountUnread
+	for _, s := range accounts {
+		if s.Unread > 0 {
+			unread = append(unread, s)
+		}
+	}
+	if len(unread) == 0 {
+		return []popMenuItem{{text: fmt.Sprintf("全部 %d 个邮箱均无未读", len(accounts)), info: true}}
+	}
+
+	limit := len(unread)
+	if limit > maxMenuAccounts {
+		limit = maxMenuAccounts
+	}
+	items := make([]popMenuItem, 0, limit+1)
+	for _, s := range unread[:limit] {
+		name := orFallback(s.Remark, s.Email)
+		items = append(items, popMenuItem{
+			text: fmt.Sprintf("%s：%d 封未读", name, s.Unread),
+			fn:   openWeb,
+		})
+	}
+
+	if moreUnread := len(unread) - limit; moreUnread > 0 {
+		items = append(items, popMenuItem{
+			text: fmt.Sprintf("另有 %d 个未读，共 %d 个邮箱…", moreUnread, len(accounts)),
+			fn:   openWeb,
+		})
+	} else if noUnread := len(accounts) - len(unread); noUnread > 0 {
+		items = append(items, popMenuItem{
+			text: fmt.Sprintf("其余 %d 个邮箱无未读", noUnread),
+			info: true,
+		})
+	}
+	return items
 }
 
 // composeToolTip 组合托盘悬浮提示：版本 + 连接状态 + 未读总数。

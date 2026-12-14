@@ -181,6 +181,30 @@
   2) 修复（`web/static/js/app.js`、`web/index.html`）：将 `loadServerVer()` / `checkNotifierUpdate()` 的首轮调用移至登录后的 `init()`，并在两函数内增加 `if (!state.user) return;` 守卫；同时在 `showAuth()` 入口判断认证页已可见时直接返回，不再重复切换标签或抢夺焦点；`app.js` 缓存参数升为 `v=20261212d`。
   3) 验证与部署：`go test ./... -count=1` 全通过；交叉编译 Linux amd64（sha256 `3968e1d2…`，26.7MB），按「停服 → 备份 → 替换 → 启动」部署至 `starlord-s`，备份 `/opt/varmail/varmail.bak-20261212-193636`，验证服务 `active`（PID `1054265`）、HTTP `200`、首页含 `v=20261212d`。
 
+- 2026-12-13 / 2026-12-14：修复 Outlook OAuth2 重连瞬态错误未重试及误触发永久熔断（Server `1.0.1.2`，commit `ea88aae`）：
+  1) 线上排查（`starlord-s`）：`Variazioni@outlook.com` 在 12-12 21:30、12-13 12:33、12-13 22:48 多次于旧持久连接断开重连时命中微软后端瞬态错误 `imap: NO User is authenticated but not connected.`；线上仍运行 `1.0.1.1`（`Dec 12 19:36`，PID `1054265`），旧版重连路径未走强制刷新与重试，且 `isAuthFailure` 将该错误误判为永久认证失败并置 `authPaused=true`，导致整夜暂停后台同步、次日打开页面持续红标报错（需手动点击重新检测才恢复）。`code_farm@outlook.com` 因邮箱轻（37 封邮件 vs 4254 封、无桌面端多客户端并发）且所在微软后端分片不同，期间未命中该瞬态错误。
+  2) 修复（已于 2026-12-13 提交 `ea88aae`）：`internal/mailbox/client.go` 统一建连与重连入口为 `connectEntry`（遇 OAuth2 拒绝等待 1.5s 强制刷新 token 重试，瞬态错误再重试一次）；`internal/mailbox/throttle.go` 的 `isAuthFailure` 排除 `isTransientOAuth2Error`（改为退避自动恢复而非永久熔断）；`internal/mailbox/health.go` 优化错误归类并在 `CheckConnection` 中对瞬态错误自动重试。
+  3) 验证与部署（2026-12-14 07:49）：`go test ./... -count=1` 全部通过；交叉编译 Linux amd64（sha256 `2963a7e6…`，31.8MB），按「备份 → 停服 → 替换 → 启动」上线至 `starlord-s`；服务 `active`（PID `1060958`）、HTTP `200`、二进制含 `1.0.1.2`、启动日志干净无报错。
+
+- 2026-12-14：所有未读邮件提示默认排除垃圾邮件文件夹（Server `1.0.1.3`）：
+  1) 后端：`internal/mailbox/special.go` 新增 `IsJunkFolder(rawName, attrs)`（优先匹配 `\Junk` 属性，缺失时按 UTF-7 解码后的中英文常见垃圾邮件夹名回退匹配）；`internal/store/store.go` 的 `UnreadSummaryByUser` 支持排除回调；`internal/api/notifier.go` 的 `/api/notifier/accounts` 传入 `mailbox.IsJunkFolder`，使 Windows 托盘图标变色、悬浮提示与右键菜单各邮箱未读数均不再计入垃圾邮件；`internal/api/api.go` 的 `specialKind` 同步回退 `mailbox.IsJunkFolder`。注：新邮件弹窗/微信推送（`emitNewMail`）原本即仅限 `INBOX`，不含垃圾邮件。
+  2) 前端（`web/static/js/app.js`、`web/index.html`）：侧边栏垃圾邮件文件夹行不再显示未读角标，账号头部未读总数合计排除垃圾邮件文件夹；`app.js` 缓存参数升为 `v=20261214a`。
+  3) 测试与部署：`internal/api/notifier_test.go` 新增 `TestNotifierAccountsExcludesJunkUnread`，`go test ./... -count=1` 与 `go build ./...` 全部通过；交叉编译 Linux amd64（sha256 `a51e87fb…`，31.8MB），按「备份 → 停服 → 替换 → 启动」部署至 `starlord-s`；服务 `active`（PID `1061050`）、HTTP `200`、首页含 `v=20261214a`、二进制含 `1.0.1.3`。
+
+- 2026-12-14：修复 Windows 托盘提醒客户端菜单悬停文字闪烁（Notifier `1.0.0.1`，Server 保持 `1.0.1.3`）：
+  1) 根因：`cmd/notifier/menu.go` 调用 `walk.NewCustomWidgetPixels(mw, uint(walk.PaintNoErase), m.paint)` 时误把 `PaintNoErase` 当作 Win32 窗口 `style` 参数传入，导致 `paintMode` 保持零值 `PaintNormal`——每次悬停切换触发 `Invalidate()` 时系统先执行 `WM_ERASEBKGND` 擦屏，再单缓冲直绘整屏底色与逐行文字，引发明显闪烁。
+  2) 修复：`cmd/notifier/menu.go` 改传 `style=0` 并调用 `cw.SetPaintMode(walk.PaintBuffered)` 开启 `walk` 内置双缓冲，同时在 `setHover` 中将不可悬停行（`info`/`sep`/`disabled`）归一化为 `-1` 避免无效重绘；`cmd/notifier/settings.go` 的自绘标题栏与按钮同步升级为 `PaintBuffered`；`internal/version/version.go` 将 `Notifier` 升至 `1.0.0.1`。
+  3) 编译与部署：先编译内嵌客户端 `assets/varmail-notifier.exe`（sha256 `b7c14712…`）并同步更新根目录 `varmail-notifier.exe` 与 `varmail.exe`；`go test ./... -count=1` 全通过；重新交叉编译内嵌新版客户端的 Linux amd64 服务端（sha256 `08d420a8…`，26.7MB），按「备份 → 停服 → 替换 → 启动」部署至 `starlord-s`；服务 `active`（PID `1061203`）、HTTP `200`、二进制含 `1.0.0.1` 客户端。
+
+- 2026-12-14：修复 Windows 托盘提醒客户端右键菜单在后台刷新时跟随鼠标漂移（Notifier `1.0.0.2`，Server 保持 `1.0.1.3`）：
+  1) 根因：菜单打开期间，30 秒未读轮询（`startUnreadPoll`）或新邮件/SSE 状态变化会调用 `syncMenu()` → `popMenu.Refresh()`，而 `Refresh()` 直接复用了 `layoutAndPlace()`，重新调用 `GetCursorPos` 把菜单移动到了鼠标当前位置。
+  2) 修复：`cmd/notifier/menu.go` 新增 `xpx`/`ypx` 记录菜单当前位置，将 `layoutAndPlace()` 拆为 `layoutRows()`（仅算行高与尺寸）和 `placeAtCursor()`（仅 `Show()` 弹出时按鼠标定位）；`Refresh()` 保持原位置不变，仅在尺寸变化时原地调整大小、防越界并重设圆角，且保留有效悬停态；`internal/version/version.go` 将 `Notifier` 升至 `1.0.0.2`。
+  3) 编译与部署：重新编译 `assets/varmail-notifier.exe`（sha256 `aa07d9f1…`）并同步更新根目录 `varmail-notifier.exe` 与 `varmail.exe`；`go test ./... -count=1` 全通过；交叉编译内嵌 `1.0.0.2` 客户端的 Linux amd64 服务端（sha256 `d8911c60…`），按「备份 → 停服 → 替换 → 启动」部署至 `starlord-s`；服务 `active`（PID `1061402`）、HTTP `200`、二进制含 `1.0.0.2` 客户端。
+
+- 2026-12-14：优化 Windows 托盘提醒客户端多邮箱菜单展示，超出阈值自动折叠汇总（Notifier `1.0.0.3`，Server 保持 `1.0.1.3`）：
+  1) 实现：`cmd/notifier/tray.go` 新增 `maxMenuAccounts = 8` 与 `buildAccountMenuItems()`：账号数 ≤ 8 时沿用原平铺展示；账号数 > 8 时仅展开有未读的邮箱（最多 8 个），其余折叠为汇总行（全部无未读显示「全部 N 个邮箱均无未读」、部分有未读显示「其余 M 个邮箱无未读」、未读邮箱超 8 个显示可点击的「另有 K 个未读，共 N 个邮箱…」），确保菜单高度恒定可控、底部操作项始终可点击；`internal/version/version.go` 将 `Notifier` 升至 `1.0.0.3`。
+  2) 测试与部署：新增 `cmd/notifier/tray_test.go` 覆盖 5 种边界场景，`go test ./... -count=1` 全通过；重新编译内嵌客户端 `assets/varmail-notifier.exe`（sha256 `d353bc70…`）并同步根目录 `varmail-notifier.exe` 与 `varmail.exe`；交叉编译内嵌 `1.0.0.3` 客户端的 Linux amd64 服务端（sha256 `5aa65988…`），按「备份 → 停服 → 替换 → 启动」部署至 `starlord-s`；服务 `active`（PID `1061540`）、HTTP `200`、二进制含 `1.0.0.3` 客户端。
+
 ## 注意事项
 
 - gofmt 仓库约定 CRLF 换行，gofmt -l 会报全仓库文件属正常
