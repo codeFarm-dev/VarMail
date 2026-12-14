@@ -102,3 +102,23 @@ func hasAttr(attrs []imap.MailboxAttr, want imap.MailboxAttr) bool {
 	}
 	return false
 }
+
+// IsJunkFolder 判断文件夹是否为垃圾邮件文件夹：
+// 优先匹配 IMAP SPECIAL-USE 属性 \Junk，属性缺失时按解码后的文件夹名回退匹配（覆盖中英文）。
+func IsJunkFolder(rawName, attrs string) bool {
+	for _, attr := range strings.Fields(attrs) {
+		if strings.EqualFold(attr, string(imap.MailboxAttrJunk)) {
+			return true
+		}
+	}
+	display := strings.ToLower(strings.TrimSpace(decodeUTF7(rawName)))
+	if display == "" {
+		return false
+	}
+	for _, n := range nameFallbacks["junk"] {
+		if display == strings.ToLower(n) {
+			return true
+		}
+	}
+	return false
+}

@@ -750,6 +750,9 @@ func specialKind(f *store.Folder) string {
 			return "junk"
 		}
 	}
+	if mailbox.IsJunkFolder(f.Name, f.Attrs) {
+		return "junk"
+	}
 	return ""
 }
 

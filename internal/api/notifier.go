@@ -421,13 +421,13 @@ func (s *Server) issueAutoLoginToken(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"token": tok})
 }
 
-// notifierAccounts 返回当前用户全部邮箱的备注名与未读邮件数合计，供托盘客户端菜单展示。
+// notifierAccounts 返回当前用户全部邮箱的备注名与未读邮件数合计（默认排除垃圾邮件文件夹），供托盘客户端菜单展示。
 func (s *Server) notifierAccounts(w http.ResponseWriter, r *http.Request) {
 	u, ok := s.authBasic(w, r)
 	if !ok {
 		return
 	}
-	summary, err := s.st.UnreadSummaryByUser(u.ID)
+	summary, err := s.st.UnreadSummaryByUser(u.ID, mailbox.IsJunkFolder)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return

@@ -3,6 +3,7 @@ package api
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -425,5 +426,76 @@ func TestAuthStatus(t *testing.T) {
 	s.authStatus(rec2, httptest.NewRequest(http.MethodGet, "/api/auth/status", nil))
 	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), `"hasUsers":true`) {
 		t.Fatalf("有账号后应返回 hasUsers=true，实际 %d %s", rec2.Code, rec2.Body.String())
+	}
+}
+
+// TestNotifierAccountsExcludesJunkUnread 验证 /api/notifier/accounts 统计未读数时
+// 排除垃圾邮件文件夹（支持 \Junk 属性、英文 Junk/Spam 与 IMAP UTF-7 编码的「垃圾邮件」）。
+func TestNotifierAccountsExcludesJunkUnread(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "varmail.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	const password = "secret123"
+	u := &store.User{
+		Username:     "junk_tester",
+		DisplayName:  "垃圾邮件未读测试",
+		PasswordHash: mustHash(t, password),
+		CreatedAt:    time.Now(),
+	}
+	if err := st.CreateUser(u); err != nil {
+		t.Fatal(err)
+	}
+
+	acc1 := &store.Account{UserID: u.ID, Email: "a@outlook.com", Remark: "主力"}
+	if err := st.CreateAccount(acc1); err != nil {
+		t.Fatal(err)
+	}
+	acc2 := &store.Account{UserID: u.ID, Email: "b@126.com", Remark: "备用"}
+	if err := st.CreateAccount(acc2); err != nil {
+		t.Fatal(err)
+	}
+
+	folders := []*store.Folder{
+		{AccountID: acc1.ID, Name: "INBOX", Attrs: `\HasNoChildren`, Unread: 3},
+		{AccountID: acc1.ID, Name: "Work", Attrs: `\HasNoChildren`, Unread: 2},
+		{AccountID: acc1.ID, Name: "Junk", Attrs: `\HasNoChildren \Junk`, Unread: 8},
+		{AccountID: acc2.ID, Name: "INBOX", Attrs: `\HasNoChildren`, Unread: 0},
+		// &V4NXPpCuTvY- 是「垃圾邮件」的 IMAP 修改版 UTF-7 编码（无 \Junk 属性）
+		{AccountID: acc2.ID, Name: "&V4NXPpCuTvY-", Attrs: `\HasNoChildren`, Unread: 18},
+		{AccountID: acc2.ID, Name: "Spam", Attrs: "", Unread: 4},
+	}
+	for _, f := range folders {
+		if err := st.UpsertFolder(f); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.UpdateFolderStatus(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	s := &Server{st: st}
+	req := httptest.NewRequest(http.MethodGet, "/api/notifier/accounts", nil)
+	req.SetBasicAuth(u.Username, password)
+	rec := httptest.NewRecorder()
+	s.notifierAccounts(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	var got []store.AccountUnreadSummary
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("want 2 accounts, got %d: %+v", len(got), got)
+	}
+	if got[0].AccountID != acc1.ID || got[0].Unread != 5 {
+		t.Fatalf("acc1 unread = %d, want 5 (INBOX 3 + Work 2, excluding Junk 8)", got[0].Unread)
+	}
+	if got[1].AccountID != acc2.ID || got[1].Unread != 0 {
+		t.Fatalf("acc2 unread = %d, want 0 (excluding UTF-7 垃圾邮件 18 and Spam 4)", got[1].Unread)
 	}
 }

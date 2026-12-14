@@ -908,22 +908,41 @@ type AccountUnreadSummary struct {
 }
 
 // UnreadSummaryByUser 返回该用户全部邮箱的未读邮件数合计（按账号汇总 folders.unread）。
-func (s *Store) UnreadSummaryByUser(userID int64) ([]AccountUnreadSummary, error) {
+// 若 exclude 非 nil 且对某文件夹返回 true（例如垃圾邮件文件夹），则该文件夹的未读数不计入合计。
+func (s *Store) UnreadSummaryByUser(userID int64, exclude func(name, attrs string) bool) ([]AccountUnreadSummary, error) {
 	rows, err := s.db.Query(
-		`SELECT a.id, a.email, a.remark, COALESCE(SUM(f.unread), 0)
+		`SELECT a.id, a.email, a.remark, COALESCE(f.name, ''), COALESCE(f.attrs, ''), COALESCE(f.unread, 0)
 		 FROM accounts a LEFT JOIN folders f ON f.account_id=a.id
-		 WHERE a.user_id=? GROUP BY a.id ORDER BY a.id`, userID)
+		 WHERE a.user_id=? ORDER BY a.id`, userID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []AccountUnreadSummary
+	idxByID := map[int64]int{}
 	for rows.Next() {
-		var s AccountUnreadSummary
-		if err := rows.Scan(&s.AccountID, &s.Email, &s.Remark, &s.Unread); err != nil {
+		var (
+			accID        int64
+			email, remark string
+			fname, fattrs string
+			unread       int
+		)
+		if err := rows.Scan(&accID, &email, &remark, &fname, &fattrs, &unread); err != nil {
 			return nil, err
 		}
-		out = append(out, s)
+		idx, ok := idxByID[accID]
+		if !ok {
+			idx = len(out)
+			idxByID[accID] = idx
+			out = append(out, AccountUnreadSummary{
+				AccountID: accID,
+				Email:     email,
+				Remark:    remark,
+			})
+		}
+		if fname != "" && (exclude == nil || !exclude(fname, fattrs)) {
+			out[idx].Unread += unread
+		}
 	}
 	return out, rows.Err()
 }

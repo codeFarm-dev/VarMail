@@ -953,9 +953,8 @@ function inboxFolderName(accId) {
 }
 
 function folderItemHTML(accId, f) {
-  const muted = isJunkFolder(f) ? ' is-muted' : '';
-  const badge = f.unread > 0
-    ? `<span class="fi-badge${muted}">${f.unread > 999 ? '999+' : f.unread}</span>`
+  const badge = !isJunkFolder(f) && f.unread > 0
+    ? `<span class="fi-badge">${f.unread > 999 ? '999+' : f.unread}</span>`
     : '';
   return `<button class="folder-item ${isActiveFolder(accId, f.name) ? 'is-active' : ''}" data-acc="${accId}" data-folder="${esc(f.name)}">
     ${folderIcon(f.special)}
@@ -977,8 +976,8 @@ function renderFolders() {
     const block = el('div', 'acc-block' + (isCurrent ? ' is-current' : '') +
       (hasHealthError ? ' has-health-error' : ''));
 
-    // 账号头（点击折叠/展开）
-    const totalUnread = folders.reduce((n, f) => n + (f.unread || 0), 0);
+    // 账号头（点击折叠/展开）；未读总数默认排除垃圾邮件文件夹
+    const totalUnread = folders.reduce((n, f) => n + (isJunkFolder(f) ? 0 : (f.unread || 0)), 0);
     block.innerHTML =
       `<button class="acc-head" data-acc-head="${a.id}" draggable="true" type="button">
         ${accAvatarHTML(a, 'av-sm')}

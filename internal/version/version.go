@@ -17,7 +17,7 @@ import (
 )
 
 // Server 是服务端（含网页端）版本号。
-const Server = "1.0.1.2"
+const Server = "1.0.1.3"
 
 // Notifier 是 Windows 托盘提醒客户端版本号。
 const Notifier = "1.0.0.0"
