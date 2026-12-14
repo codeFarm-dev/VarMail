@@ -1683,6 +1683,89 @@ func (m *Manager) MoveMessages(a *store.Account, mailboxName string, uids []uint
 	return nil
 }
 
+// senderUIDsFromEnvelopes 从 FETCH 结果中精确筛选发件人地址匹配的 UID（忽略大小写）。
+// IMAP 的 FROM/HEADER 搜索可能返回地址包含该字符串的近似结果，这里再按 Envelope
+// 中的 From 地址做精确比对，避免误移其他发件人的邮件。
+func senderUIDsFromEnvelopes(bufs []*imapclient.FetchMessageBuffer, fromAddr string) []uint32 {
+	want := strings.ToLower(strings.TrimSpace(fromAddr))
+	if want == "" {
+		return nil
+	}
+	uids := make([]uint32, 0, len(bufs))
+	for _, b := range bufs {
+		if b == nil || b.Envelope == nil {
+			continue
+		}
+		matched := false
+		for _, addr := range b.Envelope.From {
+			if strings.EqualFold(strings.TrimSpace(addr.Addr()), want) {
+				matched = true
+				break
+			}
+		}
+		if matched {
+			uids = append(uids, uint32(b.UID))
+		}
+	}
+	return uids
+}
+
+// MoveSenderMessages 把指定文件夹中某发件人的全部邮件移动到目标文件夹，返回移动数量。
+// 先由服务端搜索 From 头得到候选 UID，再用 Envelope 精确比对发件人地址，
+// 最后复用 MoveMessages 完成 IMAP 移动与本地缓存同步。
+func (m *Manager) MoveSenderMessages(a *store.Account, mailboxName, fromAddr, dest string) (int, error) {
+	fromAddr = strings.TrimSpace(fromAddr)
+	if fromAddr == "" {
+		return 0, errors.New("发件人地址不能为空")
+	}
+	if strings.TrimSpace(mailboxName) == "" {
+		return 0, errors.New("源文件夹不能为空")
+	}
+	if strings.TrimSpace(dest) == "" {
+		return 0, errors.New("目标文件夹不能为空")
+	}
+	if strings.EqualFold(strings.TrimSpace(mailboxName), strings.TrimSpace(dest)) {
+		return 0, errors.New("目标文件夹不能与当前文件夹相同")
+	}
+
+	var uids []uint32
+	err := m.withClientTimeout(a, userOpTimeout, func(c *imapclient.Client) error {
+		if _, err := c.Select(mailboxName, nil).Wait(); err != nil {
+			return err
+		}
+		data, err := c.UIDSearch(&imap.SearchCriteria{
+			Header: []imap.SearchCriteriaHeaderField{{Key: "From", Value: fromAddr}},
+		}, nil).Wait()
+		if err != nil {
+			return err
+		}
+		ids := data.AllUIDs()
+		if len(ids) == 0 {
+			return nil
+		}
+		set := imap.UIDSet{}
+		for _, u := range ids {
+			set.AddNum(u)
+		}
+		bufs, err := c.Fetch(set, &imap.FetchOptions{UID: true, Envelope: true}).Collect()
+		if err != nil {
+			return err
+		}
+		uids = senderUIDsFromEnvelopes(bufs, fromAddr)
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	if len(uids) == 0 {
+		return 0, nil
+	}
+	if err := m.MoveMessages(a, mailboxName, uids, dest); err != nil {
+		return 0, err
+	}
+	return len(uids), nil
+}
+
 // DeleteMessages 删除邮件：非垃圾箱/回收站中的邮件移动到回收站；
 // 在回收站/垃圾邮件中则彻底删除。
 func (m *Manager) DeleteMessages(a *store.Account, mailboxName string, uids []uint32) error {

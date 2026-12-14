@@ -209,6 +209,12 @@
   1) 修改 `internal/version/version.go`：`Server` 由 `1.0.1.3` 升级为 `1.0.2.0`，`Notifier` 由 `1.0.0.3` 升级为 `1.0.1.0`。
   2) 编译与部署：重新编译内嵌客户端 `assets/varmail-notifier.exe`（sha256 `ff5995b5…`）并同步根目录 `varmail-notifier.exe` 与 `varmail.exe`；`go test ./... -count=1` 全通过；交叉编译 Linux amd64 服务端（sha256 `feee4a50…`，25.5MB），按「备份 → 停服 → 替换 → 启动」部署至 `starlord-s`（备份 `/opt/varmail/varmail.bak-20261214-082229`）；服务 `active`（PID `1061743`）、HTTP `200`。
 
+- 2026-12-14：恢复侧边栏垃圾邮件文件夹未读角标并新增「将发件人所有邮件移出垃圾箱」（Server `1.0.2.1`）：
+  1) 前端恢复显示垃圾邮件文件夹自身未读数：`folderItemHTML` 不再隐藏垃圾邮件文件夹的 `.fi-badge`，并为其加上 `is-muted` 保持灰底弱化样式；账号头部未读总数仍通过 `isJunkFolder(f) ? 0 : ...` 排除垃圾邮件，托盘提醒接口 `/api/notifier/accounts` 也继续排除垃圾邮件，未读总数不受影响。
+  2) 后端新增 `POST /api/accounts/{id}/move-sender`（请求 `{mailbox, fromAddr, dest}`，返回 `{"moved": n}`）：`internal/mailbox/client.go` 新增 `MoveSenderMessages`，在源文件夹执行 `UID SEARCH HEADER From <发件人地址>` 得到候选 UID 后，`FETCH ENVELOPE` 按 From 地址精确比对（忽略大小写，避免子串误匹配），再复用 `MoveMessages` 完成 IMAP 移动、已读标记保持与本地缓存迁移；`internal/api/api.go` 注册路由并校验参数。
+  3) 前端邮件列表右键菜单在垃圾邮件文件夹且邮件带发件人地址时新增「将发件人所有邮件移出垃圾箱」选项，点击后调用上述接口，移除当前列表中同一发件人的邮件、清理对应选中与阅读区状态并刷新文件夹未读；`web/index.html` 的 `app.js` 缓存参数升为 `v=20261214b`。
+  4) 测试与部署：新增 `internal/mailbox/sender_test.go` 覆盖精确/大小写/多地址/子串不误匹配；`go test ./... -count=1` 全通过；重新构建 Windows `varmail.exe` 与 Linux amd64 服务端（sha256 `f5b545b7…`，26MB），按「备份 → 停服 → 替换 → 启动」部署至 `starlord-s`，备份 `/opt/varmail/varmail.bak-20261214-213630`；服务 `active`（PID `1064102`）、HTTP `200`、首页含 `v=20261214b`、新路由未认证返回 401（路由已注册）、二进制含 `move-sender`。
+
 ## 注意事项
 
 - gofmt 仓库约定 CRLF 换行，gofmt -l 会报全仓库文件属正常

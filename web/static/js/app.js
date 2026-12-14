@@ -3479,6 +3479,35 @@ async function mailContextAct(act, m, acc) {
       renderList();
       loadFolders();
       toast('已移出垃圾邮件文件夹至「收件箱」', 'success');
+    } else if (act === 'not-junk-sender') {
+      const dest = inboxFolderName(acc);
+      const sender = String(m.fromAddr || '').trim().toLowerCase();
+      if (!sender) {
+        toast('该邮件缺少发件人地址，无法批量移出', 'error', 6000);
+        return;
+      }
+      toast('正在将该发件人的所有邮件移出垃圾邮件文件夹，请稍候…', '', 0);
+      const res = await api.post('/api/accounts/' + acc + '/move-sender',
+        { mailbox: m.mailbox, fromAddr: m.fromAddr, dest }, IMAP_OP_TIMEOUT);
+      const removed = state.messages.filter(
+        (x) => (x.accountId || curAccId) === acc && x.mailbox === m.mailbox &&
+          String(x.fromAddr || '').trim().toLowerCase() === sender);
+      const removedKeys = new Set(
+        removed.map((x) => msgKey(x.mailbox, x.uid, x.accountId || curAccId)));
+      state.messages = state.messages.filter(
+        (x) => !removedKeys.has(msgKey(x.mailbox, x.uid, x.accountId || curAccId)));
+      for (const k of removedKeys) state.selected.delete(k);
+      if (state.openKey && removedKeys.has(state.openKey)) {
+        state.openKey = null;
+        clearLastOpen();
+        renderReadingEmpty();
+      }
+      renderList();
+      loadFolders();
+      const moved = Number(res && res.moved) || 0;
+      toast(moved > 0
+        ? `已将该发件人的 ${moved} 封邮件移出垃圾邮件文件夹至「收件箱」`
+        : '该发件人在垃圾邮件文件夹中没有可移出的邮件', 'success');
     } else if (act === 'delete') {
       if (specialOfFolderName(m.mailbox, acc) === 'trash') {
         if (!window.confirm('邮件将被彻底删除，无法恢复。确定删除吗？')) return;
@@ -3519,6 +3548,9 @@ function openMailContextMenu(x, y, itemEl, m, acc) {
      </button>
      ${inJunk ? `<button type="button" class="ctx-item is-brand" data-ctx="not-junk" role="menuitem">
        ${ICON.notJunk}<span>这不是垃圾邮件</span>
+     </button>` : ''}
+     ${inJunk && m.fromAddr ? `<button type="button" class="ctx-item is-brand" data-ctx="not-junk-sender" role="menuitem" title="发件人：${esc(m.fromAddr)}">
+        ${ICON.notJunk}<span>将发件人所有邮件移出垃圾箱</span>
      </button>` : ''}
      <div class="ctx-sep" role="separator"></div>
      <button type="button" class="ctx-item is-danger" data-ctx="delete" role="menuitem">

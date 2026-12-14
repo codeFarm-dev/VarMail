@@ -113,6 +113,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/accounts/{id}/signature", s.requireAuth(s.setSignature))
 	mux.HandleFunc("POST /api/accounts/{id}/naming", s.requireAuth(s.setNaming))
 	mux.HandleFunc("POST /api/accounts/{id}/move", s.requireAuth(s.moveMessages))
+	mux.HandleFunc("POST /api/accounts/{id}/move-sender", s.requireAuth(s.moveSenderMessages))
 	mux.HandleFunc("POST /api/accounts/{id}/delete", s.requireAuth(s.deleteMessages))
 	mux.HandleFunc("POST /api/accounts/{id}/send", s.requireAuth(s.send))
 	mux.HandleFunc("POST /api/accounts/{id}/draft", s.requireAuth(s.saveDraft))
@@ -919,6 +920,34 @@ func (s *Server) moveMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+type moveSenderReq struct {
+	Mailbox  string `json:"mailbox"`
+	FromAddr string `json:"fromAddr"`
+	Dest     string `json:"dest"`
+}
+
+// moveSenderMessages 把指定文件夹中某发件人的全部邮件移动到目标文件夹。
+func (s *Server) moveSenderMessages(w http.ResponseWriter, r *http.Request) {
+	a := s.accountFromRequest(w, r)
+	if a == nil {
+		return
+	}
+	var req moveSenderReq
+	if err := decodeJSON(r, &req); err != nil ||
+		strings.TrimSpace(req.Mailbox) == "" ||
+		strings.TrimSpace(req.FromAddr) == "" ||
+		strings.TrimSpace(req.Dest) == "" {
+		writeError(w, http.StatusBadRequest, errors.New("请求数据无效"))
+		return
+	}
+	n, err := s.mgr.MoveSenderMessages(a, req.Mailbox, req.FromAddr, req.Dest)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"moved": n})
 }
 
 func (s *Server) deleteMessages(w http.ResponseWriter, r *http.Request) {
