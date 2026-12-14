@@ -953,8 +953,9 @@ function inboxFolderName(accId) {
 }
 
 function folderItemHTML(accId, f) {
-  const badge = !isJunkFolder(f) && f.unread > 0
-    ? `<span class="fi-badge">${f.unread > 999 ? '999+' : f.unread}</span>`
+  // 垃圾邮件文件夹仍显示自身未读数（灰底弱化），但不计入账号未读总数。
+  const badge = f.unread > 0
+    ? `<span class="fi-badge${isJunkFolder(f) ? ' is-muted' : ''}">${f.unread > 999 ? '999+' : f.unread}</span>`
     : '';
   return `<button class="folder-item ${isActiveFolder(accId, f.name) ? 'is-active' : ''}" data-acc="${accId}" data-folder="${esc(f.name)}">
     ${folderIcon(f.special)}
