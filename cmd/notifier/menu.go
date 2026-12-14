@@ -83,6 +83,7 @@ type popMenu struct {
 	rows  []rowBox
 	hover int
 
+	xpx, ypx int // 当前窗口左上角像素坐标
 	wpx, hpx int // 客户区像素尺寸
 	scale    float64
 
@@ -104,7 +105,7 @@ func (m *popMenu) Show(items []popMenuItem) {
 	}
 	m.items = items
 	m.hover = -1
-	m.layoutAndPlace()
+	m.placeAtCursor()
 
 	hwnd := m.mw.Handle()
 	m.mw.Show()
@@ -123,9 +124,31 @@ func (m *popMenu) Refresh(items []popMenuItem) {
 	if !m.open.Load() || m.mw == nil {
 		return
 	}
+	oldW, oldH := m.wpx, m.hpx
 	m.items = items
-	m.hover = -1
-	m.layoutAndPlace()
+	m.layoutRows()
+	if m.hover >= len(m.items) || (m.hover >= 0 && (m.items[m.hover].info || m.items[m.hover].sep || m.items[m.hover].disabled)) {
+		m.hover = -1
+	}
+	if m.wpx != oldW || m.hpx != oldH {
+		x, y := m.xpx, m.ypx
+		if sw := int(win.GetSystemMetrics(win.SM_CXSCREEN)); x+m.wpx > sw {
+			x = sw - m.wpx
+		}
+		if sh := int(win.GetSystemMetrics(win.SM_CYSCREEN)); y+m.hpx > sh {
+			y = sh - m.hpx
+		}
+		if x < 0 {
+			x = 0
+		}
+		if y < 0 {
+			y = 0
+		}
+		m.xpx, m.ypx = x, y
+		m.mw.SetBoundsPixels(walk.Rectangle{X: x, Y: y, Width: m.wpx, Height: m.hpx})
+		m.cw.SetBoundsPixels(walk.Rectangle{Width: m.wpx, Height: m.hpx})
+		applyMenuRoundCorners(m.mw.Handle(), int32(m.wpx), int32(m.hpx))
+	}
 	_ = m.cw.Invalidate()
 }
 
@@ -169,10 +192,11 @@ func (m *popMenu) initWindow() error {
 	_ = vb.SetSpacing(0)
 	_ = mw.SetLayout(vb)
 
-	cw, err := walk.NewCustomWidgetPixels(mw, uint(walk.PaintNoErase), m.paint)
+	cw, err := walk.NewCustomWidgetPixels(mw, 0, m.paint)
 	if err != nil {
 		return err
 	}
+	cw.SetPaintMode(walk.PaintBuffered)
 	m.cw = cw
 	cw.SetBoundsPixels(walk.Rectangle{Width: m.wpx, Height: m.hpx})
 
@@ -186,8 +210,8 @@ func (m *popMenu) initWindow() error {
 	return nil
 }
 
-// layoutAndPlace 计算行高与窗口尺寸，并把窗口摆到鼠标附近（越界翻转）。
-func (m *popMenu) layoutAndPlace() {
+// layoutRows 计算各行纵向区间与菜单整体像素尺寸。
+func (m *popMenu) layoutRows() {
 	s := m.scale
 	rowH, sepH := int(34*s), int(10*s)
 	padT, padB := int(7*s), int(7*s)
@@ -204,6 +228,11 @@ func (m *popMenu) layoutAndPlace() {
 		y += h
 	}
 	m.hpx = y + padB
+}
+
+// placeAtCursor 计算尺寸并把窗口摆到鼠标附近（越界翻转）。
+func (m *popMenu) placeAtCursor() {
+	m.layoutRows()
 
 	var pt win.POINT
 	win.GetCursorPos(&pt)
@@ -220,6 +249,7 @@ func (m *popMenu) layoutAndPlace() {
 	if yCur < 0 {
 		yCur = 0
 	}
+	m.xpx, m.ypx = x, yCur
 	m.mw.SetBoundsPixels(walk.Rectangle{X: x, Y: yCur, Width: m.wpx, Height: m.hpx})
 	m.cw.SetBoundsPixels(walk.Rectangle{Width: m.wpx, Height: m.hpx})
 }
@@ -274,6 +304,12 @@ func (m *popMenu) paint(canvas *walk.Canvas, _ walk.Rectangle) error {
 // setHover 跟踪鼠标所在行，变更时重绘。
 func (m *popMenu) setHover(y int) {
 	idx := m.hitRow(y)
+	if idx >= 0 {
+		it := m.items[idx]
+		if it.info || it.sep || it.disabled {
+			idx = -1
+		}
+	}
 	if idx == m.hover {
 		return
 	}
