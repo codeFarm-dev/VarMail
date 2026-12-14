@@ -205,6 +205,10 @@
   1) 实现：`cmd/notifier/tray.go` 新增 `maxMenuAccounts = 8` 与 `buildAccountMenuItems()`：账号数 ≤ 8 时沿用原平铺展示；账号数 > 8 时仅展开有未读的邮箱（最多 8 个），其余折叠为汇总行（全部无未读显示「全部 N 个邮箱均无未读」、部分有未读显示「其余 M 个邮箱无未读」、未读邮箱超 8 个显示可点击的「另有 K 个未读，共 N 个邮箱…」），确保菜单高度恒定可控、底部操作项始终可点击；`internal/version/version.go` 将 `Notifier` 升至 `1.0.0.3`。
   2) 测试与部署：新增 `cmd/notifier/tray_test.go` 覆盖 5 种边界场景，`go test ./... -count=1` 全通过；重新编译内嵌客户端 `assets/varmail-notifier.exe`（sha256 `d353bc70…`）并同步根目录 `varmail-notifier.exe` 与 `varmail.exe`；交叉编译内嵌 `1.0.0.3` 客户端的 Linux amd64 服务端（sha256 `5aa65988…`），按「备份 → 停服 → 替换 → 启动」部署至 `starlord-s`；服务 `active`（PID `1061540`）、HTTP `200`、二进制含 `1.0.0.3` 客户端。
 
+- 2026-12-14：按用户指令升级版本号（Server `1.0.2.0`，Notifier `1.0.1.0`）：
+  1) 修改 `internal/version/version.go`：`Server` 由 `1.0.1.3` 升级为 `1.0.2.0`，`Notifier` 由 `1.0.0.3` 升级为 `1.0.1.0`。
+  2) 编译与部署：重新编译内嵌客户端 `assets/varmail-notifier.exe`（sha256 `ff5995b5…`）并同步根目录 `varmail-notifier.exe` 与 `varmail.exe`；`go test ./... -count=1` 全通过；交叉编译 Linux amd64 服务端（sha256 `feee4a50…`，25.5MB），按「备份 → 停服 → 替换 → 启动」部署至 `starlord-s`（备份 `/opt/varmail/varmail.bak-20261214-082229`）；服务 `active`（PID `1061743`）、HTTP `200`。
+
 ## 注意事项
 
 - gofmt 仓库约定 CRLF 换行，gofmt -l 会报全仓库文件属正常
