@@ -1,8 +1,11 @@
-//go:build windows
-
-// 万脉邮件提醒客户端 — 配置持久化。
-// 配置存于 %AppData%\VarmailNotifier，密码用本机随机密钥 AES-256-GCM 加密保存。
-package main
+// Package notifiercore 提供万脉邮箱桌面提醒客户端的跨平台核心能力
+// （Windows / macOS / Linux 共用）：
+//   - 配置持久化与本地 AES-256-GCM 密码加密
+//   - 与 Varmail 服务端的 SSE 新邮件事件流长连接、未读拉取与一次性自动登录
+//   - 多邮箱菜单折叠规则、通知文案格式化与纯标准库品牌图标渲染
+//
+// 各平台客户端只需实现极薄的系统托盘、弹窗通知、设置界面、单实例与开机自启壳层。
+package notifiercore
 
 import (
 	"crypto/aes"
@@ -12,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,10 +24,10 @@ import (
 
 // Config 是提醒客户端的本地配置。
 type Config struct {
-	Server    string `json:"server"`              // 形如 http://192.168.1.10:8947
-	Username  string `json:"username"`            // Web 端登录用户名
-	PassEnc   string `json:"passEnc"`             // 加密后的密码（Base64，nonce 前置）
-	Autostart bool   `json:"autostart"`           // 随系统启动
+	Server    string `json:"server"`                // 形如 http://192.168.1.10:8947
+	Username  string `json:"username"`              // Web 端登录用户名
+	PassEnc   string `json:"passEnc"`               // 加密后的密码（Base64，nonce 前置）
+	Autostart bool   `json:"autostart"`             // 随系统启动
 	LastEvent int64  `json:"lastEventId,omitempty"` // 已收到的最大提醒事件 ID（离线补推水位）
 }
 
@@ -31,7 +35,11 @@ type Config struct {
 // 与 UI 线程保存配置并发进行，避免交错写坏文件或丢字段。
 var saveMu sync.Mutex
 
-func configDir() (string, error) {
+// ConfigDir 返回当前平台的用户配置目录：
+//   - Windows: %AppData%\VarmailNotifier
+//   - macOS:   ~/Library/Application Support/VarmailNotifier
+//   - Linux:   $XDG_CONFIG_HOME/VarmailNotifier（默认 ~/.config/VarmailNotifier）
+func ConfigDir() (string, error) {
 	base, err := os.UserConfigDir()
 	if err != nil {
 		return "", err
@@ -39,17 +47,36 @@ func configDir() (string, error) {
 	return filepath.Join(base, "VarmailNotifier"), nil
 }
 
-func configPath() (string, error) {
-	dir, err := configDir()
+// ConfigPath 返回配置文件完整路径。
+func ConfigPath() (string, error) {
+	dir, err := ConfigDir()
 	if err != nil {
 		return "", err
 	}
 	return filepath.Join(dir, "config.json"), nil
 }
 
-// loadConfig 读取配置；文件不存在时返回空配置（不视为错误）。
-func loadConfig() (*Config, error) {
-	p, err := configPath()
+// InitLogFile 将标准 log 输出重定向到配置目录下的 notifier.log，便于排查问题。
+func InitLogFile() {
+	dir, err := ConfigDir()
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "notifier.log"),
+		os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return
+	}
+	log.SetOutput(f)
+	log.SetFlags(log.LstdFlags | log.Lshortfile)
+}
+
+// LoadConfig 读取配置；文件不存在时返回空配置（不视为错误）。
+func LoadConfig() (*Config, error) {
+	p, err := ConfigPath()
 	if err != nil {
 		return nil, err
 	}
@@ -67,15 +94,15 @@ func loadConfig() (*Config, error) {
 	return &c, nil
 }
 
-// save 写入配置（密码字段需先加密）。
-func (c *Config) save() error {
+// Save 写入配置（密码字段需先加密）。
+func (c *Config) Save() error {
 	saveMu.Lock()
 	defer saveMu.Unlock()
 	return c.saveLocked()
 }
 
-// setLastEventID 推进离线补推水位并落盘；水位只增不减。
-func (c *Config) setLastEventID(id int64) {
+// SetLastEventID 推进离线补推水位并落盘；水位只增不减。
+func (c *Config) SetLastEventID(id int64) {
 	if id <= 0 {
 		return
 	}
@@ -90,7 +117,7 @@ func (c *Config) setLastEventID(id int64) {
 
 // saveLocked 写入配置文件，调用方须持有 saveMu。
 func (c *Config) saveLocked() error {
-	dir, err := configDir()
+	dir, err := ConfigDir()
 	if err != nil {
 		return err
 	}
@@ -110,21 +137,21 @@ func (c *Config) Ready() bool {
 	return c.Server != "" && c.Username != "" && c.PassEnc != ""
 }
 
-// buildDraftConfig 用对话框输入构造待保存配置：
+// BuildDraftConfig 用用户输入构造待保存配置：
 // 规范化服务器地址（缺协议头时补 http://）并加密密码。
-func buildDraftConfig(server, user, pass string) *Config {
+func BuildDraftConfig(server, user, pass string) *Config {
 	server = strings.TrimSpace(server)
 	server = strings.TrimRight(server, "/")
-	if !strings.HasPrefix(server, "http://") && !strings.HasPrefix(server, "https://") {
+	if server != "" && !strings.HasPrefix(server, "http://") && !strings.HasPrefix(server, "https://") {
 		server = "http://" + server
 	}
 	c := &Config{Server: server, Username: strings.TrimSpace(user)}
-	_ = c.setPassword(pass)
+	_ = c.SetPassword(pass)
 	return c
 }
 
-// validateConfig 校验必填项。
-func validateConfig(c *Config) error {
+// ValidateConfig 校验必填项。
+func ValidateConfig(c *Config) error {
 	switch {
 	case c.Server == "":
 		return errors.New("请填写服务器地址（IP:端口）")
@@ -136,7 +163,8 @@ func validateConfig(c *Config) error {
 	return nil
 }
 
-func (c *Config) password() (string, error) {
+// Password 解密并返回本地保存的密码。
+func (c *Config) Password() (string, error) {
 	if c.PassEnc == "" {
 		return "", nil
 	}
@@ -159,7 +187,8 @@ func (c *Config) password() (string, error) {
 	return string(out), nil
 }
 
-func (c *Config) setPassword(pass string) error {
+// SetPassword 用本机 AES-256-GCM 密钥加密密码并写入 PassEnc。
+func (c *Config) SetPassword(pass string) error {
 	if pass == "" {
 		c.PassEnc = ""
 		return nil
@@ -180,7 +209,7 @@ func (c *Config) setPassword(pass string) error {
 // localCipher 返回以本机密钥初始化的 AES-GCM。
 // 密钥文件不存在时随机生成（32 字节）。
 func localCipher() (cipher.AEAD, error) {
-	dir, err := configDir()
+	dir, err := ConfigDir()
 	if err != nil {
 		return nil, err
 	}

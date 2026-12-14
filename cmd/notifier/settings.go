@@ -12,6 +12,8 @@ import (
 	"github.com/lxn/walk"
 	. "github.com/lxn/walk/declarative"
 	"github.com/lxn/win"
+
+	"varmail/internal/notifiercore"
 )
 
 // 按钮交互态（窗口每次打开时复位）。
@@ -80,7 +82,7 @@ func (st *settingsUI) close() {
 
 // loadValues 把当前配置写入表单并复位交互态。
 func (st *settingsUI) loadValues() {
-	pass, _ := st.app.cfg.password()
+	pass, _ := st.app.cfg.Password()
 	st.serverLE.SetText(st.app.cfg.Server)
 	st.userLE.SetText(st.app.cfg.Username)
 	st.passLE.SetText(pass)
@@ -137,7 +139,7 @@ func (st *settingsUI) centerAndShow() {
 // create 用 declarative 构建窗口骨架（仅执行一次，须在 UI 线程调用）。
 func (st *settingsUI) create() error {
 	var err error
-	if st.brand, err = walk.NewIconFromImage(renderBrandIcon(64, [3]float64{255, 255, 255})); err != nil {
+	if st.brand, err = walk.NewIconFromImage(notifiercore.RenderBrandIcon(64, notifiercore.NormalLineRGB)); err != nil {
 		return err
 	}
 
@@ -383,20 +385,20 @@ func (st *settingsUI) paintBtn(s *cbtnState, text string, accent bool) walk.Pain
 // ---- 业务动作 ----
 
 // collectDraft 从表单构造待保存配置（须在 UI 线程调用）。
-func (st *settingsUI) collectDraft() *Config {
-	return buildDraftConfig(st.serverLE.Text(), st.userLE.Text(), st.passLE.Text())
+func (st *settingsUI) collectDraft() *notifiercore.Config {
+	return notifiercore.BuildDraftConfig(st.serverLE.Text(), st.userLE.Text(), st.passLE.Text())
 }
 
 // testConn 异步测试连接，结果显示在结果行。
 func (st *settingsUI) testConn() {
 	c := st.collectDraft()
-	if err := validateConfig(c); err != nil {
+	if err := notifiercore.ValidateConfig(c); err != nil {
 		st.setResult(err.Error(), clrErr)
 		return
 	}
 	st.setResult("正在测试连接…", menuClrInk2)
 	go func() {
-		err := testServer(c)
+		err := notifiercore.TestServer(c)
 		st.mw.Synchronize(func() {
 			if !st.open {
 				return
@@ -413,13 +415,13 @@ func (st *settingsUI) testConn() {
 // saveAndConnect 校验并测试通过后保存配置、重连事件流并关窗。
 func (st *settingsUI) saveAndConnect() {
 	c := st.collectDraft()
-	if err := validateConfig(c); err != nil {
+	if err := notifiercore.ValidateConfig(c); err != nil {
 		st.setResult(err.Error(), clrErr)
 		return
 	}
 	st.setResult("正在连接…", menuClrInk2)
 	go func() {
-		err := testServer(c)
+		err := notifiercore.TestServer(c)
 		st.mw.Synchronize(func() {
 			if !st.open {
 				return
@@ -433,7 +435,7 @@ func (st *settingsUI) saveAndConnect() {
 				st.setResult("开机启动设置失败："+err.Error(), clrErr)
 				return
 			}
-			if err := c.save(); err != nil {
+			if err := c.Save(); err != nil {
 				st.setResult("保存失败："+err.Error(), clrErr)
 				return
 			}

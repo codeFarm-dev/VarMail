@@ -1,8 +1,6 @@
-//go:build windows
-
 // 与 Varmail 服务端的通信：SSE 新邮件事件流长连接（断线自动重连）、
-// 一次性自动登录令牌换取与默认浏览器打开。
-package main
+// 一次性自动登录令牌换取、跨平台浏览器打开、连接探测与未读账号拉取。
+package notifiercore
 
 import (
 	"bufio"
@@ -13,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -21,8 +20,11 @@ import (
 	"varmail/internal/version"
 )
 
-// mailMessage 是服务端 SSE 推送的新邮件事件（与 api.mailEvent 对应）。
-type mailMessage struct {
+// UnreadPollInterval 是托盘菜单未读数的轮询间隔。
+const UnreadPollInterval = 30 * time.Second
+
+// MailMessage 是服务端 SSE 推送的新邮件事件（与 api.mailEvent 对应）。
+type MailMessage struct {
 	Type         string `json:"type"`
 	AccountID    int64  `json:"accountId"`
 	AccountEmail string `json:"accountEmail"`
@@ -33,11 +35,25 @@ type mailMessage struct {
 	Subject      string `json:"subject"`
 }
 
-// runStream 在 ctx 生命周期内维持 SSE 连接，断线指数退避重连。
+// AccountUnread 是服务端 /api/notifier/accounts 返回的单账号未读摘要。
+type AccountUnread struct {
+	AccountID int64  `json:"accountId"`
+	Email     string `json:"email"`
+	Remark    string `json:"remarkName"`
+	Unread    int    `json:"unread"`
+}
+
+var (
+	// noTimeoutClient 用于 SSE 长连接，不设整体超时。
+	noTimeoutClient = &http.Client{}
+	defaultClient   = &http.Client{Timeout: 15 * time.Second}
+)
+
+// RunStream 在 ctx 生命周期内维持 SSE 连接，断线指数退避重连。
 // onStatus(connected, detail) 汇报连接状态；onMail 处理新邮件。
 // 事件水位（服务端自增 ID）在本地持久化：重连/重启后通过 Last-Event-ID
 // 请求服务端补发离线期间的新邮件。
-func runStream(ctx context.Context, c *Config, onStatus func(bool, string), onMail func(mailMessage)) {
+func RunStream(ctx context.Context, c *Config, onStatus func(bool, string), onMail func(MailMessage)) {
 	backoff := time.Second
 
 	var lastID atomic.Int64
@@ -53,7 +69,7 @@ func runStream(ctx context.Context, c *Config, onStatus func(bool, string), onMa
 				break
 			}
 		}
-		c.setLastEventID(id)
+		c.SetLastEventID(id)
 	}
 
 	for {
@@ -84,8 +100,8 @@ func runStream(ctx context.Context, c *Config, onStatus func(bool, string), onMa
 
 // connectStream 建立并读取一次 SSE 连接。
 // 返回 ok 表示曾成功连接并收到问候。
-func connectStream(ctx context.Context, c *Config, lastID *atomic.Int64, onID func(int64), onStatus func(bool, string), onMail func(mailMessage)) (bool, error) {
-	pass, err := c.password()
+func connectStream(ctx context.Context, c *Config, lastID *atomic.Int64, onID func(int64), onStatus func(bool, string), onMail func(MailMessage)) (bool, error) {
+	pass, err := c.Password()
 	if err != nil {
 		return false, err
 	}
@@ -121,7 +137,7 @@ func connectStream(ctx context.Context, c *Config, lastID *atomic.Int64, onID fu
 }
 
 // readEvents 解析 SSE 帧；返回 true 表示至少收到一次问候（连接被服务端认可）。
-func readEvents(r io.Reader, onMail func(mailMessage), onID func(int64)) bool {
+func readEvents(r io.Reader, onMail func(MailMessage), onID func(int64)) bool {
 	scanner := bufio.NewScanner(r)
 	// 单行可能较长，放大缓冲
 	scanner.Buffer(make([]byte, 0, 1024), 1<<20)
@@ -142,7 +158,7 @@ func readEvents(r io.Reader, onMail func(mailMessage), onID func(int64)) bool {
 		}
 		payload := strings.TrimRight(data.String(), "\n")
 		if event == "mail" {
-			var m mailMessage
+			var m MailMessage
 			if err := json.Unmarshal([]byte(payload), &m); err == nil {
 				onMail(m)
 			}
@@ -183,54 +199,68 @@ func readEvents(r io.Reader, onMail func(mailMessage), onID func(int64)) bool {
 	return heloed
 }
 
-// openInBrowser 用账号密码换取一次性令牌，再调默认浏览器打开自动登录链接。
-func openInBrowser(c *Config) error {
-	pass, err := c.password()
+// FetchAutoLoginURL 用账号密码换取一次性令牌，返回完整的自动登录 URL。
+func FetchAutoLoginURL(c *Config) (string, error) {
+	pass, err := c.Password()
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	endpoint := strings.TrimRight(c.Server, "/") + "/api/notifier/auto-login"
 	req, err := http.NewRequest(http.MethodPost, endpoint, nil)
 	if err != nil {
-		return err
+		return "", err
 	}
 	req.SetBasicAuth(c.Username, pass)
 
 	resp, err := defaultClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("无法连接服务端：%w", err)
+		return "", fmt.Errorf("无法连接服务端：%w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("服务端返回错误（%d）：%s", resp.StatusCode, strings.TrimSpace(string(b)))
+		return "", fmt.Errorf("服务端返回错误（%d）：%s", resp.StatusCode, strings.TrimSpace(string(b)))
 	}
 
 	var out struct {
 		Token string `json:"token"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1024)).Decode(&out); err != nil {
-		return err
+		return "", err
 	}
 	if out.Token == "" {
-		return fmt.Errorf("服务端未返回登录令牌")
+		return "", fmt.Errorf("服务端未返回登录令牌")
 	}
 
-	target := strings.TrimRight(c.Server, "/") + "/auto-login?token=" + url.QueryEscape(out.Token)
-	return exec.Command("rundll32", "url.dll,FileProtocolHandler", target).Start()
+	return strings.TrimRight(c.Server, "/") + "/auto-login?token=" + url.QueryEscape(out.Token), nil
 }
 
-var (
-	// noTimeoutClient 用于 SSE 长连接，不设整体超时。
-	noTimeoutClient = &http.Client{}
-	defaultClient   = &http.Client{Timeout: 15 * time.Second}
-)
+// OpenURL 调用当前操作系统的默认浏览器打开指定链接。
+func OpenURL(target string) error {
+	switch runtime.GOOS {
+	case "windows":
+		return exec.Command("rundll32", "url.dll,FileProtocolHandler", target).Start()
+	case "darwin":
+		return exec.Command("open", target).Start()
+	default:
+		return exec.Command("xdg-open", target).Start()
+	}
+}
 
-// testServer 用当前配置请求一次性令牌接口，验证服务器可达且账号密码正确。
-func testServer(c *Config) error {
-	pass, err := c.password()
+// OpenInBrowser 用账号密码换取一次性令牌，再调默认浏览器打开自动登录链接。
+func OpenInBrowser(c *Config) error {
+	target, err := FetchAutoLoginURL(c)
+	if err != nil {
+		return err
+	}
+	return OpenURL(target)
+}
+
+// TestServer 用当前配置请求一次性令牌接口，验证服务器可达且账号密码正确。
+func TestServer(c *Config) error {
+	pass, err := c.Password()
 	if err != nil {
 		return err
 	}
@@ -254,17 +284,9 @@ func testServer(c *Config) error {
 	return nil
 }
 
-// accountUnread 是服务端 /api/notifier/accounts 返回的单账号未读摘要。
-type accountUnread struct {
-	AccountID int64  `json:"accountId"`
-	Email     string `json:"email"`
-	Remark    string `json:"remarkName"`
-	Unread    int    `json:"unread"`
-}
-
-// fetchAccounts 拉取当前用户全部邮箱的备注名与未读数合计。
-func fetchAccounts(c *Config) ([]accountUnread, error) {
-	pass, err := c.password()
+// FetchAccounts 拉取当前用户全部邮箱的备注名与未读数合计。
+func FetchAccounts(c *Config) ([]AccountUnread, error) {
+	pass, err := c.Password()
 	if err != nil {
 		return nil, err
 	}
@@ -286,7 +308,7 @@ func fetchAccounts(c *Config) ([]accountUnread, error) {
 		return nil, fmt.Errorf("服务器返回 %d：%s", resp.StatusCode, strings.TrimSpace(string(b)))
 	}
 
-	var out []accountUnread
+	var out []AccountUnread
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&out); err != nil {
 		return nil, err
 	}

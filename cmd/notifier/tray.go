@@ -5,25 +5,16 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"log"
 	"runtime"
-	"strings"
 	"time"
 
 	"github.com/lxn/walk"
 	. "github.com/lxn/walk/declarative"
 
+	"varmail/internal/notifiercore"
 	"varmail/internal/version"
 )
-
-// unreadPollInterval 是托盘菜单未读数的轮询间隔。
-const unreadPollInterval = 30 * time.Second
-
-// maxMenuAccounts 是托盘菜单直接平铺显示的邮箱数量上限。
-// 超过此数量时仅展开有未读的邮箱（最多同样展示此数量），其余折叠为汇总行，
-// 避免邮箱过多时菜单撑出屏幕导致底部操作项无法点击。
-const maxMenuAccounts = 8
 
 // 状态圆点颜色（walk.Color，与网页端一致）。
 var (
@@ -34,7 +25,7 @@ var (
 
 // trayApp 持有托盘运行期状态。
 type trayApp struct {
-	cfg *Config
+	cfg *notifiercore.Config
 	mw  *walk.MainWindow
 	ni  *walk.NotifyIcon
 	menu *popMenu // 自绘右键菜单（首次使用时创建，常驻复用）
@@ -45,15 +36,15 @@ type trayApp struct {
 	hasUnread  bool       // 当前是否处于未读图标状态（避免重复 SetIcon）
 	unreadTotal int       // 最近一次拉取的全账号未读总数
 
-	statusText string    // 菜单状态行文字
-	statusDot  walk.Color // 状态行圆点颜色
-	accounts   []accountUnread // 最近一次拉取的邮箱未读摘要
+	statusText string                       // 菜单状态行文字
+	statusDot  walk.Color                   // 状态行圆点颜色
+	accounts   []notifiercore.AccountUnread // 最近一次拉取的邮箱未读摘要
 
 	streamCancel context.CancelFunc
 }
 
 // runTray 启动托盘程序并阻塞，直到用户退出。
-func runTray(cfg *Config) error {
+func runTray(cfg *notifiercore.Config) error {
 	runtime.LockOSThread()
 
 	app := &trayApp{cfg: cfg, statusText: "连接中…", statusDot: statusAmber}
@@ -127,7 +118,13 @@ func (a *trayApp) buildMenuItems() []popMenuItem {
 		{text: "版本 " + version.Notifier, info: true},
 		{sep: true},
 	}
-	items = append(items, buildAccountMenuItems(a.accounts, a.openWeb)...)
+	for _, e := range notifiercore.BuildAccountMenuEntries(a.accounts) {
+		it := popMenuItem{text: e.Text, info: e.Info}
+		if e.Clickable {
+			it.fn = a.openWeb
+		}
+		items = append(items, it)
+	}
 	return append(items,
 		popMenuItem{sep: true},
 		popMenuItem{text: "打开邮件网页", fn: a.openWeb},
@@ -138,79 +135,15 @@ func (a *trayApp) buildMenuItems() []popMenuItem {
 	)
 }
 
-// buildAccountMenuItems 生成菜单中的邮箱未读区块。
-// 账号数不超过 maxMenuAccounts 时全部平铺；超过时仅展开有未读的邮箱
-// （最多展示 maxMenuAccounts 个），其余折叠为汇总行。
-func buildAccountMenuItems(accounts []accountUnread, openWeb func()) []popMenuItem {
-	if len(accounts) == 0 {
-		return []popMenuItem{{text: "（暂无邮箱账号）", info: true}}
-	}
-	if len(accounts) <= maxMenuAccounts {
-		items := make([]popMenuItem, 0, len(accounts))
-		for _, s := range accounts {
-			name := orFallback(s.Remark, s.Email)
-			text := fmt.Sprintf("%s：无未读", name)
-			if s.Unread > 0 {
-				text = fmt.Sprintf("%s：%d 封未读", name, s.Unread)
-			}
-			items = append(items, popMenuItem{text: text, fn: openWeb})
-		}
-		return items
-	}
-
-	var unread []accountUnread
-	for _, s := range accounts {
-		if s.Unread > 0 {
-			unread = append(unread, s)
-		}
-	}
-	if len(unread) == 0 {
-		return []popMenuItem{{text: fmt.Sprintf("全部 %d 个邮箱均无未读", len(accounts)), info: true}}
-	}
-
-	limit := len(unread)
-	if limit > maxMenuAccounts {
-		limit = maxMenuAccounts
-	}
-	items := make([]popMenuItem, 0, limit+1)
-	for _, s := range unread[:limit] {
-		name := orFallback(s.Remark, s.Email)
-		items = append(items, popMenuItem{
-			text: fmt.Sprintf("%s：%d 封未读", name, s.Unread),
-			fn:   openWeb,
-		})
-	}
-
-	if moreUnread := len(unread) - limit; moreUnread > 0 {
-		items = append(items, popMenuItem{
-			text: fmt.Sprintf("另有 %d 个未读，共 %d 个邮箱…", moreUnread, len(accounts)),
-			fn:   openWeb,
-		})
-	} else if noUnread := len(accounts) - len(unread); noUnread > 0 {
-		items = append(items, popMenuItem{
-			text: fmt.Sprintf("其余 %d 个邮箱无未读", noUnread),
-			info: true,
-		})
-	}
-	return items
-}
-
 // composeToolTip 组合托盘悬浮提示：版本 + 连接状态 + 未读总数。
 func (a *trayApp) composeToolTip() string {
-	t := "万脉邮件提醒 " + version.Notifier + " · " + a.statusText
-	if a.unreadTotal > 0 {
-		t += fmt.Sprintf(" · %d 封未读", a.unreadTotal)
-	}
-	return t
+	return notifiercore.FormatToolTip(version.Notifier, a.statusText, a.unreadTotal)
 }
 
 // updateUnreadIcon 按未读总数切换托盘图标（V 折线白↔橙红）并刷新悬浮提示。
 // 未读数由 refreshUnreadLabel 拉取后在 UI 线程调用本方法。
 func (a *trayApp) updateUnreadIcon() {
-	total := 0
-	for _, s := range a.accounts {
-		total += s.Unread
-	}
+	total := notifiercore.TotalUnread(a.accounts)
 	a.unreadTotal = total
 	want := total > 0
 	if want != a.hasUnread {
@@ -252,7 +185,7 @@ func (a *trayApp) toggleAutostart() {
 		return
 	}
 	a.cfg.Autostart = checked
-	_ = a.cfg.save()
+	_ = a.cfg.Save()
 }
 
 // quit 退出托盘程序。
@@ -271,7 +204,7 @@ func (a *trayApp) restartStream() {
 	ctx, cancel := context.WithCancel(context.Background())
 	a.streamCancel = cancel
 
-	go runStream(ctx, a.cfg,
+	go notifiercore.RunStream(ctx, a.cfg,
 		func(connected bool, detail string) {
 			a.mw.Synchronize(func() {
 				if connected {
@@ -285,18 +218,9 @@ func (a *trayApp) restartStream() {
 				a.syncMenu()
 			})
 		},
-		func(m mailMessage) {
-			log.Printf("received mail event account=%q from=%q subject=%q", m.AccountEmail, orFallback(m.From, m.FromAddr), m.Subject)
-			body := m.Subject
-			if body == "" {
-				body = "（无主题）"
-			}
-			// 标题格式：新邮件 → 邮箱地址：发件人（让用户一眼看出是哪个邮箱收到的）
-			title := "新邮件"
-			if m.AccountEmail != "" {
-				title += " → " + m.AccountEmail
-			}
-			title += "：" + orFallback(m.From, m.FromAddr)
+		func(m notifiercore.MailMessage) {
+			log.Printf("received mail event account=%q from=%q subject=%q", m.AccountEmail, notifiercore.OrFallback(m.From, m.FromAddr), m.Subject)
+			title, body := notifiercore.FormatNotification(m)
 			if err := showToast(title, body); err != nil {
 				log.Printf("show toast failed: %v", err)
 			}
@@ -311,7 +235,7 @@ func (a *trayApp) openWeb() {
 		a.openConfig()
 		return
 	}
-	if err := openInBrowser(a.cfg); err != nil {
+	if err := notifiercore.OpenInBrowser(a.cfg); err != nil {
 		walk.MsgBox(a.mw, "打开失败", err.Error(), walk.MsgBoxIconWarning)
 	}
 }
@@ -323,7 +247,7 @@ func (a *trayApp) refreshUnreadLabel() {
 		return
 	}
 	go func() {
-		summary, err := fetchAccounts(a.cfg)
+		summary, err := notifiercore.FetchAccounts(a.cfg)
 		a.mw.Synchronize(func() {
 			if err != nil {
 				return
@@ -340,7 +264,7 @@ func (a *trayApp) refreshUnreadLabel() {
 // 服务端未读数已归零，而菜单项仍停在旧值，因此需要按固定间隔重新拉取。
 func (a *trayApp) startUnreadPoll() {
 	go func() {
-		t := time.NewTicker(unreadPollInterval)
+		t := time.NewTicker(notifiercore.UnreadPollInterval)
 		defer t.Stop()
 		for range t.C {
 			a.refreshUnreadLabel()
@@ -354,11 +278,4 @@ func (a *trayApp) openConfig() {
 		a.settings = newSettingsUI(a)
 	}
 	a.settings.Show()
-}
-
-func orFallback(v, fallback string) string {
-	if strings.TrimSpace(v) != "" {
-		return v
-	}
-	return fallback
 }

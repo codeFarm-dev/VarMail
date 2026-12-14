@@ -9,6 +9,8 @@ import (
 	"log"
 	"os"
 	"strings"
+
+	"varmail/internal/notifiercore"
 )
 
 func main() {
@@ -25,12 +27,12 @@ func main() {
 	}
 	defer release()
 
-	initLogFile()
+	notifiercore.InitLogFile()
 
-	cfg, err := loadConfig()
+	cfg, err := notifiercore.LoadConfig()
 	if err != nil {
 		log.Printf("读取配置失败：%v", err)
-		cfg = &Config{}
+		cfg = &notifiercore.Config{}
 	}
 
 	// 幂等注册自定义 URL 协议（Toast 点击依赖）。
@@ -45,9 +47,9 @@ func main() {
 
 // handleProtocolActivate 处理通知点击：读取配置 → 换取令牌 → 浏览器打开。
 func handleProtocolActivate() {
-	initLogFile()
+	notifiercore.InitLogFile()
 
-	cfg, err := loadConfig()
+	cfg, err := notifiercore.LoadConfig()
 	if err != nil {
 		log.Printf("协议激活：读取配置失败：%v", err)
 		return
@@ -56,25 +58,7 @@ func handleProtocolActivate() {
 		log.Printf("协议激活：配置不完整，忽略")
 		return
 	}
-	if err := openInBrowser(cfg); err != nil {
+	if err := notifiercore.OpenInBrowser(cfg); err != nil {
 		log.Printf("协议激活：打开浏览器失败：%v", err)
 	}
-}
-
-// initLogFile 将日志写入配置目录，便于排查问题。
-func initLogFile() {
-	dir, err := configDir()
-	if err != nil {
-		return
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return
-	}
-	f, err := os.OpenFile(dir+string(os.PathSeparator)+"notifier.log",
-		os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return
-	}
-	log.SetOutput(f)
-	log.SetFlags(log.LstdFlags | log.Lshortfile)
 }
