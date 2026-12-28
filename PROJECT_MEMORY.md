@@ -219,3 +219,20 @@
 
 - gofmt 仓库约定 CRLF 换行，gofmt -l 会报全仓库文件属正常
 - 测试/临时产物放 %TEMP%，不要留在仓库目录
+
+
+- 2026-12-28：全面产品体验升级（Server `1.1.0.0`，Notifier 保持 `1.0.1.0`）：
+  1) 后端（`internal/store/store.go`、`internal/store/rules.go`、`internal/store/models.go`、`internal/mailbox/folders.go`、`internal/mailbox/ics.go`、`internal/mailbox/utf7.go`、`internal/api/auth.go`、`internal/api/api.go`、`internal/api/extra.go`）：
+     - 新增跨账号聚合视图接口 `GET /api/unified/{inbox|unread|starred}` 与列表筛选 `?filter=unread|attach|flagged`；
+     - 新增自定义文件夹 CRUD（`POST/PUT/DELETE /api/accounts/{id}/folders`，支持 IMAP UTF-7 双向编解码）与清空回收站/垃圾箱（`POST /api/accounts/{id}/folders/empty`）；
+     - 新增已有邮箱凭证/服务器配置在线编辑（`PUT /api/accounts/{id}/config`，保存前校验连接）、修改 Varmail 登录密码（`POST /api/auth/password`）、关闭新用户开放注册（`GET/PUT /api/system/settings`）；
+     - 新增附件在线预览支持（`?inline=1`）、附件全部打包下载（`GET /api/accounts/{id}/attachments.zip`）、邮件原文/头信息查看与 `.eml` 导出（`GET /api/accounts/{id}/raw`）；
+     - 新增草稿续写覆盖删除旧草稿（`replaceMailbox`/`replaceUid`）、`.ics` 日历会议邀请解析（`ParseICS`）、收信自动过滤规则（`mail_rules` 表 + `/api/rules` CRUD + 收件箱新邮件异步匹配执行）。
+  2) 前端（`web/index.html`、`web/static/css/app.css`、`web/static/js/app.js`，缓存参数升为 `v=20261228a`）：
+     - 侧栏新增「全部邮箱」聚合视图（全部收件箱/全部未读/全部星标）、账号新建文件夹（`+`）与文件夹右键菜单（重命名/删除/清空），浏览器标签页标题实时显示未读数；
+     - 列表新增筛选胶囊（全部/未读/有附件/星标）、会话聚合视图、悬浮快捷操作（已读/未读/删除）、完整右键菜单（回复/回复全部/转发/已读未读/星标/移动/标记垃圾邮件/删除）与紧凑密度模式；
+     - 写信窗口新增草稿续写、45 秒自动保存、未保存防误关、最小化到底栏浮条（可边浏览其他邮件边写信）、最大化、拖拽添加附件、`Ctrl+Enter` 发送与 5 秒撤销发送；
+     - 阅读区新增草稿继续编辑横幅、附件图片/PDF/文本在线预览弹窗、多附件一键打包下载、上一封/下一封、更多菜单（打印/导出 `.eml`/查看原文/标记垃圾邮件）、外部图片默认拦截与信任发件人、`.ics` 会议卡片；
+     - 新增三栏可拖拽调节宽度、全局键盘快捷键（`j/k/c/r/a/f/s/u/Delete/?`）与快捷键说明面板、浏览器桌面通知与提示音；
+     - 设置页新增富文本签名编辑器、邮箱连接与凭证修改、收信规则管理、修改登录密码与关闭开放注册开关。
+  3) 测试与部署：新增 `internal/mailbox/ics_test.go`、`internal/store/rules_test.go`，`go test ./... -count=1` 与 `go build ./...` 全部通过；交叉编译 Linux amd64（sha256 `F2D98433…`），按「备份 → 停服 → 替换 → 启动」上线至 `starlord`，备份 `/opt/varmail/varmail.bak-20261228-191500`；验证服务 `active`（PID `1253484`）、HTTP `200`、`/api/auth/status` 返回 `{"hasUsers":true,"registrationDisabled":false}`、首页含 `v=20261228a`（2 处）。
