@@ -7,7 +7,7 @@
   <link rel="icon" type="image/x-icon" href="/static/img/favicon.ico?v=20261013i" />
   <link rel="apple-touch-icon" href="/static/img/icon-256.png?v=20261013i" />
   <link rel="stylesheet" href="/static/vendor/ckeditor5/ckeditor5.css?v=48.5.2-gpl1" />
-  <link rel="stylesheet" href="/static/css/app.css?v=20261212a" />
+  <link rel="stylesheet" href="/static/css/app.css?v=20261228a" />
   <script>
     // 主题预应用：在首帧渲染前设置 data-theme，避免暗色模式闪白
     try {
@@ -260,9 +260,11 @@
         <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
         下载客户端
       </a>
-      <div class="foot-ver">服务端 v<span id="serverVer">—</span><button type="button" id="feedbackBtn" class="feedback-btn" title="反馈问题" aria-label="反馈问题"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></button></div>
+      <div class="foot-ver">服务端 v<span id="serverVer">—</span><button type="button" id="shortcutsBtn" class="feedback-btn" title="键盘快捷键 (?)" aria-label="键盘快捷键"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M8 13h8"/></svg></button><button type="button" id="feedbackBtn" class="feedback-btn" title="反馈问题" aria-label="反馈问题"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></button></div>
     </div>
   </aside>
+
+  <div class="pane-splitter" id="splitSidebar" title="拖动调节侧栏宽度"></div>
 
   <!-- 邮件列表 -->
   <section class="mail-list">
@@ -340,10 +342,25 @@
       </div>
     </div>
 
+    <div class="list-filter-bar" id="listFilterBar">
+      <div class="filter-pills" id="filterPills">
+        <button type="button" class="filter-pill is-active" data-filter="">全部</button>
+        <button type="button" class="filter-pill" data-filter="unread">未读</button>
+        <button type="button" class="filter-pill" data-filter="attach">有附件</button>
+        <button type="button" class="filter-pill" data-filter="flagged">星标</button>
+      </div>
+      <div class="filter-right">
+        <button type="button" class="filter-pill is-hidden" id="emptyFolderBtn" title="清空当前文件夹">清空</button>
+        <button type="button" class="filter-pill" id="threadToggleBtn" title="按主题聚合会话视图">会话</button>
+      </div>
+    </div>
+
     <div class="list-sync-banner is-hidden" id="listSyncBanner"></div>
 
     <div class="list-scroll" id="listScroll"></div>
   </section>
+
+  <div class="pane-splitter" id="splitList" title="拖动调节列表宽度"></div>
 
   <!-- 阅读区 -->
   <section class="reading" id="reading"></section>
@@ -373,6 +390,14 @@
   <div class="compose-window" role="dialog" aria-modal="true" aria-label="写信">
     <header class="compose-header">
       <span id="composeTitle">写邮件</span>
+      <span class="compose-auto-status" id="composeAutoStatus"></span>
+      <span style="flex:1"></span>
+      <button class="icon-btn" id="composeMinBtn" title="最小化（可继续浏览其他邮件）">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M5 12h14"/></svg>
+      </button>
+      <button class="icon-btn" id="composeMaxBtn" title="最大化 / 还原">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
+      </button>
       <button class="icon-btn" id="composeClose" title="关闭">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
       </button>
@@ -417,12 +442,14 @@
       </div>
 
       <div class="compose-attachments" id="composeAtts"></div>
+      <div class="compose-drop-mask is-hidden" id="composeDropMask">松开鼠标，立即添加为附件</div>
     </div>
     <footer class="compose-footer">
-      <button class="btn-primary" id="sendBtn">
+      <button class="btn-primary" id="sendBtn" title="发送 (Ctrl+Enter)">
         <span class="btn-label">发送</span><span class="spinner is-hidden"></span>
       </button>
       <button class="btn-ghost" id="draftBtn">存草稿</button>
+      <span class="compose-shortcut-hint">Ctrl+Enter 快速发送 · 支持拖拽添加附件</span>
     </footer>
   </div>
 </div>
@@ -465,9 +492,81 @@
   </div>
 </div>
 
+<!-- ============ 最小化写信浮条 ============ -->
+<div class="compose-dock is-hidden" id="composeDock" role="button" tabindex="0" title="点击展开写信窗口">
+  <span class="compose-dock-dot"></span>
+  <span class="compose-dock-title" id="composeDockTitle">写邮件</span>
+  <button type="button" class="icon-btn" id="composeDockClose" title="关闭草稿">
+    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+  </button>
+</div>
+
+<!-- ============ 附件在线预览 ============ -->
+<div class="modal-overlay is-hidden" id="previewModal">
+  <div class="preview-window" role="dialog" aria-modal="true" aria-label="附件预览">
+    <header class="preview-head">
+      <span class="preview-title" id="previewTitle">附件预览</span>
+      <a class="btn-ghost preview-dl" id="previewDownload" href="#" download>下载原文件</a>
+      <button class="icon-btn" id="previewClose" aria-label="关闭">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </header>
+    <div class="preview-body" id="previewBody"></div>
+  </div>
+</div>
+
+<!-- ============ 邮件原文查看 ============ -->
+<div class="modal-overlay is-hidden" id="rawModal">
+  <div class="preview-window raw-window" role="dialog" aria-modal="true" aria-label="邮件原文">
+    <header class="preview-head">
+      <span class="preview-title" id="rawTitle">邮件原文与邮件头</span>
+      <button type="button" class="btn-ghost" id="rawCopyBtn">复制原文</button>
+      <button class="icon-btn" id="rawClose" aria-label="关闭">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </header>
+    <div class="preview-body"><pre class="raw-pre" id="rawPre"></pre></div>
+  </div>
+</div>
+
+<!-- ============ 快捷键说明 ============ -->
+<div class="modal-overlay is-hidden" id="shortcutsModal">
+  <div class="health-window shortcuts-window" role="dialog" aria-modal="true" aria-label="键盘快捷键">
+    <header class="health-head">
+      <span>键盘快捷键</span>
+      <button class="icon-btn" id="shortcutsClose" aria-label="关闭">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </header>
+    <div class="health-body shortcuts-grid">
+      <div class="sk-row"><kbd>j</kbd> / <kbd>↓</kbd><span>下一封邮件</span></div>
+      <div class="sk-row"><kbd>k</kbd> / <kbd>↑</kbd><span>上一封邮件</span></div>
+      <div class="sk-row"><kbd>c</kbd><span>写新邮件</span></div>
+      <div class="sk-row"><kbd>r</kbd><span>回复当前邮件</span></div>
+      <div class="sk-row"><kbd>a</kbd><span>回复全部</span></div>
+      <div class="sk-row"><kbd>f</kbd><span>转发当前邮件</span></div>
+      <div class="sk-row"><kbd>s</kbd><span>加星标 / 取消星标</span></div>
+      <div class="sk-row"><kbd>u</kbd><span>标为未读</span></div>
+      <div class="sk-row"><kbd>Delete</kbd><span>删除当前邮件</span></div>
+      <div class="sk-row"><kbd>/</kbd><span>打开搜索</span></div>
+      <div class="sk-row"><kbd>Ctrl</kbd>+<kbd>Enter</kbd><span>写信窗口快速发送</span></div>
+      <div class="sk-row"><kbd>?</kbd><span>显示本快捷键说明</span></div>
+    </div>
+    <footer class="health-foot">
+      <button class="btn-primary" id="shortcutsDone">知道了</button>
+    </footer>
+  </div>
+</div>
+
+<!-- ============ 撤销发送条 ============ -->
+<div id="undoBar" class="undo-bar is-hidden">
+  <span id="undoText">邮件将在 5 秒后发送…</span>
+  <button type="button" class="undo-btn" id="undoSendBtn">撤销发送</button>
+</div>
+
 <div id="toast" class="toast is-hidden"></div>
 
 <script src="/static/vendor/ckeditor5/ckeditor5.umd.js?v=48.5.2-gpl1"></script>
-<script src="/static/js/app.js?v=20261214b"></script>
+<script src="/static/js/app.js?v=20261228a"></script>
 </body>
 </html>
