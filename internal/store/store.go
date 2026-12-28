@@ -159,6 +159,21 @@ CREATE TABLE IF NOT EXISTS push_configs (
     quiet_end   TEXT NOT NULL DEFAULT '',
     updated_at  INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS mail_rules (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    account_id    INTEGER NOT NULL DEFAULT 0,
+    name          TEXT NOT NULL DEFAULT '',
+    enabled       INTEGER NOT NULL DEFAULT 1,
+    match_field   TEXT NOT NULL DEFAULT 'from',
+    match_op      TEXT NOT NULL DEFAULT 'contains',
+    match_value   TEXT NOT NULL DEFAULT '',
+    action        TEXT NOT NULL DEFAULT 'move',
+    target_folder TEXT NOT NULL DEFAULT '',
+    created_at    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_mail_rules_user ON mail_rules(user_id);
 `)
 	if err != nil {
 		return err
@@ -334,6 +349,12 @@ func (s *Store) DeleteSession(token string) error {
 	return err
 }
 
+// UpdateUserPassword 更新客户端账号登录密码散列。
+func (s *Store) UpdateUserPassword(userID int64, passwordHash string) error {
+	_, err := s.db.Exec(`UPDATE users SET password_hash=? WHERE id=?`, passwordHash, userID)
+	return err
+}
+
 // ---------------- Account ----------------
 
 // CreateAccount 插入新账号并回填 ID。
@@ -375,6 +396,23 @@ func (s *Store) SetAccountNaming(id int64, remark, displayName string) error {
 // SetAccountColor 更新账号的主题色序号（-1 为按名称哈希自动配色）。
 func (s *Store) SetAccountColor(id int64, color int) error {
 	_, err := s.db.Exec(`UPDATE accounts SET color=? WHERE id=?`, color, id)
+	return err
+}
+
+// UpdateAccountConfig 更新已有邮箱账号的凭证与服务器配置。
+// 若 a.PasswordEnc 非空则同时更新密码。
+func (s *Store) UpdateAccountConfig(a *Account) error {
+	if len(a.PasswordEnc) > 0 {
+		_, err := s.db.Exec(`UPDATE accounts SET username=?, imap_host=?, imap_port=?, imap_security=?,
+smtp_host=?, smtp_port=?, smtp_security=?, password_enc=? WHERE id=?`,
+			a.Username, a.IMAPHost, a.IMAPPort, a.IMAPSecurity,
+			a.SMTPHost, a.SMTPPort, a.SMTPSecurity, a.PasswordEnc, a.ID)
+		return err
+	}
+	_, err := s.db.Exec(`UPDATE accounts SET username=?, imap_host=?, imap_port=?, imap_security=?,
+smtp_host=?, smtp_port=?, smtp_security=? WHERE id=?`,
+		a.Username, a.IMAPHost, a.IMAPPort, a.IMAPSecurity,
+		a.SMTPHost, a.SMTPPort, a.SMTPSecurity, a.ID)
 	return err
 }
 
@@ -578,6 +616,38 @@ func (s *Store) ClearFolders(accountID int64) error {
 	return err
 }
 
+// RenameFolderCache 同步更新文件夹表与邮件缓存中的文件夹名。
+func (s *Store) RenameFolderCache(accountID int64, oldName, newName string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE folders SET name=? WHERE account_id=? AND name=?`, newName, accountID, oldName); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE messages SET mailbox=? WHERE account_id=? AND mailbox=?`, newName, accountID, oldName); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// DeleteFolderRow 删除文件夹记录及其缓存邮件。
+func (s *Store) DeleteFolderRow(accountID int64, name string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM messages WHERE account_id=? AND mailbox=?`, accountID, name); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM folders WHERE account_id=? AND name=?`, accountID, name); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // ---------------- Message ----------------
 
 // UpsertMessages 在一个事务中批量写入邮件（已存在则更新）。
@@ -691,14 +761,68 @@ func (s *Store) CachedUIDSet(accountID int64, mailbox string) (map[uint32]bool, 
 
 // ListMessages 返回文件夹内的邮件列表（按日期倒序）。
 func (s *Store) ListMessages(accountID int64, mailbox string, limit, offset int) ([]*Message, error) {
+	return s.ListMessagesFiltered(accountID, mailbox, "", limit, offset)
+}
+
+// ListMessagesFiltered 返回文件夹内的邮件列表，支持按 unread / attach / flagged 筛选。
+func (s *Store) ListMessagesFiltered(accountID int64, mailbox, filter string, limit, offset int) ([]*Message, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
+	}
+	extra := ""
+	switch filter {
+	case "unread":
+		extra = " AND seen=0"
+	case "attach":
+		extra = " AND has_attach=1"
+	case "flagged":
+		extra = " AND flagged=1"
 	}
 	rows, err := s.db.Query(`SELECT account_id, mailbox, uid, subject, from_name, from_addr, to_list, cc_list,
  date, size, seen, flagged, answered, draft, preview, COALESCE(LENGTH(body_html),0)+COALESCE(LENGTH(body_text),0),
  attachments, has_attach, in_reply_to, message_id, body_loaded, updated_at
-FROM messages WHERE account_id=? AND mailbox=? ORDER BY date DESC, uid DESC LIMIT ? OFFSET ?`,
+FROM messages WHERE account_id=? AND mailbox=?`+extra+` ORDER BY date DESC, uid DESC LIMIT ? OFFSET ?`,
 		accountID, mailbox, limit, offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanMessages(rows)
+}
+
+// ListUnifiedMessages 返回跨账号聚合邮件列表：kind 支持 inbox / unread / starred。
+func (s *Store) ListUnifiedMessages(userID int64, kind, filter string, limit, offset int) ([]*Message, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	conds := []string{"m.account_id IN (SELECT id FROM accounts WHERE user_id=?)"}
+	switch kind {
+	case "inbox":
+		conds = append(conds, "LOWER(m.mailbox)='inbox'")
+	case "unread":
+		conds = append(conds, "m.seen=0")
+		conds = append(conds, `NOT EXISTS (
+			SELECT 1 FROM folders f WHERE f.account_id=m.account_id AND f.name=m.mailbox
+			AND (LOWER(f.attrs) LIKE '%\junk%' OR LOWER(f.attrs) LIKE '%\trash%' OR LOWER(f.name) IN ('junk','spam','trash','deleted','deleted messages'))
+		)`)
+	case "starred":
+		conds = append(conds, "m.flagged=1")
+	default:
+		conds = append(conds, "LOWER(m.mailbox)='inbox'")
+	}
+	switch filter {
+	case "unread":
+		conds = append(conds, "m.seen=0")
+	case "attach":
+		conds = append(conds, "m.has_attach=1")
+	case "flagged":
+		conds = append(conds, "m.flagged=1")
+	}
+	q := `SELECT m.account_id, m.mailbox, m.uid, m.subject, m.from_name, m.from_addr, m.to_list, m.cc_list,
+ m.date, m.size, m.seen, m.flagged, m.answered, m.draft, m.preview, COALESCE(LENGTH(m.body_html),0)+COALESCE(LENGTH(m.body_text),0),
+ m.attachments, m.has_attach, m.in_reply_to, m.message_id, m.body_loaded, m.updated_at
+FROM messages m WHERE ` + strings.Join(conds, " AND ") + ` ORDER BY m.date DESC, m.uid DESC LIMIT ? OFFSET ?`
+	rows, err := s.db.Query(q, userID, limit, offset)
 	if err != nil {
 		return nil, err
 	}

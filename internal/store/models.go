@@ -152,10 +152,37 @@ type Message struct {
 	BodyHTML    string       `json:"bodyHtml,omitempty"`
 	Attachments []Attachment `json:"attachments"`
 	// Hits 为搜索命中的范围标记（subject/from/to/body/attachment），仅搜索接口填充。
-	Hits       []string  `json:"hits,omitempty"`
-	HasAttach  bool      `json:"hasAttach"`
-	InReplyTo  string    `json:"inReplyTo,omitempty"`
-	MessageID  string    `json:"messageId,omitempty"`
-	BodyLoaded bool      `json:"bodyLoaded"`
-	UpdatedAt  time.Time `json:"updatedAt"`
+	Hits       []string   `json:"hits,omitempty"`
+	HasAttach  bool       `json:"hasAttach"`
+	InReplyTo  string     `json:"inReplyTo,omitempty"`
+	MessageID  string     `json:"messageId,omitempty"`
+	BodyLoaded bool       `json:"bodyLoaded"`
+	UpdatedAt  time.Time  `json:"updatedAt"`
+	ICSInvite  *ICSInvite `json:"icsInvite,omitempty"`
+}
+
+// ICSInvite 表示从邮件 .ics 附件解析出的日历会议邀请摘要。
+type ICSInvite struct {
+	Summary     string `json:"summary"`
+	Start       string `json:"start"`
+	End         string `json:"end,omitempty"`
+	Location    string `json:"location,omitempty"`
+	Organizer   string `json:"organizer,omitempty"`
+	Description string `json:"description,omitempty"`
+	Method      string `json:"method,omitempty"`
+}
+
+// MailRule 是用户自定义的收信过滤规则。
+type MailRule struct {
+	ID           int64     `json:"id"`
+	UserID       int64     `json:"-"`
+	AccountID    int64     `json:"accountId"` // 0 表示适用于全部邮箱
+	Name         string    `json:"name"`
+	Enabled      bool      `json:"enabled"`
+	MatchField   string    `json:"matchField"` // from | subject | to
+	MatchOp      string    `json:"matchOp"`    // contains | equals
+	MatchValue   string    `json:"matchValue"`
+	Action       string    `json:"action"` // move | read | delete | junk | star
+	TargetFolder string    `json:"targetFolder,omitempty"`
+	CreatedAt    time.Time `json:"createdAt"`
 }
