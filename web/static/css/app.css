@@ -1997,6 +1997,7 @@ body.is-resizing-pane iframe { pointer-events: none; }
 }
 
 /* 列表快捷筛选栏 & 会话切换 */
+body.contacts-mode .list-filter-bar { display: none !important; }
 .list-filter-bar {
   display: flex;
   align-items: center;

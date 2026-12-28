@@ -4581,6 +4581,7 @@ async function openContacts() {
   state.mode = 'contacts';
   state.contactOpen = null;
   document.body.classList.add('contacts-mode');
+  $('#listFilterBar')?.classList.add('is-hidden');
   $('#listTitle').textContent = '通讯录';
   $('#listAcc').hidden = true;
   $('#listCount').textContent = '';
