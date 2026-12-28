@@ -13,6 +13,7 @@ const MaxMenuAccounts = 8
 
 // AccountMenuEntry 描述菜单邮箱区块中的一行（与具体 UI 框架解耦）。
 type AccountMenuEntry struct {
+	AccountID int64 // 非 0 时点击可直达对应账号
 	Text      string
 	Info      bool // 纯信息行（次要色、不可点击）
 	Clickable bool // 点击后打开邮件网页
@@ -33,7 +34,7 @@ func BuildAccountMenuEntries(accounts []AccountUnread) []AccountMenuEntry {
 			if s.Unread > 0 {
 				text = fmt.Sprintf("%s：%d 封未读", name, s.Unread)
 			}
-			items = append(items, AccountMenuEntry{Text: text, Clickable: true})
+			items = append(items, AccountMenuEntry{AccountID: s.AccountID, Text: text, Clickable: true})
 		}
 		return items
 	}
@@ -56,6 +57,7 @@ func BuildAccountMenuEntries(accounts []AccountUnread) []AccountMenuEntry {
 	for _, s := range unread[:limit] {
 		name := OrFallback(s.Remark, s.Email)
 		items = append(items, AccountMenuEntry{
+			AccountID: s.AccountID,
 			Text:      fmt.Sprintf("%s：%d 封未读", name, s.Unread),
 			Clickable: true,
 		})
@@ -104,6 +106,38 @@ func FormatNotification(m MailMessage) (title, body string) {
 		title += " → " + m.AccountEmail
 	}
 	title += "：" + OrFallback(m.From, m.FromAddr)
+	return title, body
+}
+
+// FormatBatchNotification 将短时间内收到的多封新邮件合并为一条通知文案。
+func FormatBatchNotification(msgs []MailMessage) (title, body string) {
+	if len(msgs) == 0 {
+		return "新邮件提醒", ""
+	}
+	if len(msgs) == 1 {
+		return FormatNotification(msgs[0])
+	}
+	seen := map[string]bool{}
+	var senders []string
+	for _, m := range msgs {
+		s := OrFallback(m.From, m.FromAddr)
+		if s != "" && !seen[s] {
+			seen[s] = true
+			senders = append(senders, s)
+			if len(senders) >= 3 {
+				break
+			}
+		}
+	}
+	title = fmt.Sprintf("收到 %d 封新邮件", len(msgs))
+	if len(senders) > 0 {
+		body = "来自 " + strings.Join(senders, "、")
+		if len(msgs) > len(senders) {
+			body += " 等"
+		}
+	} else {
+		body = "点击查看收件箱"
+	}
 	return title, body
 }
 

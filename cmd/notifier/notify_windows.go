@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"html"
 	"log"
+	"net/url"
 	"os"
 	"os/exec"
 	"syscall"
@@ -23,9 +24,22 @@ const (
 	appID          = "Varmail.Notifier"
 )
 
-// showToast 弹出一条 Toast 通知。title 为标题，body 为正文第二行。
-func showToast(title, body string) error {
-	xml := buildToastXML(title, body)
+// toastTarget 描述单封邮件通知的直达目标（AccountID=0 表示批量汇总通知）。
+type toastTarget struct {
+	AccountID int64
+	Mailbox   string
+	UID       uint32
+}
+
+// showToast 弹出一条 Toast 通知：优先使用纯 Go 原生 WinRT COM API，失败时回退 PowerShell。
+func showToast(title, body string, target toastTarget) error {
+	xml := buildToastXML(title, body, target)
+	if err := showToastNative(appID, xml); err == nil {
+		return nil
+	} else {
+		log.Printf("native winrt toast failed, fallback to powershell: %v", err)
+	}
+
 	script := toastPowerShell(appID, xml)
 	enc := base64.StdEncoding.EncodeToString(toUTF16LE(script))
 
@@ -46,17 +60,32 @@ func showToast(title, body string) error {
 	return nil
 }
 
-func buildToastXML(title, body string) string {
-	return fmt.Sprintf(`<toast launch="%[1]s://open" activationType="protocol">
+func buildToastXML(title, body string, target toastTarget) string {
+	openURL := protocolScheme + "://open"
+	actions := fmt.Sprintf(`<action content="打开邮件" arguments="%s" activationType="protocol" />`, html.EscapeString(openURL))
+	if target.AccountID > 0 && target.UID > 0 {
+		q := url.Values{}
+		q.Set("acc", fmt.Sprintf("%d", target.AccountID))
+		if target.Mailbox != "" {
+			q.Set("mb", target.Mailbox)
+		}
+		q.Set("uid", fmt.Sprintf("%d", target.UID))
+		qs := q.Encode()
+		openURL = protocolScheme + "://open?" + qs
+		readURL := protocolScheme + "://read?" + qs
+		actions = fmt.Sprintf(
+			`<action content="打开邮件" arguments="%s" activationType="protocol" />`+
+				`<action content="标为已读" arguments="%s" activationType="protocol" />`,
+			html.EscapeString(openURL), html.EscapeString(readURL))
+	}
+	return fmt.Sprintf(`<toast launch="%s" activationType="protocol">
   <visual><binding template="ToastGeneric">
-    <text>%[2]s</text>
-    <text>%[3]s</text>
+    <text>%s</text>
+    <text>%s</text>
   </binding></visual>
-  <actions>
-    <action content="打开邮件" arguments="%[1]s://open" activationType="protocol" />
-  </actions>
+  <actions>%s</actions>
   <audio src="ms-winsoundevent:Notification.Default" />
-</toast>`, protocolScheme, html.EscapeString(title), html.EscapeString(body))
+</toast>`, html.EscapeString(openURL), html.EscapeString(title), html.EscapeString(body), actions)
 }
 
 func toastPowerShell(appID, xml string) string {

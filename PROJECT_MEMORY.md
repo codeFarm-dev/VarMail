@@ -243,3 +243,9 @@
   3) `GET /api/notifier/client-version` 与 `GET /download/notifier` 自动识别客户端系统（`windows` / `linux` / `darwin`）与架构（`amd64` / `arm64`），并按 `ghfast.top` / `ghproxy.net` / `gh-proxy.com` / 直连顺序测速后 302 重定向到最快可用镜像下载对应平台客户端。
   4) 前端 `web/index.html` 与 `web/static/js/app.js`（`v=20261228b`）新增 `detectBrowserPlatform()` 精准透传 OS 与架构给服务端，并在版本提示条与下载入口展示平台信息与不支持提示。
   5) 客户端版本号 `version.Notifier` 同步升级至 `1.1.0.0`，并编译生成 `dist/varmail-notifier-windows-amd64.exe`。
+
+- 2026-12-28：桌面提醒客户端交互与原生 WinRT Toast 全面升级（保持 Server `1.1.0.0`、Notifier `1.1.0.0` 并替换 GitHub Release `v1.1.0.0`）：
+  1) **原生 WinRT COM Toast**（`cmd/notifier/toast_winrt_windows.go`）：纯 Go 调用 `combase.dll`（`XmlDocument` + `ToastNotificationManager`）弹出 Toast，消除 `powershell.exe` 冷启动延迟（保留 PowerShell 作为兜底）。
+  2) **通知直达邮件与弹窗直接标已读**：`varmailnotifier://open?acc=...&mb=...&uid=...` 经 `/auto-login?next=...` 与前端 `enterApp` 直达对应账号与邮件；Toast 新增「标为已读」按钮（`varmailnotifier://read?...`）直接调用 `POST /api/notifier/mark-read`。
+  3) **防轰炸合并与免打扰**：2.5 秒防抖合并短时间多封新邮件为汇总通知（`FormatBatchNotification`）；托盘菜单新增「免打扰（暂停提醒）」开关（`cfg.Muted` 持久化）。
+  4) **托盘菜单增强**：点击具体邮箱行直达对应账号网页；新增「立即检查新邮件」（`POST /api/notifier/sync`）；客户端自检 `GET /api/notifier/version` 在菜单顶部提示「发现新版本 vX.X.X.X（点击下载）」。

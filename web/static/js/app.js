@@ -406,15 +406,31 @@ function backFromWelcome() {
 }
 
 async function enterApp(accountID, restoreView, opts) {
-  const acc = state.accounts.find((a) => a.id === accountID);
+  // 支持来自桌面通知的直达参数：?open_acc=...&open_mb=...&open_uid=...
+  let deepAcc = 0, deepMb = '', deepUid = 0;
+  try {
+    const sp = new URLSearchParams(window.location.search);
+    deepAcc = parseInt(sp.get('open_acc') || '0', 10) || 0;
+    deepMb = sp.get('open_mb') || '';
+    deepUid = parseInt(sp.get('open_uid') || '0', 10) || 0;
+    if (deepAcc || deepMb || deepUid) {
+      window.history.replaceState({}, '', '/');
+    }
+  } catch (_) {}
+
+  const targetAccID = (deepAcc && state.accounts.some((a) => a.id === deepAcc)) ? deepAcc : accountID;
+  const acc = state.accounts.find((a) => a.id === targetAccID);
   if (!acc) return;
   state.current = acc;
   connectWebEvents();
   $('#welcome').classList.add('is-hidden');
   $('#app').classList.remove('is-hidden');
   await loadAllFolders();
-  // 尝试恢复上次查看的文件夹，验证文件夹是否存在
+  // 尝试恢复上次查看的文件夹（或直达通知指定文件夹），验证文件夹是否存在
   let view = restoreView;
+  if (deepAcc) {
+    view = { type: 'folder', mailbox: deepMb || 'INBOX' };
+  }
   if (!view || view.type !== 'folder' ||
       (view.mailbox !== 'INBOX' && !state.folders.some(f => f.name === view.mailbox))) {
     view = { type: 'folder', mailbox: 'INBOX' };
@@ -422,6 +438,10 @@ async function enterApp(accountID, restoreView, opts) {
   // switchView 会清空 varmail_last_open，先读取再恢复
   const savedOpen = loadLastOpen();
   await switchView(view);
+  if (deepAcc && deepUid > 0) {
+    await openMessage(view.mailbox, deepUid, acc.id);
+    return;
+  }
   // 恢复上次打开的邮件（仅当邮箱文件夹匹配时）
   if (savedOpen && view.type === 'folder' && savedOpen.mailbox === view.mailbox) {
     await openMessage(savedOpen.mailbox, savedOpen.uid);

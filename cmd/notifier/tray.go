@@ -5,8 +5,12 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"runtime"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/lxn/walk"
@@ -39,6 +43,13 @@ type trayApp struct {
 	statusText string                       // 菜单状态行文字
 	statusDot  walk.Color                   // 状态行圆点颜色
 	accounts   []notifiercore.AccountUnread // 最近一次拉取的邮箱未读摘要
+
+	latestVer   string // GitHub 检测到的最新客户端版本号
+	downloadURL string // 对应平台镜像下载站内路径
+
+	batchMu    sync.Mutex
+	batchMsgs  []notifiercore.MailMessage
+	batchTimer *time.Timer
 
 	streamCancel context.CancelFunc
 }
@@ -78,6 +89,7 @@ func runTray(cfg *notifiercore.Config) error {
 	app.ni.SetVisible(true)
 	app.restartStream()
 	app.startUnreadPoll()
+	app.checkClientUpdate()
 
 	// 首次运行（无有效配置）：直接弹出配置窗口。
 	if !cfg.Ready() {
@@ -111,23 +123,33 @@ func (a *trayApp) buildTray(icon *walk.Icon) error {
 }
 
 // buildMenuItems 依据当前状态组织菜单内容：
-// 状态/版本信息行 → 邮箱未读分类 → 打开网页/设置/随系统启动 → 退出。
+// 状态/版本信息行（含更新提示） → 邮箱未读分类 → 操作项 → 退出。
 func (a *trayApp) buildMenuItems() []popMenuItem {
 	items := []popMenuItem{
 		{text: a.statusText, info: true, dot: a.statusDot},
 		{text: "版本 " + version.Notifier, info: true},
-		{sep: true},
 	}
+	if a.latestVer != "" && compareVer(a.latestVer, version.Notifier) > 0 {
+		items = append(items, popMenuItem{
+			text: "发现新版本 v" + a.latestVer + "（点击下载）",
+			dot:  statusAmber,
+			fn:   a.downloadUpdate,
+		})
+	}
+	items = append(items, popMenuItem{sep: true})
 	for _, e := range notifiercore.BuildAccountMenuEntries(a.accounts) {
 		it := popMenuItem{text: e.Text, info: e.Info}
 		if e.Clickable {
-			it.fn = a.openWeb
+			accID := e.AccountID
+			it.fn = func() { a.openWebAccount(accID) }
 		}
 		items = append(items, it)
 	}
 	return append(items,
 		popMenuItem{sep: true},
 		popMenuItem{text: "打开邮件网页", fn: a.openWeb},
+		popMenuItem{text: "立即检查新邮件", fn: a.syncNow},
+		popMenuItem{text: "免打扰（暂停提醒）", checked: a.cfg.Muted, fn: a.toggleMuted},
 		popMenuItem{text: "服务器设置…", fn: a.openConfig},
 		popMenuItem{text: "随系统启动", checked: a.cfg.Autostart, fn: a.toggleAutostart},
 		popMenuItem{sep: true},
@@ -220,9 +242,8 @@ func (a *trayApp) restartStream() {
 		},
 		func(m notifiercore.MailMessage) {
 			log.Printf("received mail event account=%q from=%q subject=%q", m.AccountEmail, notifiercore.OrFallback(m.From, m.FromAddr), m.Subject)
-			title, body := notifiercore.FormatNotification(m)
-			if err := showToast(title, body); err != nil {
-				log.Printf("show toast failed: %v", err)
+			if !a.cfg.Muted {
+				a.enqueueNotification(m)
 			}
 			// 收到新邮件后静默刷新菜单项未读数
 			a.refreshUnreadLabel()
@@ -230,14 +251,137 @@ func (a *trayApp) restartStream() {
 	)
 }
 
+// enqueueNotification 把短时间内到达的多封邮件在 2.5 秒窗口内合并为一条通知，防止通知轰炸。
+func (a *trayApp) enqueueNotification(m notifiercore.MailMessage) {
+	a.batchMu.Lock()
+	defer a.batchMu.Unlock()
+	a.batchMsgs = append(a.batchMsgs, m)
+	if a.batchTimer != nil {
+		a.batchTimer.Stop()
+	}
+	a.batchTimer = time.AfterFunc(2500*time.Millisecond, a.flushNotifications)
+}
+
+func (a *trayApp) flushNotifications() {
+	a.batchMu.Lock()
+	msgs := a.batchMsgs
+	a.batchMsgs = nil
+	a.batchTimer = nil
+	a.batchMu.Unlock()
+	if len(msgs) == 0 || a.cfg.Muted {
+		return
+	}
+	var target toastTarget
+	if len(msgs) == 1 {
+		target = toastTarget{
+			AccountID: msgs[0].AccountID,
+			Mailbox:   msgs[0].Folder,
+			UID:       msgs[0].UID,
+		}
+	}
+	title, body := notifiercore.FormatBatchNotification(msgs)
+	if err := showToast(title, body, target); err != nil {
+		log.Printf("show toast failed: %v", err)
+	}
+}
+
 func (a *trayApp) openWeb() {
+	a.openWebAccount(0)
+}
+
+func (a *trayApp) openWebAccount(accID int64) {
 	if !a.cfg.Ready() {
 		a.openConfig()
 		return
 	}
-	if err := notifiercore.OpenInBrowser(a.cfg); err != nil {
+	next := ""
+	if accID > 0 {
+		next = fmt.Sprintf("/?open_acc=%d", accID)
+	}
+	if err := notifiercore.OpenInBrowserNext(a.cfg, next); err != nil {
 		walk.MsgBox(a.mw, "打开失败", err.Error(), walk.MsgBoxIconWarning)
 	}
+}
+
+func (a *trayApp) toggleMuted() {
+	a.cfg.Muted = !a.cfg.Muted
+	_ = a.cfg.Save()
+	a.syncMenu()
+}
+
+func (a *trayApp) syncNow() {
+	if !a.cfg.Ready() {
+		a.openConfig()
+		return
+	}
+	go func() {
+		summary, err := notifiercore.TriggerSync(a.cfg)
+		a.mw.Synchronize(func() {
+			if err != nil {
+				log.Printf("manual sync failed: %v", err)
+				return
+			}
+			a.accounts = summary
+			a.updateUnreadIcon()
+			a.syncMenu()
+		})
+	}()
+}
+
+func (a *trayApp) checkClientUpdate() {
+	if !a.cfg.Ready() {
+		return
+	}
+	go func() {
+		latest, dlURL, err := notifiercore.CheckClientUpdate(a.cfg)
+		if err != nil || latest == "" {
+			return
+		}
+		a.mw.Synchronize(func() {
+			a.latestVer = latest
+			a.downloadURL = dlURL
+			a.syncMenu()
+		})
+	}()
+}
+
+func (a *trayApp) downloadUpdate() {
+	if !a.cfg.Ready() {
+		a.openConfig()
+		return
+	}
+	next := a.downloadURL
+	if next == "" {
+		next = fmt.Sprintf("/download/notifier?os=%s&arch=%s", runtime.GOOS, runtime.GOARCH)
+	}
+	if err := notifiercore.OpenInBrowserNext(a.cfg, next); err != nil {
+		walk.MsgBox(a.mw, "打开下载失败", err.Error(), walk.MsgBoxIconWarning)
+	}
+}
+
+func compareVer(a, b string) int {
+	pa := strings.Split(strings.TrimPrefix(strings.TrimSpace(a), "v"), ".")
+	pb := strings.Split(strings.TrimPrefix(strings.TrimSpace(b), "v"), ".")
+	n := len(pa)
+	if len(pb) > n {
+		n = len(pb)
+	}
+	for i := 0; i < n; i++ {
+		var va, vb int
+		if i < len(pa) {
+			va, _ = strconv.Atoi(pa[i])
+		}
+		if i < len(pb) {
+			vb, _ = strconv.Atoi(pb[i])
+		}
+		if va > vb {
+			return 1
+		}
+		if va < vb {
+			return -1
+		}
+	}
+	return 0
 }
 
 // refreshUnreadLabel 调服务端拉取各邮箱未读数，更新自绘菜单的邮箱分类

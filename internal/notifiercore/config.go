@@ -28,6 +28,7 @@ type Config struct {
 	Username  string `json:"username"`              // Web 端登录用户名
 	PassEnc   string `json:"passEnc"`               // 加密后的密码（Base64，nonce 前置）
 	Autostart bool   `json:"autostart"`             // 随系统启动
+	Muted     bool   `json:"muted,omitempty"`       // 免打扰：仅变色图标不弹桌面通知
 	LastEvent int64  `json:"lastEventId,omitempty"` // 已收到的最大提醒事件 ID（离线补推水位）
 }
 

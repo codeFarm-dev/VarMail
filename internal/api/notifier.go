@@ -472,5 +472,73 @@ func (s *Server) AutoLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.setSessionCookie(w, sid)
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	dest := "/"
+	if next := strings.TrimSpace(r.URL.Query().Get("next")); strings.HasPrefix(next, "/") && !strings.HasPrefix(next, "//") {
+		dest = next
+	}
+	http.Redirect(w, r, dest, http.StatusSeeOther)
+}
+
+// notifierVersion 为提醒客户端提供 Basic 认证的版本检测接口。
+func (s *Server) notifierVersion(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authBasic(w, r); !ok {
+		return
+	}
+	s.clientVersion(w, r)
+}
+
+// notifierMarkRead 允许提醒客户端通过 Toast 操作按钮直接将指定邮件标为已读。
+func (s *Server) notifierMarkRead(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.authBasic(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		AccountID int64  `json:"accountId"`
+		Mailbox   string `json:"mailbox"`
+		UID       uint32 `json:"uid"`
+	}
+	if err := decodeJSON(r, &req); err != nil || req.AccountID <= 0 || req.UID == 0 {
+		writeError(w, http.StatusBadRequest, errors.New("参数无效"))
+		return
+	}
+	if strings.TrimSpace(req.Mailbox) == "" {
+		req.Mailbox = "INBOX"
+	}
+	a, err := s.st.GetAccount(req.AccountID)
+	if err != nil || a.UserID != u.ID {
+		writeError(w, http.StatusNotFound, errors.New("账号不存在"))
+		return
+	}
+	if err := s.mgr.SetMessageFlags(a, req.Mailbox, []uint32{req.UID}, "read"); err != nil {
+		writeError(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// notifierSync 触发该用户全部账号的即时增量同步并返回最新未读摘要。
+func (s *Server) notifierSync(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.authBasic(w, r)
+	if !ok {
+		return
+	}
+	accounts, err := s.st.ListAccounts(u.ID)
+	if err == nil {
+		for _, a := range accounts {
+			acc := a
+			go func() {
+				_, _, _ = s.mgr.TrySyncAccount(acc)
+			}()
+		}
+	}
+	summary, err := s.st.UnreadSummaryByUser(u.ID, mailbox.IsJunkFolder)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if summary == nil {
+		summary = []store.AccountUnreadSummary{}
+	}
+	writeJSON(w, http.StatusOK, summary)
 }

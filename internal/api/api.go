@@ -83,6 +83,9 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/notifier/stream", s.notifierStream)
 	mux.HandleFunc("POST /api/notifier/auto-login", s.issueAutoLoginToken)
 	mux.HandleFunc("GET /api/notifier/accounts", s.notifierAccounts)
+	mux.HandleFunc("POST /api/notifier/mark-read", s.notifierMarkRead)
+	mux.HandleFunc("POST /api/notifier/sync", s.notifierSync)
+	mux.HandleFunc("GET /api/notifier/version", s.notifierVersion)
 	mux.HandleFunc("GET /api/notifier/client-version", s.requireAuth(s.clientVersion))
 
 	// 需登录

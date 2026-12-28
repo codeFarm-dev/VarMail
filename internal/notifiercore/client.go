@@ -251,11 +251,107 @@ func OpenURL(target string) error {
 
 // OpenInBrowser 用账号密码换取一次性令牌，再调默认浏览器打开自动登录链接。
 func OpenInBrowser(c *Config) error {
+	return OpenInBrowserNext(c, "")
+}
+
+// OpenInBrowserNext 换取一次性令牌后，跳转到指定的站内路径（如 /?open_acc=1&open_mb=INBOX&open_uid=55）。
+func OpenInBrowserNext(c *Config, next string) error {
 	target, err := FetchAutoLoginURL(c)
 	if err != nil {
 		return err
 	}
+	if strings.HasPrefix(next, "/") && !strings.HasPrefix(next, "//") {
+		target += "&next=" + url.QueryEscape(next)
+	}
 	return OpenURL(target)
+}
+
+// MarkMessageRead 通知服务端将指定邮件标为已读（供 Toast 按钮直接操作）。
+func MarkMessageRead(c *Config, accountID int64, mailbox string, uid uint32) error {
+	pass, err := c.Password()
+	if err != nil {
+		return err
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"accountId": accountID,
+		"mailbox":   mailbox,
+		"uid":       uid,
+	})
+	endpoint := strings.TrimRight(c.Server, "/") + "/api/notifier/mark-read"
+	req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(string(payload)))
+	if err != nil {
+		return err
+	}
+	req.SetBasicAuth(c.Username, pass)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := defaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("标记已读失败（%d）：%s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	return nil
+}
+
+// TriggerSync 触发服务端立即同步当前用户的所有邮箱，并返回最新未读摘要。
+func TriggerSync(c *Config) ([]AccountUnread, error) {
+	pass, err := c.Password()
+	if err != nil {
+		return nil, err
+	}
+	endpoint := strings.TrimRight(c.Server, "/") + "/api/notifier/sync"
+	req, err := http.NewRequest(http.MethodPost, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.SetBasicAuth(c.Username, pass)
+	resp, err := defaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("同步失败（%d）", resp.StatusCode)
+	}
+	var out []AccountUnread
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// CheckClientUpdate 向服务端查询 GitHub 最新客户端版本号及当前平台下载地址。
+func CheckClientUpdate(c *Config) (latest, downloadURL string, err error) {
+	pass, err := c.Password()
+	if err != nil {
+		return "", "", err
+	}
+	endpoint := fmt.Sprintf("%s/api/notifier/version?os=%s&arch=%s",
+		strings.TrimRight(c.Server, "/"), url.QueryEscape(runtime.GOOS), url.QueryEscape(runtime.GOARCH))
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", "", err
+	}
+	req.SetBasicAuth(c.Username, pass)
+	resp, err := defaultClient.Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("version check %d", resp.StatusCode)
+	}
+	var res struct {
+		Latest      string `json:"latest"`
+		DownloadURL string `json:"download_url"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&res); err != nil {
+		return "", "", err
+	}
+	return res.Latest, res.DownloadURL, nil
 }
 
 // TestServer 用当前配置请求一次性令牌接口，验证服务器可达且账号密码正确。
