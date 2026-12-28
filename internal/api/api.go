@@ -37,9 +37,11 @@ type Server struct {
 	dataDir   string
 	restartCh chan struct{}
 
-	// notifierVer 记录最近连接的提醒客户端上报的版本号（空串表示未检测到），
-	// 用于页面提示客户端有更新。
-	notifierVer atomic.Value // string
+	// notifierVers 按 userID 记录当前在线的提醒客户端连接及其上报的版本号，
+	// 仅在该用户有客户端在线且版本低于最新版时才在网页端提示升级。
+	notifierMu   sync.Mutex
+	notifierVers map[int64]map[int64]string // userID -> connID -> version
+	notifierSeq  atomic.Int64
 
 	broker      *sseBroker
 	webBroker   *sseBroker
@@ -55,13 +57,14 @@ type Server struct {
 func NewServer(st *store.Store, mgr *mailbox.Manager, c *cryptox.Cipher, dataDir string) *Server {
 	return &Server{
 		st: st, mgr: mgr, cipher: c, dataDir: dataDir,
-		http:        &http.Client{Timeout: 15 * time.Second},
-		restartCh:   make(chan struct{}, 1),
-		broker:      newSSEBroker(),
-		webBroker:   newSSEBroker(),
-		loginTokens: newTokenStore(),
-		pushFan:     newPushFan(st, c),
-		oauthTokens: make(map[string]*oauth2.Token),
+		http:         &http.Client{Timeout: 15 * time.Second},
+		restartCh:    make(chan struct{}, 1),
+		notifierVers: make(map[int64]map[int64]string),
+		broker:       newSSEBroker(),
+		webBroker:    newSSEBroker(),
+		loginTokens:  newTokenStore(),
+		pushFan:      newPushFan(st, c),
+		oauthTokens:  make(map[string]*oauth2.Token),
 	}
 }
 

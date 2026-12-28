@@ -60,3 +60,20 @@ func TestSelectAssetURL(t *testing.T) {
 		t.Fatalf("expected empty url for missing linux_amd64, got %s", u)
 	}
 }
+
+func TestActiveNotifierVersionPerUser(t *testing.T) {
+	s := &Server{}
+	unreg1 := s.registerNotifierVersion(1, "1.0.1.0")
+	if got := s.activeNotifierVersion(1); got != "1.0.1.0" {
+		t.Fatalf("user 1 expected 1.0.1.0, got %q", got)
+	}
+	// 其他用户未连接客户端时必须返回空串
+	if got := s.activeNotifierVersion(2); got != "" {
+		t.Fatalf("user 2 expected empty version, got %q", got)
+	}
+	// 客户端断开连接后应自动清空
+	unreg1()
+	if got := s.activeNotifierVersion(1); got != "" {
+		t.Fatalf("user 1 expected empty after disconnect, got %q", got)
+	}
+}

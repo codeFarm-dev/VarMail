@@ -290,9 +290,10 @@ func (s *Server) notifierStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 记录客户端版本，供页面提示更新。
+	// 记录当前用户的在线客户端版本，断开时自动清理，避免未运行客户端或跨用户误报。
 	if v := parseClientVersion(r); v != "" {
-		s.noteNotifierVersion(v)
+		unreg := s.registerNotifierVersion(u.ID, v)
+		defer unreg()
 	}
 
 	flusher, ok := w.(http.Flusher)
@@ -387,18 +388,48 @@ func parseClientVersion(r *http.Request) string {
 	return v
 }
 
-// noteNotifierVersion 记录最近一次连接的客户端版本号（覆盖式）。
-// 用户升级新客户端后，新连接会上报新版本，client 随之更新，提示条消失。
-func (s *Server) noteNotifierVersion(v string) {
-	s.notifierVer.Store(v)
+// registerNotifierVersion 记录当前用户一条在线客户端连接的版本，返回注销函数。
+func (s *Server) registerNotifierVersion(userID int64, v string) func() {
+	connID := s.notifierSeq.Add(1)
+	s.notifierMu.Lock()
+	if s.notifierVers == nil {
+		s.notifierVers = make(map[int64]map[int64]string)
+	}
+	if s.notifierVers[userID] == nil {
+		s.notifierVers[userID] = make(map[int64]string)
+	}
+	s.notifierVers[userID][connID] = v
+	s.notifierMu.Unlock()
+	return func() {
+		s.notifierMu.Lock()
+		if m := s.notifierVers[userID]; m != nil {
+			delete(m, connID)
+			if len(m) == 0 {
+				delete(s.notifierVers, userID)
+			}
+		}
+		s.notifierMu.Unlock()
+	}
 }
 
-// clientVersion 返回服务端版本、GitHub 最新客户端版本与检测到的本机客户端版本
-// （client 为空串表示未检测到客户端连接过）。
+// activeNotifierVersion 返回指定用户当前在线客户端的版本号（未连接返回空串）。
+func (s *Server) activeNotifierVersion(userID int64) string {
+	s.notifierMu.Lock()
+	defer s.notifierMu.Unlock()
+	for _, v := range s.notifierVers[userID] {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// clientVersion 返回服务端版本、GitHub 最新客户端版本与当前用户在线的本机客户端版本
+// （client 为空串表示当前用户未运行桌面客户端）。
 func (s *Server) clientVersion(w http.ResponseWriter, r *http.Request) {
 	client := ""
-	if v, ok := s.notifierVer.Load().(string); ok {
-		client = v
+	if u := userFrom(r); u != nil {
+		client = s.activeNotifierVersion(u.ID)
 	}
 	m := getLatestClientManifest()
 	latest := strings.TrimSpace(m.Version)
