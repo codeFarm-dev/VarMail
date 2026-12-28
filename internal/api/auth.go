@@ -174,6 +174,12 @@ func validUsername(name string) bool {
 }
 
 func (s *Server) register(w http.ResponseWriter, r *http.Request) {
+	if hasUsers, _ := s.st.HasAnyUser(); hasUsers {
+		if v, _ := s.st.GetMeta("registration_disabled"); v == "1" {
+			writeError(w, http.StatusForbidden, errors.New("管理员已关闭新用户注册"))
+			return
+		}
+	}
 	var req authReq
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, errors.New("请求数据无效"))
@@ -255,12 +261,52 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, userFrom(r))
 }
 
-// authStatus 返回认证页初始化状态（数据库中是否已存在本地账号）。
+// authStatus 返回认证页初始化状态（数据库中是否已存在本地账号及是否关闭注册）。
 func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
 	hasUsers, err := s.st.HasAnyUser()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"hasUsers": hasUsers})
+	regDisabled := false
+	if hasUsers {
+		if v, err := s.st.GetMeta("registration_disabled"); err == nil && v == "1" {
+			regDisabled = true
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{
+		"hasUsers":             hasUsers,
+		"registrationDisabled": regDisabled,
+	})
+}
+
+// changePassword 修改当前登录 Varmail 账号的密码。
+func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		OldPassword string `json:"oldPassword"`
+		NewPassword string `json:"newPassword"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, errors.New("请求数据无效"))
+		return
+	}
+	if len(req.NewPassword) < 6 {
+		writeError(w, http.StatusBadRequest, errors.New("新密码至少需要 6 位"))
+		return
+	}
+	u := userFrom(r)
+	if !verifyPassword(req.OldPassword, u.PasswordHash) {
+		writeError(w, http.StatusBadRequest, errors.New("当前密码不正确"))
+		return
+	}
+	hash, err := hashPassword(req.NewPassword)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if err := s.st.UpdateUserPassword(u.ID, hash); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

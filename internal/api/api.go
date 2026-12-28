@@ -93,9 +93,12 @@ func (s *Server) Routes() http.Handler {
 
 	// 需登录
 	mux.HandleFunc("GET /api/auth/me", s.requireAuth(s.me))
+	mux.HandleFunc("POST /api/auth/password", s.requireAuth(s.changePassword))
 	mux.HandleFunc("GET /api/events", s.requireAuth(s.webEventStream))
+	mux.HandleFunc("GET /api/unified/{kind}", s.requireAuth(s.listUnifiedMessages))
 	mux.HandleFunc("GET /api/accounts", s.requireAuth(s.listAccounts))
 	mux.HandleFunc("POST /api/accounts", s.requireAuth(s.addAccount))
+	mux.HandleFunc("PUT /api/accounts/{id}/config", s.requireAuth(s.updateAccountConfig))
 	mux.HandleFunc("GET /api/oauth/start", s.requireAuth(s.oauthStart))
 	mux.HandleFunc("GET /api/oauth/status", s.requireAuth(s.oauthStatus))
 	mux.HandleFunc("DELETE /api/accounts/{id}", s.requireAuth(s.deleteAccount))
@@ -105,9 +108,15 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/accounts/{id}/history-sync", s.requireAuth(s.historySync))
 	mux.HandleFunc("GET /api/accounts/{id}/sync-progress", s.requireAuth(s.syncProgress))
 	mux.HandleFunc("GET /api/accounts/{id}/folders", s.requireAuth(s.listFolders))
+	mux.HandleFunc("POST /api/accounts/{id}/folders", s.requireAuth(s.createFolder))
+	mux.HandleFunc("PUT /api/accounts/{id}/folders", s.requireAuth(s.renameFolder))
+	mux.HandleFunc("DELETE /api/accounts/{id}/folders", s.requireAuth(s.deleteFolder))
+	mux.HandleFunc("POST /api/accounts/{id}/folders/empty", s.requireAuth(s.emptyFolder))
 	mux.HandleFunc("GET /api/accounts/{id}/messages", s.requireAuth(s.listMessages))
 	mux.HandleFunc("GET /api/accounts/{id}/message", s.requireAuth(s.getMessage))
+	mux.HandleFunc("GET /api/accounts/{id}/raw", s.requireAuth(s.getRawMessage))
 	mux.HandleFunc("GET /api/accounts/{id}/attachment", s.requireAuth(s.getAttachment))
+	mux.HandleFunc("GET /api/accounts/{id}/attachments.zip", s.requireAuth(s.downloadAttachmentsZip))
 	mux.HandleFunc("POST /api/accounts/{id}/flags", s.requireAuth(s.setFlags))
 	mux.HandleFunc("POST /api/accounts/{id}/read-all", s.requireAuth(s.markAllRead))
 	mux.HandleFunc("POST /api/accounts/{id}/signature", s.requireAuth(s.setSignature))
@@ -126,10 +135,18 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("PUT /api/push/config", s.requireAuth(s.savePushConfig))
 	mux.HandleFunc("POST /api/push/test", s.requireAuth(s.testPush))
 
-	// 系统：数据目录、重启
+	// 系统：数据目录、重启、系统设置
 	mux.HandleFunc("GET /api/system/data-dir", s.requireAuth(s.getDataDir))
 	mux.HandleFunc("POST /api/system/data-dir", s.requireAuth(s.setDataDir))
 	mux.HandleFunc("POST /api/system/restart", s.requireAuth(s.restart))
+	mux.HandleFunc("GET /api/system/settings", s.requireAuth(s.getSystemSettings))
+	mux.HandleFunc("PUT /api/system/settings", s.requireAuth(s.saveSystemSettings))
+
+	// 收信规则
+	mux.HandleFunc("GET /api/rules", s.requireAuth(s.listRules))
+	mux.HandleFunc("POST /api/rules", s.requireAuth(s.createRule))
+	mux.HandleFunc("PUT /api/rules/{id}", s.requireAuth(s.updateRule))
+	mux.HandleFunc("DELETE /api/rules/{id}", s.requireAuth(s.deleteRule))
 
 	// 联系人
 	mux.HandleFunc("GET /api/contacts", s.requireAuth(s.listContacts))
@@ -527,8 +544,8 @@ func (s *Server) setSignature(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Signature = strings.TrimSpace(req.Signature)
-	if len(req.Signature) > 2000 {
-		writeError(w, http.StatusBadRequest, errors.New("签名过长，请控制在 2000 字符以内"))
+	if len(req.Signature) > 16000 {
+		writeError(w, http.StatusBadRequest, errors.New("签名过长，请控制在 16000 字符以内"))
 		return
 	}
 	if err := s.st.SetSignature(a.ID, req.Signature); err != nil {
@@ -768,8 +785,9 @@ func (s *Server) listMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	filter := strings.TrimSpace(r.URL.Query().Get("filter"))
 
-	msgs, err := s.st.ListMessages(a.ID, mailboxName, limit, offset)
+	msgs, err := s.st.ListMessagesFiltered(a.ID, mailboxName, filter, limit, offset)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -800,6 +818,19 @@ func (s *Server) getMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	if m.BodyHTML != "" {
 		m.BodyHTML = `<base target="_blank">` + m.BodyHTML
+	}
+	// 若邮件附带 .ics 日历邀请，尝试解析首个 VEVENT 摘要供前端展示会议卡片。
+	for _, att := range m.Attachments {
+		ct := strings.ToLower(att.ContentType)
+		fn := strings.ToLower(att.Filename)
+		if strings.Contains(ct, "calendar") || strings.HasSuffix(fn, ".ics") {
+			if _, _, data, ferr := s.mgr.FetchAttachment(a, mailboxName, uint32(uid), att.Part); ferr == nil {
+				if inv := mailbox.ParseICS(data); inv != nil {
+					m.ICSInvite = inv
+					break
+				}
+			}
+		}
 	}
 	s.applyContactNames(userFrom(r).ID, m)
 	writeJSON(w, http.StatusOK, m)
@@ -852,8 +883,12 @@ func (s *Server) getAttachment(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", contentType)
+	disp := "attachment"
+	if r.URL.Query().Get("inline") == "1" {
+		disp = "inline"
+	}
 	w.Header().Set("Content-Disposition",
-		fmt.Sprintf(`attachment; filename*=UTF-8''%s`, url.PathEscape(filename)))
+		fmt.Sprintf(`%s; filename*=UTF-8''%s`, disp, url.PathEscape(filename)))
 	w.Header().Set("Cache-Control", "private, no-cache")
 	_, _ = w.Write(data)
 }
@@ -1011,14 +1046,16 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 // ---------------- send ----------------
 
 type composeReq struct {
-	To         []string `json:"to"`
-	Cc         []string `json:"cc"`
-	Bcc        []string `json:"bcc"`
-	Subject    string   `json:"subject"`
-	Text       string   `json:"text"`
-	HTML       string   `json:"html"`
-	InReplyTo  string   `json:"inReplyTo"`
-	References []string `json:"references"`
+	To             []string `json:"to"`
+	Cc             []string `json:"cc"`
+	Bcc            []string `json:"bcc"`
+	Subject        string   `json:"subject"`
+	Text           string   `json:"text"`
+	HTML           string   `json:"html"`
+	InReplyTo      string   `json:"inReplyTo"`
+	References     []string `json:"references"`
+	ReplaceMailbox string   `json:"replaceMailbox,omitempty"`
+	ReplaceUID     uint32   `json:"replaceUid,omitempty"`
 }
 
 func (s *Server) send(w http.ResponseWriter, r *http.Request) {
@@ -1043,6 +1080,11 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request) {
 	if err := s.mgr.Send(a, params); err != nil {
 		writeError(w, http.StatusBadGateway, err)
 		return
+	}
+	if meta.ReplaceMailbox != "" && meta.ReplaceUID > 0 {
+		go func() {
+			_ = s.mgr.DeleteMessages(a, meta.ReplaceMailbox, []uint32{meta.ReplaceUID})
+		}()
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -1069,6 +1111,11 @@ func (s *Server) saveDraft(w http.ResponseWriter, r *http.Request) {
 	if err := s.mgr.SaveDraft(a, params); err != nil {
 		writeError(w, http.StatusBadGateway, err)
 		return
+	}
+	if meta.ReplaceMailbox != "" && meta.ReplaceUID > 0 {
+		go func() {
+			_ = s.mgr.DeleteMessages(a, meta.ReplaceMailbox, []uint32{meta.ReplaceUID})
+		}()
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
