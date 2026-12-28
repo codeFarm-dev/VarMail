@@ -9,6 +9,43 @@ import (
 // DisplayName 返回文件夹的 UTF-8 显示名（解码 IMAP 修改版 UTF-7）。
 func DisplayName(raw string) string { return decodeUTF7(raw) }
 
+// EncodeUTF7 将 UTF-8 文件夹名编码为 IMAP 修改版 UTF-7（RFC 3501）。
+func EncodeUTF7(s string) string {
+	var b strings.Builder
+	var nonASCII []rune
+	flush := func() {
+		if len(nonASCII) == 0 {
+			return
+		}
+		u16 := utf16.Encode(nonASCII)
+		raw := make([]byte, len(u16)*2)
+		for i, v := range u16 {
+			raw[2*i] = byte(v >> 8)
+			raw[2*i+1] = byte(v)
+		}
+		enc := base64.RawStdEncoding.EncodeToString(raw)
+		enc = strings.ReplaceAll(enc, "/", ",")
+		b.WriteByte('&')
+		b.WriteString(enc)
+		b.WriteByte('-')
+		nonASCII = nonASCII[:0]
+	}
+	for _, r := range s {
+		if r >= 0x20 && r <= 0x7e {
+			flush()
+			if r == '&' {
+				b.WriteString("&-")
+			} else {
+				b.WriteRune(r)
+			}
+		} else {
+			nonASCII = append(nonASCII, r)
+		}
+	}
+	flush()
+	return b.String()
+}
+
 // decodeUTF7 解码 IMAP 修改版 UTF-7 文件夹名（RFC 3501）。
 // 非 ASCII 文件夹（如中文"已发送"）在 IMAP 协议中以 &...- 形式传输。
 func decodeUTF7(s string) string {

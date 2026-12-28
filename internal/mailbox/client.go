@@ -957,13 +957,18 @@ func (m *Manager) syncFolder(c *imapclient.Client, a *store.Account, rawName str
 		}
 		res.Fetched += len(msgs)
 
-		// 常规增量同步：对收件箱的未读新邮件触发提醒事件。
+		// 常规增量同步：对收件箱的未读新邮件触发提醒事件，并异步应用收信规则。
 		if incremental && strings.EqualFold(rawName, "INBOX") {
 			for _, msg := range msgs {
 				if msg.Seen {
 					continue
 				}
 				m.emitNewMail(a, rawName, msg)
+			}
+			if len(msgs) > 0 {
+				cp := make([]*store.Message, len(msgs))
+				copy(cp, msgs)
+				go m.ApplyRulesForNewMessages(a, rawName, cp)
 			}
 		}
 	}
