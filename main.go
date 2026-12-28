@@ -24,9 +24,6 @@ import (
 //go:embed web
 var webFS embed.FS
 
-//go:embed assets/varmail-notifier.exe
-var notifierEXE []byte
-
 // noCache 给响应加禁止缓存头，确保反向代理与浏览器每次都拿到最新静态资源。
 func noCache(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -63,7 +60,7 @@ func main() {
 	mgr := mailbox.NewManager(st, cipher)
 	defer mgr.CloseAll()
 
-	apiServer := api.NewServer(st, mgr, cipher, dataDir, notifierEXE)
+	apiServer := api.NewServer(st, mgr, cipher, dataDir)
 	restartCh := apiServer.RegisterRestart()
 
 	// 增量同步发现新邮件时推送给已连接的提醒客户端与 Web 前端；

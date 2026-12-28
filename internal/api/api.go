@@ -2,7 +2,6 @@
 package api
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -12,9 +11,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
-	"os"
 	"path"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,9 +37,6 @@ type Server struct {
 	dataDir   string
 	restartCh chan struct{}
 
-	// notifierEXE 内嵌的 Windows 托盘提醒客户端，供 /download/notifier 下载。
-	notifierEXE []byte
-
 	// notifierVer 记录最近连接的提醒客户端上报的版本号（空串表示未检测到），
 	// 用于页面提示客户端有更新。
 	notifierVer atomic.Value // string
@@ -58,9 +52,9 @@ type Server struct {
 }
 
 // NewServer 创建 API 服务。
-func NewServer(st *store.Store, mgr *mailbox.Manager, c *cryptox.Cipher, dataDir string, notifierEXE []byte) *Server {
+func NewServer(st *store.Store, mgr *mailbox.Manager, c *cryptox.Cipher, dataDir string) *Server {
 	return &Server{
-		st: st, mgr: mgr, cipher: c, dataDir: dataDir, notifierEXE: notifierEXE,
+		st: st, mgr: mgr, cipher: c, dataDir: dataDir,
 		http:        &http.Client{Timeout: 15 * time.Second},
 		restartCh:   make(chan struct{}, 1),
 		broker:      newSSEBroker(),
@@ -610,37 +604,6 @@ func (s *Server) setNaming(w http.ResponseWriter, r *http.Request) {
 // NotifierDownload 返回托盘提醒客户端下载处理器（由 main.go 在根 mux 注册 /download/notifier）。
 func (s *Server) NotifierDownload() http.Handler {
 	return http.HandlerFunc(s.requireAuth(s.downloadNotifier))
-}
-
-// downloadNotifier 提供托盘提醒客户端 exe 下载。
-// 依次在服务端 exe 同目录与数据目录查找 varmail-notifier.exe。
-func (s *Server) downloadNotifier(w http.ResponseWriter, r *http.Request) {
-	var file string
-	if exe, err := os.Executable(); err == nil {
-		p := filepath.Join(filepath.Dir(exe), "varmail-notifier.exe")
-		if _, err := os.Stat(p); err == nil {
-			file = p
-		}
-	}
-	if file == "" {
-		p := filepath.Join(s.dataDir, "varmail-notifier.exe")
-		if _, err := os.Stat(p); err == nil {
-			file = p
-		}
-	}
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", `attachment; filename="varmail-notifier.exe"`)
-
-	// 优先磁盘文件（便于替换客户端而无需重编服务端），否则回退内嵌副本。
-	if file != "" {
-		http.ServeFile(w, r, file)
-		return
-	}
-	if len(s.notifierEXE) == 0 {
-		writeError(w, http.StatusNotFound, errors.New("客户端未内嵌，请重新构建服务端"))
-		return
-	}
-	http.ServeContent(w, r, "varmail-notifier.exe", time.Time{}, bytes.NewReader(s.notifierEXE))
 }
 
 func (s *Server) syncAccount(w http.ResponseWriter, r *http.Request) {

@@ -393,17 +393,31 @@ func (s *Server) noteNotifierVersion(v string) {
 	s.notifierVer.Store(v)
 }
 
-// clientVersion 返回服务端版本、最新客户端版本与检测到的本机客户端版本
+// clientVersion 返回服务端版本、GitHub 最新客户端版本与检测到的本机客户端版本
 // （client 为空串表示未检测到客户端连接过）。
 func (s *Server) clientVersion(w http.ResponseWriter, r *http.Request) {
 	client := ""
 	if v, ok := s.notifierVer.Load().(string); ok {
 		client = v
 	}
-	writeJSON(w, http.StatusOK, map[string]string{
-		"server": version.Server,
-		"latest": version.Notifier,
-		"client": client,
+	m := getLatestClientManifest()
+	latest := strings.TrimSpace(m.Version)
+	if latest == "" {
+		latest = version.Notifier
+	}
+	goos, goarch := detectClientPlatform(r)
+	key, rawAsset := selectAssetURL(m.Assets, goos, goarch)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"server":        version.Server,
+		"latest":        latest,
+		"client":        client,
+		"notes":         m.Notes,
+		"detected_os":   goos,
+		"detected_arch": goarch,
+		"detected_key":  key,
+		"available":     rawAsset != "",
+		"download_url":  "/download/notifier?os=" + goos + "&arch=" + goarch,
+		"release_url":   "https://github.com/codeFarm-dev/VarMail/releases/latest",
 	})
 }
 

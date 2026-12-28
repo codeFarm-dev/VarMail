@@ -236,3 +236,10 @@
      - 新增三栏可拖拽调节宽度、全局键盘快捷键（`j/k/c/r/a/f/s/u/Delete/?`）与快捷键说明面板、浏览器桌面通知与提示音；
      - 设置页新增富文本签名编辑器、邮箱连接与凭证修改、收信规则管理、修改登录密码与关闭开放注册开关。
   3) 测试与部署：新增 `internal/mailbox/ics_test.go`、`internal/store/rules_test.go`，`go test ./... -count=1` 与 `go build ./...` 全部通过；交叉编译 Linux amd64（sha256 `F2D98433…`），按「备份 → 停服 → 替换 → 启动」上线至 `starlord`，备份 `/opt/varmail/varmail.bak-20261228-191500`；验证服务 `active`（PID `1253484`）、HTTP `200`、`/api/auth/status` 返回 `{"hasUsers":true,"registrationDisabled":false}`、首页含 `v=20261228a`（2 处）。
+
+- 2026-12-28：客户端与服务端解耦，改为 GitHub Release + 国内镜像加速下载（Server `1.1.0.0`，Notifier `1.1.0.0`）：
+  1) 移除服务端 `go:embed assets/varmail-notifier.exe`，`main.go` 与 `internal/api/api.go` 不再内嵌或本地提供客户端 exe，Linux 服务端体积降至 16.1 MB。
+  2) 新增仓库根目录 `version.json` 与 `internal/api/client_release.go`（含 `client_release_test.go`）：客户端仍将自身版本号通过 `/api/notifier/stream?v=...` 上报给服务端；服务端拉取 GitHub `codeFarm-dev/VarMail` 的 `version.json`（优先 jsDelivr CDN，失败回退 GitHub Releases API `/releases/latest` 并缓存 5 分钟）对比最新版本。
+  3) `GET /api/notifier/client-version` 与 `GET /download/notifier` 自动识别客户端系统（`windows` / `linux` / `darwin`）与架构（`amd64` / `arm64`），并按 `ghfast.top` / `ghproxy.net` / `gh-proxy.com` / 直连顺序测速后 302 重定向到最快可用镜像下载对应平台客户端。
+  4) 前端 `web/index.html` 与 `web/static/js/app.js`（`v=20261228b`）新增 `detectBrowserPlatform()` 精准透传 OS 与架构给服务端，并在版本提示条与下载入口展示平台信息与不支持提示。
+  5) 客户端版本号 `version.Notifier` 同步升级至 `1.1.0.0`，并编译生成 `dist/varmail-notifier-windows-amd64.exe`。

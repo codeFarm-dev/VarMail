@@ -211,8 +211,8 @@
 
 <!-- ============ 主界面 ============ -->
   <div id="updateBar" class="is-hidden" data-latest="">
-    <span>检测到 Windows 邮件提醒客户端有新版本</span>
-    <a href="/download/notifier" download="varmail-notifier.exe">下载新版客户端</a>
+    <span id="updateBarText">检测到邮件提醒客户端有新版本</span>
+    <a id="updateBarDl" href="/download/notifier" target="_blank" rel="noopener">下载新版客户端</a>
     <button id="updateBarClose" title="本版本不再提示">&times;</button>
   </div>
 <div id="app" class="app is-hidden">
@@ -256,7 +256,7 @@
         <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
         设置
       </button>
-      <a class="foot-btn" href="/download/notifier" download="varmail-notifier.exe" title="下载 Windows 邮件提醒客户端（托盘新邮件提醒）">
+      <a class="foot-btn" id="downloadClientBtn" href="/download/notifier" target="_blank" rel="noopener" title="自动识别系统平台，通过 GitHub 镜像下载桌面提醒客户端">
         <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
         下载客户端
       </a>
@@ -567,6 +567,6 @@
 <div id="toast" class="toast is-hidden"></div>
 
 <script src="/static/vendor/ckeditor5/ckeditor5.umd.js?v=48.5.2-gpl1"></script>
-<script src="/static/js/app.js?v=20261228a"></script>
+<script src="/static/js/app.js?v=20261228b"></script>
 </body>
 </html>

@@ -1,0 +1,12 @@
+{
+  "version": "1.1.0.0",
+  "notes": "客户端与服务端分离发布，支持自动识别系统平台并通过国内镜像加速下载",
+  "proxies": [
+    "https://ghfast.top/",
+    "https://ghproxy.net/",
+    "https://gh-proxy.com/"
+  ],
+  "assets": {
+    "windows_amd64": "https://github.com/codeFarm-dev/VarMail/releases/download/v1.1.0.0/varmail-notifier-windows-amd64.exe"
+  }
+}

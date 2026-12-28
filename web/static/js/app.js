@@ -4797,11 +4797,18 @@ async function addSenderToContacts(btn) {
    ===================================================================== */
 
 function bindEvents() {
-  // 客户端更新提示条的关闭按钮
+  // 客户端更新提示条的关闭按钮与不支持平台提示
   $('#updateBarClose').addEventListener('click', () => {
     const bar = $('#updateBar');
     if (bar.dataset.latest) localStorage.setItem('notifierUpdateDismissed', bar.dataset.latest);
     bar.classList.add('is-hidden');
+  });
+  $('#downloadClientBtn')?.addEventListener('click', (e) => {
+    const b = e.currentTarget;
+    if (b.dataset.available === '0') {
+      e.preventDefault();
+      toast(`当前暂未发布适用于 ${b.dataset.platform} 的客户端，目前仅支持 Windows`, 'error', 5000);
+    }
   });
 
   // 写信窗口的三个收件人字段
@@ -5443,18 +5450,54 @@ async function loadServerVer() {
   }
 }
 
+async function detectBrowserPlatform() {
+  let os = 'windows';
+  let arch = 'amd64';
+  try {
+    const ua = (navigator.userAgent || '').toLowerCase();
+    const plat = ((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '').toLowerCase();
+    if (plat.includes('win') || ua.includes('windows')) os = 'windows';
+    else if (plat.includes('mac') || ua.includes('mac os x') || ua.includes('macintosh')) os = 'darwin';
+    else if (plat.includes('linux') || ua.includes('linux') || ua.includes('x11')) os = 'linux';
+
+    if (navigator.userAgentData && navigator.userAgentData.getHighEntropyValues) {
+      const hi = await navigator.userAgentData.getHighEntropyValues(['architecture']);
+      const a = String(hi.architecture || '').toLowerCase();
+      if (a.includes('arm')) arch = 'arm64';
+      else if (a.includes('x86')) arch = 'amd64';
+    } else if (ua.includes('arm64') || ua.includes('aarch64') || plat.includes('arm')) {
+      arch = 'arm64';
+    }
+  } catch (_) {}
+  return { os, arch };
+}
+
 async function checkNotifierUpdate() {
   if (!state.user) return;
   const bar = $('#updateBar');
   try {
-    const d = await api.get('/api/notifier/client-version');
-    // 侧边栏底部展示服务端版本号（loadServerVer 已处理，这里做兜底同步）
+    const { os, arch } = await detectBrowserPlatform();
+    const dlUrl = `/download/notifier?os=${encodeURIComponent(os)}&arch=${encodeURIComponent(arch)}`;
+    const dlBtn = $('#downloadClientBtn');
+    if (dlBtn) dlBtn.href = dlUrl;
+    const barDl = $('#updateBarDl');
+    if (barDl) barDl.href = dlUrl;
+
+    const d = await api.get(`/api/notifier/client-version?os=${encodeURIComponent(os)}&arch=${encodeURIComponent(arch)}`);
     const sv = $('#serverVer');
     if (sv && d.server) sv.textContent = String(d.server);
+    if (dlBtn) {
+      dlBtn.dataset.available = d.available === false ? '0' : '1';
+      dlBtn.dataset.platform = d.detected_key || `${os}_${arch}`;
+      dlBtn.dataset.releaseUrl = d.release_url || '';
+    }
     if (!bar) return;
     const latest = String(d.latest || '');
     const client = String(d.client || '');
-    // client 为空表示未检测到客户端连接过；仅在有旧版本连接时提示
+    const barText = $('#updateBarText');
+    if (barText && latest) {
+      barText.textContent = `检测到桌面提醒客户端有新版本 v${latest}（${d.detected_key || (os + '_' + arch)}）`;
+    }
     if (client && semverLt(client, latest)
         && localStorage.getItem('notifierUpdateDismissed') !== latest) {
       bar.dataset.latest = latest;
