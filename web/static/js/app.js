@@ -29,10 +29,10 @@ function loadLastView() {
   } catch (_) { return null; }
 }
 
-// 上次打开的邮件持久化（刷新后恢复邮件详情）
-function saveLastOpen(mailbox, uid) {
+// 上次打开的邮件持久化（刷新后恢复邮件详情，按账号隔离）
+function saveLastOpen(mailbox, uid, accountId) {
   try {
-    localStorage.setItem('varmail_last_open', JSON.stringify({ mailbox, uid }));
+    localStorage.setItem('varmail_last_open', JSON.stringify({ mailbox, uid, accountId: accountId || 0 }));
   } catch (_) { /* 忽略 */ }
 }
 function loadLastOpen() {
@@ -438,13 +438,16 @@ async function enterApp(accountID, restoreView, opts) {
   // switchView 会清空 varmail_last_open，先读取再恢复
   const savedOpen = loadLastOpen();
   await switchView(view);
-  if (deepAcc && deepUid > 0) {
-    await openMessage(view.mailbox, deepUid, acc.id);
+  if (deepAcc) {
+    if (deepUid > 0) {
+      await openMessage(view.mailbox, deepUid, acc.id);
+    }
     return;
   }
-  // 恢复上次打开的邮件（仅当邮箱文件夹匹配时）
-  if (savedOpen && view.type === 'folder' && savedOpen.mailbox === view.mailbox) {
-    await openMessage(savedOpen.mailbox, savedOpen.uid);
+  // 恢复上次打开的邮件（仅当账号与文件夹均匹配时）
+  if (savedOpen && (!savedOpen.accountId || savedOpen.accountId === acc.id) &&
+      view.type === 'folder' && savedOpen.mailbox === view.mailbox) {
+    await openMessage(savedOpen.mailbox, savedOpen.uid, acc.id);
   }
   document.body.classList.remove('reading-active');
   // 联动当前账号的首次/历史同步进度，邮件陆续入库时自动刷新列表
@@ -1655,7 +1658,7 @@ async function openMessage(mailboxName, uid, accId) {
   const acc = accId || (state.current ? state.current.id : 0);
   const key = msgKey(mailboxName, uid, acc);
   state.openKey = key;
-  saveLastOpen(mailboxName, uid);
+  saveLastOpen(mailboxName, uid, acc);
   document.body.classList.add('reading-active');
   renderList(); // 更新高亮
 
