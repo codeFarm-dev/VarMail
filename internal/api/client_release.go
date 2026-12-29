@@ -24,9 +24,9 @@ type clientVersionManifest struct {
 }
 
 var clientManifestURLs = []string{
+	"https://raw.githubusercontent.com/codeFarm-dev/VarMail/main/version.json",
 	"https://cdn.jsdelivr.net/gh/codeFarm-dev/VarMail@main/version.json",
 	"https://testingcf.jsdelivr.net/gh/codeFarm-dev/VarMail@main/version.json",
-	"https://raw.githubusercontent.com/codeFarm-dev/VarMail/main/version.json",
 }
 
 var defaultDownloadProxies = []string{
@@ -61,9 +61,11 @@ func getLatestClientManifest() *clientVersionManifest {
 	}
 	cachedManifest.mu.Unlock()
 
-	m, err := fetchRemoteClientManifest()
+	// 优先查询 GitHub Releases API（实时反映已真实发布的最新版本与附件，不受 jsDelivr 12~24 小时边缘缓存影响）；
+	// 仅在 GitHub API 不可达或限流时回退到 version.json 与内置兜底。
+	m, err := fetchGitHubLatestRelease()
 	if err != nil || m == nil {
-		m, err = fetchGitHubLatestRelease()
+		m, err = fetchRemoteClientManifest()
 	}
 	if err != nil || m == nil {
 		cp := fallbackManifest

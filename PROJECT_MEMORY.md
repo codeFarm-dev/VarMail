@@ -31,6 +31,12 @@
 - 不要把所有改动合成一条提交：按功能拆分，每个独立的新功能或修复的问题各作为一条提交，提交信息用 feat:/fix:/test: 等前缀写清该条内容
 - 每条提交后立即推送到远程仓库（origin/main），不要攒批
 - **推送确认规则（用户 2026-12-10 指定）**：推送到远程仓库前必须先询问用户确认，经用户同意后再提交推送
+- **发布并提交到 GitHub 全量同步规则（用户 2026-12-29 指定，必须遵守）**：以后每次用户要求「发布并提交到 GitHub」时，**所有与版本相关的项必须一起同步更新、提交并发布**，不得遗漏任何一环：
+  1. 代码与 `internal/version/version.go`（Server / Notifier 版本号）；
+  2. 仓库根目录 `version.json`（版本号、更新说明与对应 Release 附件下载链接一致）；
+  3. 若客户端（Notifier）版本有变化：编译最新 `dist/varmail-notifier-windows-amd64.exe`，在 GitHub 创建/更新对应 `v<Notifier版本>` Release 并上传可执行文件附件，同时触发 `https://purge.jsdelivr.net/gh/codeFarm-dev/VarMail@main/version.json` 刷新 CDN 缓存；
+  4. 同步更新飞牛打包元信息（`fnos/fpk/varmail/manifest`、`fnos/docs/store/app-intro.txt`），并按需重新生成双架构 `.fpk`；
+  5. 同步更新 `PROJECT_MEMORY.md` 变更记录后提交并推送到 `origin/main`。
 - 配合版本号规则：版本号在**功能完成时**已递增（见版本号规则），提交 git 时直接使用当前版本号，不再重复递增
 
 ## 功能记录
@@ -260,6 +266,7 @@
   2) **回补前端登录页弹窗残留修复**：同步合并原 `VarMail-fnOS/src/web/static/js/app.js` 中 `showAuth()` / `logout()` 自动关闭 `.modal-overlay` 与 popover 的 5 行修复，`web/index.html` 的 `app.js` 缓存参数升为 `v=20261229c`。
   3) **飞牛打包工程并入主仓库**：原独立仓库 `D:\workspace\dev\VarMail-fnOS` 废弃，所需打包文件、工具、签名证书（不入库）、商店素材与历史项目记忆全部迁入本仓库 `fnos/` 目录与本文档；新增 `.gitattributes` 锁定 `fnos/fpk/varmail/cmd/*`、`manifest`、`wizard/*`、`config/*` 为 LF，更新 `.gitignore` 忽略 `fnos/cert/`、`fnos/tools/fnpack.exe`、`fnos/fpk/varmail/app/varmail`、`fnos/dist/` 与 `*.fpk`；新增一键双架构签名打包脚本 `fnos/build-fpk.ps1`。
   4) **移除邮件列表悬浮快捷按钮**（版本号保持 `1.1.0.1` / fnOS `1.1.0-1`）：删除 `web/static/js/app.js` 中 `.mi-hover-acts` 渲染及 `[data-hact]` 点击逻辑，删除 `web/static/css/app.css` 对应样式，`web/index.html` 缓存参数升为 `v=20261229d`，并重新打包双架构 `.fpk`。
+  5) **修复客户端版本检测被 jsDelivr CDN 长缓存卡住的问题**（Server 升至 `1.1.0.2`，Notifier `1.1.0.1`，fnOS `1.1.0-2`）：`internal/api/client_release.go` 改为优先查询 GitHub Releases API（`/releases/latest`）实时获取最新已发布客户端与附件，失败再回退 `raw.githubusercontent.com` → `jsdelivr` → 内置兜底；同步在 GitHub 发布 `v1.1.0.1` Release 并上传 `varmail-notifier-windows-amd64.exe`，同时刷新 jsDelivr 缓存。
 
 ---
 
