@@ -8,9 +8,11 @@ import (
 	"flag"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,8 +38,14 @@ func main() {
 	log.SetFlags(log.LstdFlags | log.Lmsgprefix)
 	log.SetPrefix("[Varmail] ")
 
-	var explicitDataDir string
+	var (
+		explicitDataDir string
+		explicitListen  string
+		enableIPv6      bool
+	)
 	flag.StringVar(&explicitDataDir, "data-dir", "", "数据目录（保存数据库与主密钥）")
+	flag.StringVar(&explicitListen, "listen", "", "监听地址（默认 0.0.0.0:8947；开启 -enable-ipv6 时默认 :8947）")
+	flag.BoolVar(&enableIPv6, "enable-ipv6", false, "是否允许监听 IPv6（默认关闭，仅监听 IPv4 以避免暴露公网 IPv6）")
 	flag.Parse()
 
 	dataDir := resolveDataDir(explicitDataDir)
@@ -99,8 +107,8 @@ func main() {
 	go mgr.BackfillAutoContacts()
 	go backgroundSync(st, mgr)
 
-	addr := ":8947"
-	log.Printf("Varmail 已启动，正在监听 http://localhost%s", addr)
+	network, addr := resolveListenConfig(explicitListen, enableIPv6, os.Getenv)
+	log.Printf("Varmail 已启动，正在监听 %s (%s)", addr, network)
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           mux,
@@ -111,13 +119,20 @@ func main() {
 	serverErrCh := make(chan error, 1)
 	go func() {
 		// 重启后的新进程可能早于旧进程释放端口，重试绑定约 10 秒。
-		var err error
+		var (
+			ln  net.Listener
+			err error
+		)
 		for i := 0; ; i++ {
-			err = srv.ListenAndServe()
-			if err != http.ErrServerClosed && i < 20 {
-				time.Sleep(500 * time.Millisecond)
-				continue
+			ln, err = net.Listen(network, addr)
+			if err != nil {
+				if i < 20 {
+					time.Sleep(500 * time.Millisecond)
+					continue
+				}
+				break
 			}
+			err = srv.Serve(ln)
 			break
 		}
 		serverErrCh <- err
@@ -139,6 +154,38 @@ func main() {
 		log.Printf("Varmail 正在重启…")
 		os.Exit(0)
 	}
+}
+
+// resolveListenConfig 解析 HTTP 监听协议栈与地址：
+// 默认仅使用 tcp4 监听 0.0.0.0:8947，避免在启用 IPv6 的 Linux/NAS 环境中绑定 [::]:8947 导致直接暴露公网 IPv6。
+// 仅当命令行 -enable-ipv6 或环境变量 VARMAIL_ENABLE_IPV6=true/1/yes 显式开启时才使用双栈 tcp。
+func resolveListenConfig(explicitAddr string, explicitIPv6 bool, getenv func(string) string) (network, addr string) {
+	enableIPv6 := explicitIPv6
+	if !enableIPv6 && getenv != nil {
+		switch strings.ToLower(strings.TrimSpace(getenv("VARMAIL_ENABLE_IPV6"))) {
+		case "1", "true", "yes", "on":
+			enableIPv6 = true
+		}
+	}
+
+	addr = strings.TrimSpace(explicitAddr)
+	if addr == "" && getenv != nil {
+		addr = strings.TrimSpace(getenv("VARMAIL_LISTEN_ADDR"))
+	}
+
+	if enableIPv6 {
+		network = "tcp"
+		if addr == "" {
+			addr = ":8947"
+		}
+		return network, addr
+	}
+
+	network = "tcp4"
+	if addr == "" {
+		addr = "0.0.0.0:8947"
+	}
+	return network, addr
 }
 
 // resolveDataDir 解析数据目录，优先级：

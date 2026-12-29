@@ -302,6 +302,9 @@ async function init() {
 /* ---------------- 认证视图 ---------------- */
 
 async function showAuth() {
+  // 关闭所有浮层弹窗，避免退出登录或会话过期后弹窗残留在认证页上方
+  document.querySelectorAll('.modal-overlay').forEach((el) => el.classList.add('is-hidden'));
+  if (typeof closePopover === 'function') closePopover();
   // 已处于登录/注册页时不重复重置标签页或抢夺光标焦点
   if (!$('#auth').classList.contains('is-hidden')) return;
   let tab = 'login';
@@ -383,6 +386,8 @@ async function submitAuth(kind) {
 }
 
 async function logout() {
+  document.querySelectorAll('.modal-overlay').forEach((el) => el.classList.add('is-hidden'));
+  if (typeof closePopover === 'function') closePopover();
   disconnectWebEvents();
   try { await api.post('/api/auth/logout'); } catch (_) { /* 忽略 */ }
   location.reload();

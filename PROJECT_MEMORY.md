@@ -254,3 +254,53 @@
   1) 将 `cmd/notifier/notify_windows.go` 中的 `appID` 切换为 `Varmail.Mail`（绕开 Windows WPN 对旧版未注册 `Varmail.Notifier` 的持久化缓存），启动时幂等在 `HKCU\Software\Classes\AppUserModelId\Varmail.Mail` 注册 `DisplayName="万脉邮箱"` 与 `IconUri="%AppData%\VarmailNotifier\app-icon.png"`（由 `notifiercore.RenderTrayIconPNG` 自动生成 128×128 品牌 PNG），并调用 `SetCurrentProcessExplicitAppUserModelID` 绑定进程。
   2) 通知正文 XML 不附加 `appLogoOverride`，避免占用正文空间；仅在通知顶部标题栏左侧展示品牌小 Logo 与「万脉邮箱」标题。
   3) 新增 `cmd/notifier/notify_windows_test.go`，`internal/version/version.go` 的 `Notifier` 与 `version.json` 同步升至 `1.1.0.1`，重新编译 `dist/varmail-notifier-windows-amd64.exe`。
+
+- 2026-12-29：合并飞牛 fnOS 打包工程至本仓库 `fnos/` 并修复默认 IPv6 通配监听（Server `1.1.0.1`，fnOS `1.1.0-1`）：
+  1) **修复公网 IPv6 监听风险**：`main.go` 将默认监听方式由 `srv.ListenAndServe()`（`:8947`，在 Linux 上创建双栈 socket 监听 `[::]:8947` / `*:8947`）改为 `net.Listen("tcp4", "0.0.0.0:8947")` + `srv.Serve(ln)`，默认仅监听 IPv4；同时支持 `-listen` / `VARMAIL_LISTEN_ADDR` 与 `-enable-ipv6` / `VARMAIL_ENABLE_IPV6` 按需显式开启；`main_test.go` 新增 `TestResolveListenConfig` 单元测试。
+  2) **回补前端登录页弹窗残留修复**：同步合并原 `VarMail-fnOS/src/web/static/js/app.js` 中 `showAuth()` / `logout()` 自动关闭 `.modal-overlay` 与 popover 的 5 行修复，`web/index.html` 的 `app.js` 缓存参数升为 `v=20261229c`。
+  3) **飞牛打包工程并入主仓库**：原独立仓库 `D:\workspace\dev\VarMail-fnOS` 废弃，所需打包文件、工具、签名证书（不入库）、商店素材与历史项目记忆全部迁入本仓库 `fnos/` 目录与本文档；新增 `.gitattributes` 锁定 `fnos/fpk/varmail/cmd/*`、`manifest`、`wizard/*`、`config/*` 为 LF，更新 `.gitignore` 忽略 `fnos/cert/`、`fnos/tools/fnpack.exe`、`fnos/fpk/varmail/app/varmail`、`fnos/dist/` 与 `*.fpk`；新增一键双架构签名打包脚本 `fnos/build-fpk.ps1`。
+
+---
+
+## 飞牛 fnOS 应用打包（原 `VarMail-fnOS` 合并，以后统一在本仓库 `fnos/` 执行）
+
+### 1. 应用概览
+- **应用标识**：`site.codefarm.varmail`
+- **显示名称**：万脉邮箱
+- **当前版本**：`1.1.0-1`（对应服务端 `1.1.0.1`，配套 Windows 提醒客户端 `1.1.0.1`）
+- **开发者 / 发布者**：代码农场
+- **服务端口**：`8947`（默认仅监听 IPv4 `0.0.0.0:8947`，纯 HTTP，公网部署建议前置反代配置 HTTPS）
+- **目标平台 / 最低系统**：`x86` / `arm`（ARM64）/ fnOS `1.2.0`
+
+### 2. 目录结构（`fnos/`）
+- `fnos/fpk/varmail/`：fnOS `.fpk` 打包项目目录
+  - `manifest`：应用元信息（标识、版本、描述、端口、更新日志）
+  - `cmd/`：生命周期脚本（必须保持 LF 换行符）
+  - `config/privilege`：以 `run-as=package`（非 root 用户 `varmail`）运行
+  - `wizard/install` / `wizard/uninstall`：安装向导提示与卸载向导（默认保留数据，可选完全删除）
+  - `app/varmail`：交叉编译后的 Linux 服务端二进制（构建产物，不入库）
+  - `ICON.PNG` / `ICON_256.PNG`：应用图标（满幅 64×64 / 256×256，约 21% 圆角平滑抗锯齿，不留外圈透明边距）
+- `fnos/tools/`：`fnpack.exe`（1.3.4，本地保留不入库）及 `fixfpk/main.go`（修复 Windows 打包后全 666 权限位）
+- `fnos/cert/`：飞牛开发者签名证书与私钥（本地保留，严禁入库）
+- `fnos/docs/store/`：飞牛应用中心上架素材（应用介绍文案与 4 张 1920×1080 宣传图）
+- `fnos/build-fpk.ps1`：一键构建 `x86` + `arm` 双架构 `.fpk` 并签名 + 修正权限脚本（输出到 `fnos/dist/`，不入库）
+
+### 3. 核心规范与打包必做项
+- **版本映射规则**：主仓库采用 `a.b.c.d` 四段式（以 `internal/version/version.go` 为准），`fnos/fpk/varmail/manifest` 映射为 `a.b.c-d`；仅第四位 `d` 自动递增且无上限，前三位由用户手动升级。
+- **打包产物命名规则**：`site.codefarm.varmail-<platform>-<manifest_version>.fpk`（如 `site.codefarm.varmail-x86-1.1.0-1.fpk`、`site.codefarm.varmail-arm-1.1.0-1.fpk`）。
+- **打包必做项**：
+  1. `fnos/fpk/varmail/cmd/*`、`manifest`、`wizard/*`、`config/*` 必须为 LF 换行符（已通过根目录 `.gitattributes` 锁定）；
+  2. Windows 上 `fnpack build` 后必须执行 `go run ./fnos/tools/fixfpk/main.go` 修正外层权限位（签名包保持 `app.tgz`/`manifest`/`META-INF/*` 逐字节不变，不破坏开发者签名）；
+  3. 图标必须满幅绘制（无外圈透明留白）；`manifest` 的 `desc` 支持 `<br>` / `<b>` HTML 排版；
+  4. 数据目录（`varmail.db`、`key.secret`、`varmail.log`）位于 fnOS 应用 var 目录，升级默认保留，卸载时由 `wizard/uninstall` 让用户选择保留或彻底清除。
+
+### 4. 飞牛打包历史变更记录（迁移自原 `VarMail-fnOS/PROJET_MEMORY.md`）
+- **2026-12-10**：初始化飞牛打包工程；重写应用中心介绍文案（`docs/store/app-intro.txt`）与 4 张 1920×1080 宣传图；使用开发者证书签名打包并通过 `fixfpk` 修正外层脚本权限位。
+- **2026-12-12**：
+  - 使用 SDF 抗锯齿重绘满幅 256×256 / 64×64 应用图标；将 `manifest` 的 `desc` 升级为 HTML 多行加粗排版；
+  - 同步 `1.0.0-2`（QQ 等邮箱首次同步防断连/进度条）；新增卸载向导 `wizard/uninstall`（`wizard_delete_data`，默认保留，可选清空 `$TRIM_PKGVAR`）；
+  - 同步 `1.0.0-3`（Web SSE 实时推送、重点突出专属 Windows 托盘客户端与第三方微信推送）；同步 `1.0.1-1`（首次安装默认定位注册标签）。
+- **2026-12-13**：修复登录页/退出登录时 `.modal-overlay` 弹窗残留（`1.0.1-2`）；开始产出双架构包（`x86` 与 `arm`）。
+- **2026-12-14**：同步 `1.0.2-0`，确立双架构命名规范 `site.codefarm.varmail-<platform>-<manifest_version>.fpk`。
+- **2026-12-29（上午）**：同步主仓库 `1.1.0.0`（跨账号聚合视图、一键全部已读、主题色标签、客户端解耦多镜像下载等），打包 `1.1.0-0` 双架构包。
+- **2026-12-29（下午）**：正式废弃独立仓库 `VarMail-fnOS`，将打包工程合并入本仓库 `fnos/`；修复默认监听 IPv6 通配地址（`*:8947`）导致审核驳回的问题，升级为 `1.1.0-1`（服务端 `1.1.0.1`），仅监听 IPv4 `0.0.0.0:8947`，重新签名打包双架构 `.fpk`。

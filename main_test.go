@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -77,4 +78,74 @@ func TestSyncAccountsParallelPanicIsolated(t *testing.T) {
 	if got := completed.Load(); got != 1 {
 		t.Fatalf("panic 后完成同步的账号数 = %d，期望 1", got)
 	}
+}
+
+func TestResolveListenConfig(t *testing.T) {
+	emptyEnv := func(string) string { return "" }
+
+	t.Run("default is tcp4 IPv4-only", func(t *testing.T) {
+		netw, addr := resolveListenConfig("", false, emptyEnv)
+		if netw != "tcp4" || addr != "0.0.0.0:8947" {
+			t.Fatalf("got (%q, %q), want (\"tcp4\", \"0.0.0.0:8947\")", netw, addr)
+		}
+	})
+
+	t.Run("env overrides listen addr while staying tcp4", func(t *testing.T) {
+		env := func(k string) string {
+			if k == "VARMAIL_LISTEN_ADDR" {
+				return "127.0.0.1:18947"
+			}
+			return ""
+		}
+		netw, addr := resolveListenConfig("", false, env)
+		if netw != "tcp4" || addr != "127.0.0.1:18947" {
+			t.Fatalf("got (%q, %q), want (\"tcp4\", \"127.0.0.1:18947\")", netw, addr)
+		}
+	})
+
+	t.Run("flag overrides env listen addr", func(t *testing.T) {
+		env := func(k string) string {
+			if k == "VARMAIL_LISTEN_ADDR" {
+				return "127.0.0.1:18947"
+			}
+			return ""
+		}
+		netw, addr := resolveListenConfig("0.0.0.0:9000", false, env)
+		if netw != "tcp4" || addr != "0.0.0.0:9000" {
+			t.Fatalf("got (%q, %q), want (\"tcp4\", \"0.0.0.0:9000\")", netw, addr)
+		}
+	})
+
+	t.Run("explicit ipv6 flag enables dual-stack", func(t *testing.T) {
+		netw, addr := resolveListenConfig("", true, emptyEnv)
+		if netw != "tcp" || addr != ":8947" {
+			t.Fatalf("got (%q, %q), want (\"tcp\", \":8947\")", netw, addr)
+		}
+	})
+
+	t.Run("env enables ipv6", func(t *testing.T) {
+		env := func(k string) string {
+			if k == "VARMAIL_ENABLE_IPV6" {
+				return "true"
+			}
+			return ""
+		}
+		netw, addr := resolveListenConfig("", false, env)
+		if netw != "tcp" || addr != ":8947" {
+			t.Fatalf("got (%q, %q), want (\"tcp\", \":8947\")", netw, addr)
+		}
+	})
+
+	t.Run("tcp4 listener binds IPv4 address only", func(t *testing.T) {
+		netw, _ := resolveListenConfig("", false, emptyEnv)
+		ln, err := net.Listen(netw, "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen(%q, 127.0.0.1:0) failed: %v", netw, err)
+		}
+		defer ln.Close()
+		tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+		if !ok || tcpAddr.IP.To4() == nil {
+			t.Fatalf("expected IPv4 TCPAddr, got %v", ln.Addr())
+		}
+	})
 }
