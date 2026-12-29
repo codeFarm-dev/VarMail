@@ -1420,14 +1420,6 @@ function mailItemHTML(m, threadCount) {
         ${m.hasAttach ? ATT_ICON : ''}
       </div>
     </div>
-    <div class="mi-hover-acts">
-      <button type="button" class="mi-hact" data-hact="${m.seen ? 'unread' : 'read'}" title="${m.seen ? '标为未读' : '标为已读'}">
-        ${m.seen ? ICON.unread : ICON.read}
-      </button>
-      <button type="button" class="mi-hact is-danger" data-hact="delete" title="删除">
-        ${ICON.trash}
-      </button>
-    </div>
     <button class="mi-star ${m.flagged ? 'is-on' : ''}" data-star="${esc(m.mailbox)}" title="星标">
       <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M12 2.5l2.9 5.9 6.5.9-4.7 4.6 1.1 6.5L12 17.3l-5.8 3.1 1.1-6.5L2.6 9.3l6.5-.9z"/><path d="M19.4 2.6l.55 1.45L21.4 4.6l-1.45.55-.55 1.45-.55-1.45L17.4 4.6l1.45-.55z" fill-opacity=".6"/></svg>
     </button>
@@ -5135,15 +5127,6 @@ function bindEvents() {
       }
     }
 
-    const hact = e.target.closest('[data-hact]');
-    if (hact) {
-      e.stopPropagation();
-      const cached = state.messages.find(
-        (x) => (x.accountId || (state.current && state.current.id)) === acc && x.mailbox === mb && x.uid === uid);
-      if (cached) mailContextAct(hact.dataset.hact, cached, acc);
-      return;
-    }
-
     const star = e.target.closest('[data-star]');
     if (star) {
       const cached = state.messages.find(
@@ -5261,14 +5244,6 @@ function bindEvents() {
 
     const act = e.target.closest('[data-act]');
     if (act) { readingAct(act.dataset.act); return; }
-    const hact = e.target.closest('[data-hact]');
-    if (hact) {
-      e.stopPropagation();
-      const cached = state.messages.find(
-        (x) => (x.accountId || (state.current && state.current.id)) === acc && x.mailbox === mb && x.uid === uid);
-      if (cached) mailContextAct(hact.dataset.hact, cached, acc);
-      return;
-    }
 
     const star = e.target.closest('[data-star]');
     if (star && state.openKey) {

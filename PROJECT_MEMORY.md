@@ -259,6 +259,7 @@
   1) **修复公网 IPv6 监听风险**：`main.go` 将默认监听方式由 `srv.ListenAndServe()`（`:8947`，在 Linux 上创建双栈 socket 监听 `[::]:8947` / `*:8947`）改为 `net.Listen("tcp4", "0.0.0.0:8947")` + `srv.Serve(ln)`，默认仅监听 IPv4；同时支持 `-listen` / `VARMAIL_LISTEN_ADDR` 与 `-enable-ipv6` / `VARMAIL_ENABLE_IPV6` 按需显式开启；`main_test.go` 新增 `TestResolveListenConfig` 单元测试。
   2) **回补前端登录页弹窗残留修复**：同步合并原 `VarMail-fnOS/src/web/static/js/app.js` 中 `showAuth()` / `logout()` 自动关闭 `.modal-overlay` 与 popover 的 5 行修复，`web/index.html` 的 `app.js` 缓存参数升为 `v=20261229c`。
   3) **飞牛打包工程并入主仓库**：原独立仓库 `D:\workspace\dev\VarMail-fnOS` 废弃，所需打包文件、工具、签名证书（不入库）、商店素材与历史项目记忆全部迁入本仓库 `fnos/` 目录与本文档；新增 `.gitattributes` 锁定 `fnos/fpk/varmail/cmd/*`、`manifest`、`wizard/*`、`config/*` 为 LF，更新 `.gitignore` 忽略 `fnos/cert/`、`fnos/tools/fnpack.exe`、`fnos/fpk/varmail/app/varmail`、`fnos/dist/` 与 `*.fpk`；新增一键双架构签名打包脚本 `fnos/build-fpk.ps1`。
+  4) **移除邮件列表悬浮快捷按钮**（版本号保持 `1.1.0.1` / fnOS `1.1.0-1`）：删除 `web/static/js/app.js` 中 `.mi-hover-acts` 渲染及 `[data-hact]` 点击逻辑，删除 `web/static/css/app.css` 对应样式，`web/index.html` 缓存参数升为 `v=20261229d`，并重新打包双架构 `.fpk`。
 
 ---
 

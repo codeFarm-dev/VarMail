@@ -2033,36 +2033,8 @@ body.contacts-mode .list-filter-bar { display: none !important; }
 #emptyFolderBtn { color: var(--danger); }
 #emptyFolderBtn:hover { background: var(--danger-tint); }
 
-/* 邮件列表悬浮快捷操作 & 会话徽标 */
+/* 邮件列表会话徽标 */
 .mail-item { position: relative; }
-.mi-hover-acts {
-  position: absolute;
-  right: 8px;
-  top: 50%;
-  transform: translateY(-50%);
-  display: none;
-  align-items: center;
-  gap: 2px;
-  padding: 2px 4px;
-  border-radius: 7px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  box-shadow: 0 3px 10px rgba(0, 0, 0, .08);
-  z-index: 3;
-}
-.mail-item:hover .mi-hover-acts { display: inline-flex; }
-.select-mode .mail-item:hover .mi-hover-acts { display: none; }
-.mi-hact {
-  width: 26px;
-  height: 26px;
-  border-radius: 5px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--muted);
-}
-.mi-hact:hover { background: var(--hover-bg-2); color: var(--ink); }
-.mi-hact.is-danger:hover { background: var(--danger-tint); color: var(--danger); }
 .mi-thread-badge {
   display: inline-flex;
   align-items: center;
