@@ -1,0 +1,10 @@
+#!/bin/bash
+# 卸载后清理：根据卸载向导选择决定是否清空应用数据目录（$TRIM_PKGVAR）
+
+if [ "${wizard_delete_data}" = "purge" ]; then
+    if [ -n "${TRIM_PKGVAR}" ] && [ -d "${TRIM_PKGVAR}" ] && [ "${TRIM_PKGVAR}" != "/" ]; then
+        rm -rf "${TRIM_PKGVAR:?}"/* "${TRIM_PKGVAR:?}"/.[!.]* "${TRIM_PKGVAR:?}"/..?* 2>/dev/null || true
+    fi
+fi
+
+exit 0

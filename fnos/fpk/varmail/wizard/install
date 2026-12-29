@@ -1,0 +1,23 @@
+[
+  {
+    "stepTitle": "安装前请阅读",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "万脉邮箱是纯 Web 邮件客户端：Go 单二进制 + 内嵌网页前端 + SQLite，通过标准 IMAP/SMTP 直连邮箱服务商，无需任何第三方邮件网关。"
+      },
+      {
+        "type": "tips",
+        "helpText": "安装完成后通过 fnOS 桌面图标或 <strong>http://NAS地址:8947</strong> 访问；首次打开需注册万脉邮箱本地账号，再添加你的邮箱账号（密码 / 客户端授权码 / OAuth2 授权）。"
+      },
+      {
+        "type": "tips",
+        "helpText": "全部数据（SQLite 数据库、加密主密钥）保存在应用数据目录中，升级默认保留；卸载时可自主选择保留数据或完全删除。"
+      },
+      {
+        "type": "tips",
+        "helpText": "<strong>安全提示：</strong>服务默认仅监听 IPv4（0.0.0.0:8947），已关闭公网 IPv6 通配监听；服务为纯 HTTP，请勿在不可信网络中直接暴露端口，公网部署建议前置 Nginx 等反向代理并配置 HTTPS。"
+      }
+    ]
+  }
+]

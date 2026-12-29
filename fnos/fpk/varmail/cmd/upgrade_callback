@@ -1,0 +1,4 @@
+#!/bin/bash
+# 更新后确保新二进制具备可执行权限
+chmod +x "${TRIM_APPDEST}/varmail" 2>/dev/null
+exit 0

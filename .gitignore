@@ -1,6 +1,6 @@
 # 编译产物
-varmail.exe
-varmail
+/varmail.exe
+/varmail
 *.exe
 # 例外：内嵌到服务端二进制的客户端资源（go:embed 构建输入，必须入库）
 !assets/varmail-notifier.exe
@@ -18,6 +18,16 @@ server.local.txt
 dist/
 Varmail-*.zip
 tmp_*/
+*.fpk
+
+# 飞牛 fnOS 打包产物、本地工具与开发者证书（严禁入库）
+fnos/fpk/varmail/app/varmail
+fnos/tools/fnpack.exe
+fnos/cert/
+fnos/dist/
+*.key
+*.csr
+*.crt
 
 # 本地数据库与密钥
 *.db

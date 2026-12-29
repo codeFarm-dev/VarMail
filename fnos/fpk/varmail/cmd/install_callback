@@ -1,0 +1,4 @@
+#!/bin/bash
+# 安装完成后设置二进制可执行权限
+chmod +x "${TRIM_APPDEST}/varmail" 2>/dev/null
+exit 0

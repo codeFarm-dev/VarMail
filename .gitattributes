@@ -1,0 +1,16 @@
+# 文本文件默认自动处理换行符
+* text=auto
+
+# 飞牛 fnOS 打包脚本与配置（Linux 下执行，必须严格保持 LF 换行符）
+fnos/fpk/varmail/cmd/* text eol=lf
+fnos/fpk/varmail/manifest text eol=lf
+fnos/fpk/varmail/wizard/* text eol=lf
+fnos/fpk/varmail/config/* text eol=lf
+scripts/*.sh text eol=lf
+
+# 二进制资源，禁止任何换行符转换
+*.png binary
+*.PNG binary
+*.ico binary
+*.exe binary
+*.fpk binary
