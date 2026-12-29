@@ -249,3 +249,8 @@
   2) **通知直达邮件与弹窗直接标已读**：`varmailnotifier://open?acc=...&mb=...&uid=...` 经 `/auto-login?next=...` 与前端 `enterApp` 直达对应账号与邮件；Toast 新增「标为已读」按钮（`varmailnotifier://read?...`）直接调用 `POST /api/notifier/mark-read`。
   3) **防轰炸合并与免打扰**：2.5 秒防抖合并短时间多封新邮件为汇总通知（`FormatBatchNotification`）；托盘菜单新增「免打扰（暂停提醒）」开关（`cfg.Muted` 持久化）。
   4) **托盘菜单增强**：点击具体邮箱行直达对应账号网页；新增「立即检查新邮件」（`POST /api/notifier/sync`）；客户端自检 `GET /api/notifier/version` 在菜单顶部提示「发现新版本 vX.X.X.X（点击下载）」。
+
+- 2026-12-29：优化 Windows 桌面提醒客户端 Toast 通知标题与品牌小 Logo（Notifier `1.1.0.1`，Server 保持 `1.1.0.0`）：
+  1) 将 `cmd/notifier/notify_windows.go` 中的 `appID` 切换为 `Varmail.Mail`（绕开 Windows WPN 对旧版未注册 `Varmail.Notifier` 的持久化缓存），启动时幂等在 `HKCU\Software\Classes\AppUserModelId\Varmail.Mail` 注册 `DisplayName="万脉邮箱"` 与 `IconUri="%AppData%\VarmailNotifier\app-icon.png"`（由 `notifiercore.RenderTrayIconPNG` 自动生成 128×128 品牌 PNG），并调用 `SetCurrentProcessExplicitAppUserModelID` 绑定进程。
+  2) 通知正文 XML 不附加 `appLogoOverride`，避免占用正文空间；仅在通知顶部标题栏左侧展示品牌小 Logo 与「万脉邮箱」标题。
+  3) 新增 `cmd/notifier/notify_windows_test.go`，`internal/version/version.go` 的 `Notifier` 与 `version.json` 同步升至 `1.1.0.1`，重新编译 `dist/varmail-notifier-windows-amd64.exe`。

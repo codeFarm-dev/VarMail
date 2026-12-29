@@ -38,9 +38,12 @@ func main() {
 		cfg = &notifiercore.Config{}
 	}
 
-	// 幂等注册自定义 URL 协议（Toast 点击依赖）。
+	// 幂等注册自定义 URL 协议（Toast 点击依赖）与 AppUserModelID（通知标题与图标）。
 	if err := registerProtocol(); err != nil {
 		log.Printf("注册协议失败：%v", err)
+	}
+	if err := registerAppUserModelID(); err != nil {
+		log.Printf("注册通知应用标识失败：%v", err)
 	}
 
 	if err := runTray(cfg); err != nil {

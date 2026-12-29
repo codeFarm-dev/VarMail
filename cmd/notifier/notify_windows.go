@@ -14,14 +14,28 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
+	"unsafe"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
+
+	"varmail/internal/notifiercore"
 )
 
 const (
 	protocolScheme = "varmailnotifier"
-	appID          = "Varmail.Notifier"
+	// 使用新 AUMID 避免受旧版未注册的 Varmail.Notifier 在 Windows 通知服务中的缓存影响。
+	appID          = "Varmail.Mail"
+	appDisplayName = "万脉邮箱"
+	toastIconSize  = 128
+	toastIconFile  = "app-icon.png"
+)
+
+var (
+	shell32                               = windows.NewLazySystemDLL("shell32.dll")
+	procSetCurrentProcessExplicitAppUMID  = shell32.NewProc("SetCurrentProcessExplicitAppUserModelID")
 )
 
 // toastTarget 描述单封邮件通知的直达目标（AccountID=0 表示批量汇总通知）。
@@ -86,6 +100,59 @@ func buildToastXML(title, body string, target toastTarget) string {
   <actions>%s</actions>
   <audio src="ms-winsoundevent:Notification.Default" />
 </toast>`, html.EscapeString(openURL), html.EscapeString(title), html.EscapeString(body), actions)
+}
+
+// ensureToastIcon 在用户配置目录中生成并返回 128×128 品牌 PNG 图标路径（幂等）。
+func ensureToastIcon() (string, error) {
+	dir, err := notifiercore.ConfigDir()
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	pngBytes, err := notifiercore.RenderTrayIconPNG(toastIconSize, false)
+	if err != nil {
+		return "", err
+	}
+	p := filepath.Join(dir, toastIconFile)
+	if existing, err := os.ReadFile(p); err == nil && bytes.Equal(existing, pngBytes) {
+		return p, nil
+	}
+	if err := os.WriteFile(p, pngBytes, 0o644); err != nil {
+		return "", err
+	}
+	return p, nil
+}
+
+// registerAppUserModelID 在 HKCU 注册 AppUserModelID 的显示名称与图标，
+// 使 Windows Toast 通知顶部标题显示为「万脉邮箱」并在标题左侧展示品牌小 Logo（无需管理员权限）。
+func registerAppUserModelID() error {
+	if u16, err := windows.UTF16PtrFromString(appID); err == nil {
+		_, _, _ = procSetCurrentProcessExplicitAppUMID.Call(uintptr(unsafe.Pointer(u16)))
+	}
+
+	iconPath, iconErr := ensureToastIcon()
+	if iconErr != nil {
+		log.Printf("生成通知图标失败：%v", iconErr)
+	}
+
+	keyPath := `Software\Classes\AppUserModelId\` + appID
+	k, _, err := registry.CreateKey(registry.CURRENT_USER, keyPath, registry.SET_VALUE|registry.CREATE_SUB_KEY)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+
+	if err := k.SetStringValue("DisplayName", appDisplayName); err != nil {
+		return err
+	}
+	if iconPath != "" {
+		if err := k.SetStringValue("IconUri", iconPath); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func toastPowerShell(appID, xml string) string {
