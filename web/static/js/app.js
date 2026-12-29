@@ -1304,7 +1304,7 @@ function updateListHeading() {
     }
   }
   const ra = $('#readAllBtn');
-  if (ra) ra.style.display = v.type === 'folder' ? '' : 'none';
+  if (ra) ra.style.display = (v.type === 'folder' || v.type === 'unified') ? '' : 'none';
 
   // 垃圾箱 / 回收站显示「清空」按钮
   const eb = $('#emptyFolderBtn');
@@ -1394,8 +1394,9 @@ function mailItemHTML(m, threadCount) {
   const box = (state.view.type !== 'folder')
     ? '<span class="mi-box">' + esc(mailboxShortName(m.mailbox)) + '</span>' : '';
   const own = state.accounts.find((a) => a.id === m.accountId) || state.current;
+  const ac = own ? accColor(own) : null;
   const acc = (state.view.type === 'search' || state.view.type === 'unified') && own
-    ? `<span class="mi-acc">${esc(own.remark || own.email)}</span>` : '';
+    ? `<span class="mi-acc" style="background:${ac.bg};color:${ac.fg}">${esc(own.remark || own.email)}</span>` : '';
   const tBadge = threadCount > 1 ? `<span class="mi-thread-badge" title="该会话共 ${threadCount} 封邮件">${threadCount}</span>` : '';
   return `<div class="mail-item ${m.seen ? '' : 'is-unread'} ${state.openKey === key ? 'is-open' : ''}"
       data-mb="${esc(m.mailbox)}" data-uid="${m.uid}" data-acc="${m.accountId || ''}">
@@ -1572,23 +1573,61 @@ function updateSelectBar() {
   all.checked = total > 0 && n === total;
   all.indeterminate = n > 0 && n < total;
 
-  // “全部已读”仅文件夹视图可用
+  // “全部已读”在文件夹视图与聚合视图均可用
   const readAllBtn = bar.querySelector('[data-bulk="read-all"]');
   if (readAllBtn) readAllBtn.style.display =
-    state.view.type === 'folder' ? '' : 'none';
+    (state.view.type === 'folder' || state.view.type === 'unified') ? '' : 'none';
 }
 
 async function markAllReadFlow() {
-  if (state.view.type !== 'folder') return;
-  const mailbox = state.view.mailbox;
+  const v = state.view;
+  if (v.type !== 'folder' && v.type !== 'unified') return;
   toast('正在标记全部已读，请稍候…', '', 0);
   try {
-    const r = await api.post('/api/accounts/' + state.current.id + '/read-all',
-      { mailbox }, IMAP_OP_TIMEOUT);
-    if (r.marked > 0) toast('已将 ' + r.marked + ' 封邮件全部标为已读', 'success');
-    else toast('该文件夹没有未读邮件');
+    let totalMarked = 0;
+    if (v.type === 'folder') {
+      const r = await api.post('/api/accounts/' + state.current.id + '/read-all',
+        { mailbox: v.mailbox }, IMAP_OP_TIMEOUT);
+      totalMarked = r.marked || 0;
+    } else if (v.kind === 'inbox') {
+      const tasks = [];
+      for (const a of state.accounts) {
+        const mb = inboxFolderName(a.id);
+        const f = (state.foldersMap[a.id] || []).find((x) => x.name === mb);
+        if (f && f.unread <= 0) continue;
+        tasks.push(api.post('/api/accounts/' + a.id + '/read-all', { mailbox: mb }, IMAP_OP_TIMEOUT));
+      }
+      const res = await Promise.all(tasks);
+      totalMarked = res.reduce((s, r) => s + (r.marked || 0), 0);
+    } else if (v.kind === 'unread') {
+      const tasks = [];
+      for (const a of state.accounts) {
+        for (const f of (state.foldersMap[a.id] || [])) {
+          if (f.unread <= 0 || isJunkFolder(f) || f.special === 'trash') continue;
+          tasks.push(api.post('/api/accounts/' + a.id + '/read-all', { mailbox: f.name }, IMAP_OP_TIMEOUT));
+        }
+      }
+      const res = await Promise.all(tasks);
+      totalMarked = res.reduce((s, r) => s + (r.marked || 0), 0);
+    } else if (v.kind === 'starred') {
+      const groups = new Map();
+      for (const m of state.messages) {
+        if (m.seen) continue;
+        const acc = m.accountId || (state.current ? state.current.id : 0);
+        const k = acc + '|' + m.mailbox;
+        if (!groups.has(k)) groups.set(k, { acc, mailbox: m.mailbox, uids: [] });
+        groups.get(k).uids.push(m.uid);
+      }
+      for (const g of groups.values()) {
+        await api.post('/api/accounts/' + g.acc + '/flags',
+          { mailbox: g.mailbox, uids: g.uids, op: 'read' }, IMAP_OP_TIMEOUT);
+        totalMarked += g.uids.length;
+      }
+    }
+    if (totalMarked > 0) toast('已将 ' + totalMarked + ' 封邮件全部标为已读', 'success');
+    else toast('当前没有未读邮件');
     state.selected.clear();
-    await Promise.all([loadFolders(), loadView(true)]);
+    await Promise.all([loadAllFolders(), loadView(true)]);
   } catch (e) {
     toast('全部已读失败：' + e.message, 'error', 6000);
   }
