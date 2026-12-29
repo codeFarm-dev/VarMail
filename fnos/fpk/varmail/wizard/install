@@ -16,7 +16,7 @@
       },
       {
         "type": "tips",
-        "helpText": "<strong>安全提示：</strong>服务默认仅监听 IPv4（0.0.0.0:8947），已关闭公网 IPv6 通配监听；服务为纯 HTTP，请勿在不可信网络中直接暴露端口，公网部署建议前置 Nginx 等反向代理并配置 HTTPS。"
+        "helpText": "<strong>安全提示：</strong>服务为纯 HTTP，请勿在不可信网络中直接暴露端口；公网部署建议前置 Nginx 等反向代理并配置 HTTPS。"
       }
     ]
   }

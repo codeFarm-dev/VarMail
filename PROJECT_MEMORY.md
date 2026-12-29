@@ -300,7 +300,8 @@
   1. `fnos/fpk/varmail/cmd/*`、`manifest`、`wizard/*`、`config/*` 必须为 LF 换行符（已通过根目录 `.gitattributes` 锁定）；
   2. Windows 上 `fnpack build` 后必须执行 `go run ./fnos/tools/fixfpk/main.go` 修正外层权限位（签名包保持 `app.tgz`/`manifest`/`META-INF/*` 逐字节不变，不破坏开发者签名）；
   3. 图标必须满幅绘制（无外圈透明留白）；`manifest` 的 `desc` 支持 `<br>` / `<b>` HTML 排版；
-  4. 数据目录（`varmail.db`、`key.secret`、`varmail.log`）位于 fnOS 应用 var 目录，升级默认保留，卸载时由 `wizard/uninstall` 让用户选择保留或彻底清除。
+  4. **应用介绍与更新说明编写规则（用户 2026-12-29 指定，必须遵守）**：面向终端用户编写 `manifest`（`desc`、`changelog`）和 `docs/store/app-intro.txt`，只写用户可直接感知的功能新增、体验优化与问题修复，**不写底层实现原理、技术术语或审核整改细节**（如协议栈/IPv4 监听、GitHub API/CDN/多镜像机制、内部实现方式等）；
+  5. 数据目录（`varmail.db`、`key.secret`、`varmail.log`）位于 fnOS 应用 var 目录，升级默认保留，卸载时由 `wizard/uninstall` 让用户选择保留或彻底清除。
 
 ### 4. 飞牛打包历史变更记录（迁移自原 `VarMail-fnOS/PROJET_MEMORY.md`）
 - **2026-12-10**：初始化飞牛打包工程；重写应用中心介绍文案（`docs/store/app-intro.txt`）与 4 张 1920×1080 宣传图；使用开发者证书签名打包并通过 `fixfpk` 修正外层脚本权限位。
