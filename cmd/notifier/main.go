@@ -45,6 +45,12 @@ func main() {
 	if err := registerAppUserModelID(); err != nil {
 		log.Printf("注册通知应用标识失败：%v", err)
 	}
+	// 若配置已开启开机自启，启动时自动校正注册表路径（兼容程序重命名/升级/移动目录）。
+	if cfg.Autostart {
+		if err := setAutostart(true); err != nil {
+			log.Printf("同步开机自启失败：%v", err)
+		}
+	}
 
 	if err := runTray(cfg); err != nil {
 		log.Fatal(err)

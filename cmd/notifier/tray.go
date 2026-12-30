@@ -86,7 +86,16 @@ func runTray(cfg *notifiercore.Config) error {
 	}
 	defer app.ni.Dispose()
 
-	app.ni.SetVisible(true)
+	// 开机自启时 Explorer 托盘可能尚未就绪，短暂重试避免图标注册失败。
+	for i := 0; i < 10; i++ {
+		if err := app.ni.SetVisible(true); err == nil {
+			break
+		} else if i == 9 {
+			log.Printf("托盘图标显示失败：%v", err)
+		} else {
+			time.Sleep(500 * time.Millisecond)
+		}
+	}
 	app.restartStream()
 	app.startUnreadPoll()
 	app.checkClientUpdate()
