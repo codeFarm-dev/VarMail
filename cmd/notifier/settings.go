@@ -1,12 +1,13 @@
 //go:build windows
 
-// 自绘设置窗口：与托盘菜单同一套卡片式视觉——白底圆角卡片、自绘标题栏
-// （品牌 logo + 标题 + 关闭按钮，可拖动窗口）、品牌色主按钮 + 描边幽灵按钮。
-// 输入行仍用原生 LineEdit/CheckBox（输入法与选词体验），窗口框架与按钮全自绘。
-// 窗口尺寸固定（无边框不可拉伸）；Esc 关闭、Enter 保存。
+// 自绘设置窗口：现代卡片式视觉——纯净白底 + 柔和浅灰底栏、自绘标题栏
+// （品牌 logo + 标题 + 矢量关闭按钮，可拖动窗口）、品牌色主按钮 + 描边次级按钮。
+// 输入框使用原生 LineEdit/CheckBox（保障输入法与选词体验），支持 Tab / Shift+Tab
+// 在输入框与复选框间顺序切换、Enter 保存、Esc 关闭，并屏蔽原生单行编辑框按键提示音。
 package main
 
 import (
+	"syscall"
 	"time"
 
 	"github.com/lxn/walk"
@@ -22,15 +23,50 @@ type cbtnState struct {
 	pressed bool
 }
 
-// 设置窗口专用配色（与菜单同一视觉体系）。
+// 设置窗口配色（亮色卡片风，与网页端和托盘菜单统一）。
 var (
-	clrWhite       = walk.RGB(0xFF, 0xFF, 0xFF)
-	clrBtnBorder   = walk.RGB(0xDC, 0xE1, 0xE6) // 幽灵按钮描边
-	clrAccentHover = walk.RGB(0x0A, 0x76, 0x67) // 主按钮悬停
-	clrAccentPress = walk.RGB(0x08, 0x63, 0x57) // 主按钮按下
-	clrOK          = walk.RGB(0x0B, 0x84, 0x72) // 结果行-成功
-	clrErr         = walk.RGB(0xD8, 0x54, 0x3D) // 结果行-失败
+	clrWhite          = walk.RGB(0xFF, 0xFF, 0xFF)
+	clrCardBg         = walk.RGB(0xFF, 0xFF, 0xFF) // 卡片主体底色
+	clrFooterBg       = walk.RGB(0xF5, 0xF7, 0xFA) // 底部操作栏底色
+	clrDivider        = walk.RGB(0xE8, 0xED, 0xF2) // 分隔线
+	clrLabel          = walk.RGB(0x47, 0x55, 0x69) // 表单标签文字
+	clrBtnBg          = walk.RGB(0xFF, 0xFF, 0xFF) // 次级按钮底色
+	clrBtnHoverBg     = walk.RGB(0xED, 0xF2, 0xF7) // 次级按钮悬停底色
+	clrBtnPressBg     = walk.RGB(0xE2, 0xE8, 0xF0) // 次级按钮按下底色
+	clrBtnBorder      = walk.RGB(0xD4, 0xDC, 0xE4) // 次级按钮描边
+	clrAccentHover    = walk.RGB(0x09, 0x73, 0x64) // 主按钮悬停
+	clrAccentPress    = walk.RGB(0x07, 0x5F, 0x52) // 主按钮按下
+	clrCloseHoverBg   = walk.RGB(0xEE, 0xF2, 0xF6) // 标题栏关闭按钮悬停底色
+	clrOK             = walk.RGB(0x0B, 0x84, 0x72) // 结果行-成功
+	clrErr            = walk.RGB(0xD8, 0x54, 0x3D) // 结果行-失败
 )
+
+var (
+	procMoveToEx          = syscall.NewLazyDLL("gdi32.dll").NewProc("MoveToEx")
+	procLineTo            = syscall.NewLazyDLL("gdi32.dll").NewProc("LineTo")
+	procSetWindowSubclass = syscall.NewLazyDLL("comctl32.dll").NewProc("SetWindowSubclass")
+	procDefSubclassProc   = syscall.NewLazyDLL("comctl32.dll").NewProc("DefSubclassProc")
+)
+
+const (
+	wmChar              = 0x0102
+	editNavSubclassID   = 0x564D01 // "VM\x01"
+	settingsFontFamily  = "Microsoft YaHei UI"
+)
+
+// editNavSubclassProc 屏蔽单行 Win32 EDIT 在按下 Tab / Enter / Esc 时由 WM_CHAR 触发的系统提示音，
+// 按键动作本身由 KeyDown 统一处理。
+var editNavSubclassProc = syscall.NewCallback(func(hwnd, msg, wParam, lParam, uIdSubclass, dwRefData uintptr) uintptr {
+	if msg == wmChar && (wParam == '\t' || wParam == '\r' || wParam == 0x1b) {
+		return 0
+	}
+	ret, _, _ := procDefSubclassProc.Call(hwnd, msg, wParam, lParam)
+	return ret
+})
+
+func suppressEditNavBeep(hwnd win.HWND) {
+	_, _, _ = procSetWindowSubclass.Call(uintptr(hwnd), editNavSubclassProc, editNavSubclassID, 0)
+}
 
 // settingsUI 是常驻复用的设置窗口（首次打开时创建，之后 Show/Hide 复用）。
 type settingsUI struct {
@@ -41,12 +77,15 @@ type settingsUI struct {
 	autostartCB              *walk.CheckBox
 	resultLB                 *walk.Label
 	titleCw                  *walk.CustomWidget
+	bodyComp, footerComp     *walk.Composite
 
 	saveCw, testCw, cancelCw *walk.CustomWidget
 	saveSt, testSt, cancelSt cbtnState
 	xHover                   bool // 标题栏关闭按钮悬停态
 
-	font     *walk.Font // 9pt 正文
+	focusOrder []walk.Widget
+
+	font     *walk.Font // 9pt 按钮/辅助文字
 	fontBold *walk.Font // 10pt 标题
 	brand    *walk.Icon // 标题栏 logo
 
@@ -86,7 +125,7 @@ func (st *settingsUI) loadValues() {
 	st.serverLE.SetText(st.app.cfg.Server)
 	st.userLE.SetText(st.app.cfg.Username)
 	st.passLE.SetText(pass)
-	st.autostartCB.SetChecked(st.app.cfg.Autostart)
+	st.autostartCB.SetChecked(st.app.cfg.Autostart && isAutostart())
 	st.setResult("", menuClrInk2)
 	st.saveSt, st.testSt, st.cancelSt = cbtnState{}, cbtnState{}, cbtnState{}
 	st.xHover = false
@@ -99,8 +138,6 @@ func (st *settingsUI) setResult(text string, clr walk.Color) {
 }
 
 // contentMinHeight 返回当前布局内容所需的最小外框高度（原生像素）。
-// walk 表单约束窗口大小时用的是同一棵布局树（FormBase.SetBoundsPixels），
-// 因此这里测得的高度与实际布局结果一致。
 func (st *settingsUI) contentMinHeight() int {
 	item := walk.CreateLayoutItemsForContainer(st.mw)
 	client := item.MinSizeForSize(walk.Size{Width: st.w, Height: 0})
@@ -118,10 +155,8 @@ func (st *settingsUI) centerAndShow() {
 	win.SetForegroundWindow(hwnd)
 	applyMenuRoundCorners(hwnd, int32(st.w), int32(st.h))
 	st.open = true
-	st.serverLE.SetFocus()
-	// fitHeight 的预显示测量偏小（原生控件度量未就绪），窗口先按近似高度显示；
-	// walk 首次布局异步完成后度量才准确，届时收紧到真实内容高度（只改高度，
-	// 位置不变），避免窗口底部留大片空白或结果行被压缩。
+	_ = st.serverLE.SetFocus()
+	// walk 首次布局异步完成后原生控件度量才稳定，收紧到真实内容高度。
 	time.AfterFunc(100*time.Millisecond, func() {
 		st.mw.Synchronize(func() {
 			if !st.open {
@@ -148,60 +183,104 @@ func (st *settingsUI) create() error {
 		AssignTo:   &st.mw,
 		Title:      "万脉邮件提醒 · 设置",
 		Visible:    false,
-		Font:       Font{Family: "Segoe UI", PointSize: 9},
-		Background: SolidColorBrush{Color: menuClrBg},
+		Font:       Font{Family: settingsFontFamily, PointSize: 9},
+		Background: SolidColorBrush{Color: clrCardBg},
 		Layout:     VBox{MarginsZero: true, Spacing: 0},
 		Children: []Widget{
-			// 自绘标题栏：logo + 标题 + 关闭按钮，可拖动窗口
+			// 自绘标题栏：logo + 标题 + 矢量关闭按钮，可拖动窗口
 			CustomWidget{
 				AssignTo:    &st.titleCw,
-				MinSize:     Size{Height: 48},
-				MaxSize:     Size{Height: 48},
+				MinSize:     Size{Height: 52},
+				MaxSize:     Size{Height: 52},
 				PaintMode:   PaintBuffered,
 				PaintPixels: st.paintTitle,
 				OnMouseMove: st.titleMouseMove,
 				OnMouseDown: st.titleMouseDown,
 			},
+			// 表单主体区：分组间距清晰，标签与输入框紧密配对
 			Composite{
+				AssignTo:   &st.bodyComp,
+				Background: SolidColorBrush{Color: clrCardBg},
 				Layout: VBox{
-					Margins: Margins{Left: 26, Top: 18, Right: 26, Bottom: 22},
-					Spacing: 8,
+					Margins: Margins{Left: 26, Top: 18, Right: 26, Bottom: 12},
+					Spacing: 12,
 				},
+				OnMouseMove: func(_, _ int, _ walk.MouseButton) { st.clearHovers() },
 				Children: []Widget{
-					Label{Text: "服务器地址（IP:端口）", TextColor: menuClrInk2},
-					LineEdit{AssignTo: &st.serverLE, CueBanner: "例如 varmail.codefarm.site 或 192.168.1.10:8947"},
-					Label{Text: "用户名", TextColor: menuClrInk2},
-					LineEdit{AssignTo: &st.userLE},
-					Label{Text: "密码", TextColor: menuClrInk2},
-					LineEdit{AssignTo: &st.passLE, PasswordMode: true},
-					// walk 布局对按钮类控件（无横向贪婪标志）默认水平居中放置，
-					// 设置界面应左对齐（AlignHNearVNear = 左对齐）
-					CheckBox{AssignTo: &st.autostartCB, Text: "随系统启动", Alignment: AlignHNearVNear},
-					// 结果行用固定高度容器承载：walk 布局会跳过理想尺寸为 0×0 且
-					// 无布局标志的项，裸 Label 空文本时（ideal 0×0）会被整体移出
-					// 布局导致按钮行跳动；Composite 自带 Growable 标志且行高恒定。
-					// 容器默认水平居中，需显式左对齐与上方控件对齐。
 					Composite{
-						MinSize:   Size{Height: 15},
-						MaxSize:   Size{Height: 15},
+						Layout: VBox{MarginsZero: true, Spacing: 5},
+						Children: []Widget{
+							Label{Text: "服务器地址", TextColor: clrLabel},
+							LineEdit{
+								AssignTo:  &st.serverLE,
+								Font:      Font{Family: settingsFontFamily, PointSize: 9},
+								MinSize:   Size{Height: 28},
+								CueBanner: "例如 https://mail.example.com 或 192.0.2.1:8947",
+							},
+						},
+					},
+					Composite{
+						Layout: VBox{MarginsZero: true, Spacing: 5},
+						Children: []Widget{
+							Label{Text: "用户名", TextColor: clrLabel},
+							LineEdit{
+								AssignTo:  &st.userLE,
+								Font:      Font{Family: settingsFontFamily, PointSize: 9},
+								MinSize:   Size{Height: 28},
+								CueBanner: "请输入登录用户名",
+							},
+						},
+					},
+					Composite{
+						Layout: VBox{MarginsZero: true, Spacing: 5},
+						Children: []Widget{
+							Label{Text: "密码", TextColor: clrLabel},
+							LineEdit{
+								AssignTo:     &st.passLE,
+								Font:         Font{Family: settingsFontFamily, PointSize: 9},
+								MinSize:      Size{Height: 28},
+								PasswordMode: true,
+								CueBanner:    "请输入登录密码",
+							},
+						},
+					},
+					CheckBox{
+						AssignTo:  &st.autostartCB,
+						Text:      "开机时随系统自动启动",
+						Alignment: AlignHNearVNear,
+					},
+					// 固定高度结果反馈行，避免空文本时布局跳动
+					Composite{
+						MinSize:   Size{Height: 18},
+						MaxSize:   Size{Height: 18},
 						Alignment: AlignHNearVNear,
 						Layout:    HBox{MarginsZero: true},
 						Children: []Widget{
 							Label{AssignTo: &st.resultLB, Text: "", TextColor: menuClrInk2},
 						},
 					},
-					// 按钮行紧跟内容；窗口高度按内容自适应（contentMinHeight + 显示后收紧）
-					Composite{
-						MinSize: Size{Height: 32},
-						MaxSize: Size{Height: 32},
-						Layout:  HBox{MarginsZero: true, Spacing: 8},
-						Children: []Widget{
-							st.customBtn(&testCw, &st.testSt, "测试连接", false, st.testConn),
-							HSpacer{},
-							st.customBtn(&cancelCw, &st.cancelSt, "取 消", false, st.close),
-							st.customBtn(&saveCw, &st.saveSt, "保存并连接", true, st.saveAndConnect),
-						},
-					},
+				},
+			},
+			// 底部操作栏顶部分隔线
+			Composite{
+				MinSize:    Size{Height: 1},
+				MaxSize:    Size{Height: 1},
+				Background: SolidColorBrush{Color: clrDivider},
+				Layout:     HBox{MarginsZero: true},
+			},
+			// 底部操作栏：柔和浅灰底色 + 圆角按钮
+			Composite{
+				AssignTo:    &st.footerComp,
+				Background:  SolidColorBrush{Color: clrFooterBg},
+				MinSize:     Size{Height: 58},
+				MaxSize:     Size{Height: 58},
+				Layout:      HBox{Margins: Margins{Left: 26, Top: 12, Right: 26, Bottom: 12}, Spacing: 8},
+				OnMouseMove: func(_, _ int, _ walk.MouseButton) { st.clearHovers() },
+				Children: []Widget{
+					st.customBtn(&testCw, &st.testSt, "测试连接", false, st.testConn),
+					HSpacer{},
+					st.customBtn(&cancelCw, &st.cancelSt, "取消", false, st.close),
+					st.customBtn(&saveCw, &st.saveSt, "保存并连接", true, st.saveAndConnect),
 				},
 			},
 		},
@@ -211,68 +290,130 @@ func (st *settingsUI) create() error {
 	}
 	st.saveCw, st.testCw, st.cancelCw = saveCw, testCw, cancelCw
 
-	// 无边框卡片窗：去标题栏边框，不进任务栏/Alt-Tab
+	// 无边框卡片窗：去标题栏边框，不进任务栏/Alt-Tab，保留 WS_EX_CONTROLPARENT 以支持子控件焦点导航
 	hwnd := st.mw.Handle()
 	win.SetWindowLongPtr(hwnd, win.GWL_STYLE, uintptr(win.WS_POPUP))
-	win.SetWindowLongPtr(hwnd, win.GWL_EXSTYLE, uintptr(win.WS_EX_TOOLWINDOW))
+	win.SetWindowLongPtr(hwnd, win.GWL_EXSTYLE, uintptr(win.WS_EX_TOOLWINDOW|win.WS_EX_CONTROLPARENT))
 	win.SetWindowPos(hwnd, 0, 0, 0, 0, 0,
 		win.SWP_NOMOVE|win.SWP_NOSIZE|win.SWP_NOZORDER|win.SWP_FRAMECHANGED)
 
 	st.s = float64(st.mw.DPI()) / 96.0
-	st.w = int(380 * st.s)
-	// 显示前原生控件（复选框等）主题度量未就绪，此高度是近似值；
-	// centerAndShow 在首次布局完成后会按真实最小高度再收紧一次。
+	st.w = int(416 * st.s)
 	st.h = st.contentMinHeight()
-	st.font, _ = walk.NewFont("Segoe UI", 9, 0)
-	st.fontBold, _ = walk.NewFont("Segoe UI", 10, walk.FontBold)
+	st.font, _ = walk.NewFont(settingsFontFamily, 9, 0)
+	st.fontBold, _ = walk.NewFont(settingsFontFamily, 10, walk.FontBold)
 
-	st.mw.KeyDown().Attach(func(key walk.Key) {
+	st.focusOrder = []walk.Widget{st.serverLE, st.userLE, st.passLE, st.autostartCB}
+	st.bindKeyboard()
+	return nil
+}
+
+// bindKeyboard 绑定 Tab / Shift+Tab 焦点切换、Enter 保存、Esc 关闭，并静音编辑框按键提示音。
+func (st *settingsUI) bindKeyboard() {
+	handleKey := func(key walk.Key) {
 		switch key {
+		case walk.KeyTab:
+			if walk.ShiftDown() {
+				st.moveFocus(-1)
+			} else {
+				st.moveFocus(1)
+			}
 		case walk.KeyEscape:
 			st.close()
 		case walk.KeyReturn:
 			st.saveAndConnect()
 		}
-	})
-	return nil
+	}
+
+	st.mw.KeyDown().Attach(handleKey)
+	for _, w := range st.focusOrder {
+		w.KeyDown().Attach(handleKey)
+	}
+	suppressEditNavBeep(st.serverLE.Handle())
+	suppressEditNavBeep(st.userLE.Handle())
+	suppressEditNavBeep(st.passLE.Handle())
+}
+
+// moveFocus 按 focusOrder 顺序切换焦点（delta=+1 下一项，-1 上一项）。
+func (st *settingsUI) moveFocus(delta int) {
+	if len(st.focusOrder) == 0 {
+		return
+	}
+	cur := win.GetFocus()
+	idx := -1
+	for i, w := range st.focusOrder {
+		if w.Handle() == cur {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		idx = 0
+	} else {
+		idx = (idx + delta + len(st.focusOrder)) % len(st.focusOrder)
+	}
+	target := st.focusOrder[idx]
+	_ = target.SetFocus()
+	if le, ok := target.(*walk.LineEdit); ok {
+		le.SetTextSelection(0, -1)
+	}
+}
+
+// clearHovers 清除标题栏与所有按钮的悬停态，避免鼠标移出控件后高亮残留。
+func (st *settingsUI) clearHovers() {
+	if st.xHover {
+		st.xHover = false
+		if st.titleCw != nil {
+			_ = st.titleCw.Invalidate()
+		}
+	}
+	reset := func(cw *walk.CustomWidget, s *cbtnState) {
+		if s.hover {
+			s.hover = false
+			if cw != nil {
+				_ = cw.Invalidate()
+			}
+		}
+	}
+	reset(st.testCw, &st.testSt)
+	reset(st.cancelCw, &st.cancelSt)
+	reset(st.saveCw, &st.saveSt)
 }
 
 // ---- 标题栏 ----
 
-// paintTitle 绘制标题栏：底色、logo、标题、关闭按钮（悬停胶囊）。
-// 注意：几何一律用 updateBounds（本控件的实际区域）。canvas.BoundsPixels()
-// 返回的是屏幕尺寸（GetDeviceCaps HORZRES/VERTRES），用它定位会把内容画出控件。
+// paintTitle 绘制标题栏：白底、分隔线、品牌 logo、标题、矢量关闭按钮（悬停圆角胶囊）。
 func (st *settingsUI) paintTitle(canvas *walk.Canvas, b walk.Rectangle) error {
 	s := st.s
-	canvas.FillRectanglePixels(menuBrush(menuClrBg), b)
-	canvas.FillRectanglePixels(menuBrush(menuClrSep),
+	canvas.FillRectanglePixels(menuBrush(clrCardBg), b)
+	canvas.FillRectanglePixels(menuBrush(clrDivider),
 		walk.Rectangle{X: b.X, Y: b.Y + b.Height - 1, Width: b.Width, Height: 1})
 
 	logo := int(22 * s)
+	padL := int(22 * s)
 	_ = canvas.DrawImageStretched(st.brand, walk.Rectangle{
-		X: b.X + int(18*s), Y: b.Y + (b.Height-logo)/2, Width: logo, Height: logo,
+		X: b.X + padL, Y: b.Y + (b.Height-logo)/2, Width: logo, Height: logo,
 	})
-	// 标题从 logo 右侧起画
 	tb := walk.Rectangle{
-		X: b.X + int(18*s) + logo + int(10*s), Y: b.Y,
-		Width: b.Width - int(28*s) - logo, Height: b.Height,
+		X: b.X + padL + logo + int(10*s), Y: b.Y,
+		Width: b.Width - padL - logo - int(62*s), Height: b.Height,
 	}
 	_ = canvas.DrawTextPixels("万脉邮件提醒 · 设置", st.fontBold, menuClrInk, tb,
 		walk.TextLeft|walk.TextVCenter|walk.TextSingleLine)
 
+	btnSize := int(30 * s)
+	bx := b.X + b.Width - int(14*s) - btnSize
+	by := b.Y + (b.Height-btnSize)/2
 	if st.xHover {
-		fillRoundRectGDI(canvas.HDC(),
-			b.X+b.Width-int(40*s), b.Y+int(8*s), b.X+b.Width-int(8*s), b.Y+b.Height-int(8*s), int(6*s), menuClrHover)
+		fillRoundRectGDI(canvas.HDC(), bx, by, bx+btnSize, by+btnSize, int(6*s), clrCloseHoverBg)
 	}
-	xb := walk.Rectangle{X: b.X + b.Width - int(40*s), Y: b.Y, Width: int(32*s), Height: b.Height}
-	_ = canvas.DrawTextPixels("✕", st.font, menuClrInk2, xb,
-		walk.TextCenter|walk.TextVCenter|walk.TextSingleLine)
+	drawCloseXGDI(canvas.HDC(), bx+btnSize/2, by+btnSize/2, int(4.5*s), menuClrInk2)
 	return nil
 }
 
 // titleMouseMove 跟踪关闭按钮悬停态。
 func (st *settingsUI) titleMouseMove(x, _ int, _ walk.MouseButton) {
-	inX := x >= st.titleCw.WidthPixels()-int(40*st.s)
+	inX := x >= st.titleCw.WidthPixels()-int(48*st.s)
 	if inX != st.xHover {
 		st.xHover = inX
 		_ = st.titleCw.Invalidate()
@@ -284,7 +425,7 @@ func (st *settingsUI) titleMouseDown(x, _ int, button walk.MouseButton) {
 	if button != walk.LeftButton {
 		return
 	}
-	if x >= st.titleCw.WidthPixels()-int(40*st.s) {
+	if x >= st.titleCw.WidthPixels()-int(48*st.s) {
 		st.close()
 		return
 	}
@@ -331,8 +472,8 @@ func (st *settingsUI) customBtn(assign **walk.CustomWidget, s *cbtnState, text s
 	}
 	return CustomWidget{
 		AssignTo:    assign,
-		MinSize:     Size{Width: btnWidth(text, accent), Height: 32},
-		MaxSize:     Size{Width: btnWidth(text, accent), Height: 32},
+		MinSize:     Size{Width: btnWidth(text, accent), Height: 34},
+		MaxSize:     Size{Width: btnWidth(text, accent), Height: 34},
 		PaintMode:   PaintBuffered,
 		PaintPixels: st.paintBtn(s, text, accent),
 		OnMouseMove: moveH,
@@ -343,20 +484,21 @@ func (st *settingsUI) customBtn(assign **walk.CustomWidget, s *cbtnState, text s
 
 func btnWidth(text string, accent bool) int {
 	if accent {
-		return 116
+		return 112
 	}
 	if text == "测试连接" {
-		return 96
+		return 94
 	}
-	return 88
+	return 76
 }
 
-// paintBtn 生成按钮绘制函数：主按钮品牌实底，幽灵按钮描边白底。
-// 几何用 updateBounds（控件实际区域），不能用 canvas.BoundsPixels()（屏幕尺寸）。
+// paintBtn 生成按钮绘制函数：先用底栏背景色填充全区（消除双缓冲圆角黑边），
+// 再用单次 GDI RoundRect 绘制实底或描边圆角按钮。
 func (st *settingsUI) paintBtn(s *cbtnState, text string, accent bool) walk.PaintFunc {
 	return func(canvas *walk.Canvas, b walk.Rectangle) error {
+		canvas.FillRectanglePixels(menuBrush(clrFooterBg), b)
 		hdc := canvas.HDC()
-		r := int(8 * st.s)
+		r := int(7 * st.s)
 		if accent {
 			clr := menuClrAccent
 			if s.pressed {
@@ -364,22 +506,50 @@ func (st *settingsUI) paintBtn(s *cbtnState, text string, accent bool) walk.Pain
 			} else if s.hover {
 				clr = clrAccentHover
 			}
-			fillRoundRectGDI(hdc, b.X, b.Y, b.X+b.Width, b.Y+b.Height, r, clr)
+			drawRoundRectBorderGDI(hdc, b.X, b.Y, b.X+b.Width, b.Y+b.Height, r, clr, clr)
 			_ = canvas.DrawTextPixels(text, st.font, clrWhite, b,
 				walk.TextCenter|walk.TextVCenter|walk.TextSingleLine)
 			return nil
 		}
-		// 描边样式：先画边框色整块，再内缩 1px 画底色
-		fillRoundRectGDI(hdc, b.X, b.Y, b.X+b.Width, b.Y+b.Height, r, clrBtnBorder)
-		bg := menuClrBg
-		if s.hover || s.pressed {
-			bg = menuClrHover
+		bg := clrBtnBg
+		if s.pressed {
+			bg = clrBtnPressBg
+		} else if s.hover {
+			bg = clrBtnHoverBg
 		}
-		fillRoundRectGDI(hdc, b.X+1, b.Y+1, b.X+b.Width-1, b.Y+b.Height-1, r, bg)
+		drawRoundRectBorderGDI(hdc, b.X, b.Y, b.X+b.Width, b.Y+b.Height, r, bg, clrBtnBorder)
 		_ = canvas.DrawTextPixels(text, st.font, menuClrInk, b,
 			walk.TextCenter|walk.TextVCenter|walk.TextSingleLine)
 		return nil
 	}
+}
+
+// drawRoundRectBorderGDI 单次绘制带 1px 描边的圆角矩形，避免双层叠画的边缘锯齿与偏移。
+func drawRoundRectBorderGDI(hdc win.HDC, x1, y1, x2, y2, r int, fillClr, borderClr walk.Color) {
+	hbr, _, _ := procCreateSolidBrush.Call(uintptr(uint32(fillClr)))
+	hpen, _, _ := procCreatePen.Call(win.PS_SOLID, 1, uintptr(uint32(borderClr)))
+	oldBr := win.SelectObject(hdc, win.HGDIOBJ(hbr))
+	oldPen := win.SelectObject(hdc, win.HGDIOBJ(hpen))
+	procRoundRect.Call(uintptr(hdc), uintptr(x1), uintptr(y1), uintptr(x2), uintptr(y2), uintptr(2*r), uintptr(2*r))
+	win.SelectObject(hdc, oldBr)
+	win.SelectObject(hdc, oldPen)
+	win.DeleteObject(win.HGDIOBJ(hbr))
+	win.DeleteObject(win.HGDIOBJ(hpen))
+}
+
+// drawCloseXGDI 用矢量线段绘制居中的关闭图标 ×。
+func drawCloseXGDI(hdc win.HDC, cx, cy, half int, clr walk.Color) {
+	if half < 4 {
+		half = 4
+	}
+	hpen, _, _ := procCreatePen.Call(win.PS_SOLID, 1, uintptr(uint32(clr)))
+	oldPen := win.SelectObject(hdc, win.HGDIOBJ(hpen))
+	procMoveToEx.Call(uintptr(hdc), uintptr(cx-half), uintptr(cy-half), 0)
+	procLineTo.Call(uintptr(hdc), uintptr(cx+half+1), uintptr(cy+half+1))
+	procMoveToEx.Call(uintptr(hdc), uintptr(cx+half), uintptr(cy-half), 0)
+	procLineTo.Call(uintptr(hdc), uintptr(cx-half-1), uintptr(cy+half+1))
+	win.SelectObject(hdc, oldPen)
+	win.DeleteObject(win.HGDIOBJ(hpen))
 }
 
 // ---- 业务动作 ----

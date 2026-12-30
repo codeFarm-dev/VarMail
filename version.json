@@ -1,12 +1,12 @@
 {
-  "version": "1.1.0.1",
-  "notes": "优化 Windows 桌面提醒通知标题为「万脉邮箱」并在标题左侧显示品牌小图标",
+  "version": "1.1.0.2",
+  "notes": "优化桌面端服务器设置界面视觉（修复按钮圆角黑边与字体排版）、支持 Tab/Shift+Tab 切换输入框，并修复程序更新或移动路径后开机自启失效问题",
   "proxies": [
     "https://ghfast.top/",
     "https://ghproxy.net/",
     "https://gh-proxy.com/"
   ],
   "assets": {
-    "windows_amd64": "https://github.com/codeFarm-dev/VarMail/releases/download/v1.1.0.1/varmail-notifier-windows-amd64.exe"
+    "windows_amd64": "https://github.com/codeFarm-dev/VarMail/releases/download/v1.1.0.2/varmail-notifier-windows-amd64.exe"
   }
 }

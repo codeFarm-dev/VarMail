@@ -268,6 +268,11 @@
   4) **移除邮件列表悬浮快捷按钮**（版本号保持 `1.1.0.1` / fnOS `1.1.0-1`）：删除 `web/static/js/app.js` 中 `.mi-hover-acts` 渲染及 `[data-hact]` 点击逻辑，删除 `web/static/css/app.css` 对应样式，`web/index.html` 缓存参数升为 `v=20261229d`，并重新打包双架构 `.fpk`。
   5) **修复客户端版本检测被 jsDelivr CDN 长缓存卡住的问题**（Server 升至 `1.1.0.2`，Notifier `1.1.0.1`，fnOS `1.1.0-2`）：`internal/api/client_release.go` 改为优先查询 GitHub Releases API（`/releases/latest`）实时获取最新已发布客户端与附件，失败再回退 `raw.githubusercontent.com` → `jsdelivr` → 内置兜底；同步在 GitHub 发布 `v1.1.0.1` Release 并上传 `varmail-notifier-windows-amd64.exe`，同时刷新 jsDelivr 缓存。
 
+- 2026-12-30：重构 Windows 桌面提醒客户端服务器设置界面、适配 Tab 键切换并修复开机自启失效（Notifier `1.1.0.2`，Server 保持 `1.1.0.2`）：
+  1) **修复开机自启失效**（`cmd/notifier/autostart_windows.go`、`cmd/notifier/autostart_windows_test.go`、`cmd/notifier/main.go`、`cmd/notifier/tray.go`）：原 `isAutostart()` 仅检查注册表值非空而不比对当前可执行文件路径，导致升级/重命名 exe（如 `varmail-notifier.exe` → `varmail-notifier-windows-amd64.exe`）后注册表仍指向已删除的旧文件且保存设置时不覆盖。现改为严格比对规范化绝对路径并检查 `StartupApproved\Run` 启用态；开启时始终写入当前 exe 路径并恢复被任务管理器禁用的启动项；程序启动时若 `cfg.Autostart=true` 自动自愈同步注册表；托盘图标 `SetVisible(true)` 增加开机初期 Explorer 未就绪重试。
+  2) **重构设置窗口视觉与键盘导航**（`cmd/notifier/settings.go`）：修复 `PaintBuffered` 下自绘按钮未先填充背景导致圆角四角发黑的问题，改用单次 `RoundRect` 描边消除锯齿；统一采用 `Microsoft YaHei UI` 字体、分组表单间距、柔和浅灰底部操作栏与矢量关闭按钮，并将服务器地址占位示例脱敏为 `https://mail.example.com` / `192.0.2.1:8947`；保留 `WS_EX_CONTROLPARENT` 并为全部输入项与复选框绑定 `Tab` / `Shift+Tab` 顺序切换（切换后自动全选输入框文本）、`Enter` 保存、`Esc` 关闭，通过 `comctl32` 子类化静音原生 `EDIT` 按键提示音。
+  3) **版本与发布**：`internal/version/version.go` 的 `Notifier` 与 `version.json` 升至 `1.1.0.2`，编译 `dist/varmail-notifier-windows-amd64.exe`，发布 GitHub Release `v1.1.0.2` 并刷新 jsDelivr 缓存。
+
 ---
 
 ## 飞牛 fnOS 应用打包（原 `VarMail-fnOS` 合并，以后统一在本仓库 `fnos/` 执行）
