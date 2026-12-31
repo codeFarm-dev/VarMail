@@ -69,6 +69,9 @@ func fillHeaderFields(m *store.Message, h *mail.Header) {
 	if irt, err := h.MsgIDList("In-Reply-To"); err == nil && len(irt) > 0 {
 		m.InReplyTo = irt[0]
 	}
+	if refs, err := h.MsgIDList("References"); err == nil && len(refs) > 0 {
+		m.References = refs
+	}
 	m.ToList = readAddressHeader(h, "To")
 	m.CcList = readAddressHeader(h, "Cc")
 	if from := readAddressHeader(h, "From"); len(from) > 0 {

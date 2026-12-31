@@ -114,6 +114,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/accounts/{id}/folders/empty", s.requireAuth(s.emptyFolder))
 	mux.HandleFunc("GET /api/accounts/{id}/messages", s.requireAuth(s.listMessages))
 	mux.HandleFunc("GET /api/accounts/{id}/message", s.requireAuth(s.getMessage))
+	mux.HandleFunc("GET /api/accounts/{id}/thread", s.requireAuth(s.getThread))
 	mux.HandleFunc("GET /api/accounts/{id}/raw", s.requireAuth(s.getRawMessage))
 	mux.HandleFunc("GET /api/accounts/{id}/attachment", s.requireAuth(s.getAttachment))
 	mux.HandleFunc("GET /api/accounts/{id}/attachments.zip", s.requireAuth(s.downloadAttachmentsZip))
@@ -764,8 +765,33 @@ func (s *Server) listMessages(w http.ResponseWriter, r *http.Request) {
 	if msgs == nil {
 		msgs = []*store.Message{}
 	}
+	if r.URL.Query().Get("thread") == "1" {
+		_ = s.st.FillThreadCounts(msgs)
+	}
 	s.applyContactNames(userFrom(r).ID, msgs...)
 	writeJSON(w, http.StatusOK, msgs)
+}
+
+func (s *Server) enrichMessageForView(a *store.Account, m *store.Message) {
+	if m == nil {
+		return
+	}
+	if m.BodyHTML != "" && !strings.HasPrefix(m.BodyHTML, `<base target="_blank">`) {
+		m.BodyHTML = `<base target="_blank">` + m.BodyHTML
+	}
+	// 若邮件附带 .ics 日历邀请，尝试解析首个 VEVENT 摘要供前端展示会议卡片。
+	for _, att := range m.Attachments {
+		ct := strings.ToLower(att.ContentType)
+		fn := strings.ToLower(att.Filename)
+		if strings.Contains(ct, "calendar") || strings.HasSuffix(fn, ".ics") {
+			if _, _, data, ferr := s.mgr.FetchAttachment(a, m.Mailbox, m.UID, att.Part); ferr == nil {
+				if inv := mailbox.ParseICS(data); inv != nil {
+					m.ICSInvite = inv
+					break
+				}
+			}
+		}
+	}
 }
 
 func (s *Server) getMessage(w http.ResponseWriter, r *http.Request) {
@@ -785,24 +811,58 @@ func (s *Server) getMessage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, err)
 		return
 	}
-	if m.BodyHTML != "" {
-		m.BodyHTML = `<base target="_blank">` + m.BodyHTML
-	}
-	// 若邮件附带 .ics 日历邀请，尝试解析首个 VEVENT 摘要供前端展示会议卡片。
-	for _, att := range m.Attachments {
-		ct := strings.ToLower(att.ContentType)
-		fn := strings.ToLower(att.Filename)
-		if strings.Contains(ct, "calendar") || strings.HasSuffix(fn, ".ics") {
-			if _, _, data, ferr := s.mgr.FetchAttachment(a, mailboxName, uint32(uid), att.Part); ferr == nil {
-				if inv := mailbox.ParseICS(data); inv != nil {
-					m.ICSInvite = inv
-					break
-				}
-			}
-		}
-	}
+	s.enrichMessageForView(a, m)
 	s.applyContactNames(userFrom(r).ID, m)
 	writeJSON(w, http.StatusOK, m)
+}
+
+// getThread 返回与指定邮件属于同一往来会话的全部本地缓存邮件（跨文件夹，按时间正序旧 → 新）。
+// 最新一封（及锚点邮件若尚未缓存正文）会按需拉取正文；其余历史邮件若本地已缓存正文则一并返回，
+// 未缓存正文的在前端用户点击展开时再按需加载。
+func (s *Server) getThread(w http.ResponseWriter, r *http.Request) {
+	a := s.accountFromRequest(w, r)
+	if a == nil {
+		return
+	}
+	mailboxName := strings.TrimSpace(r.URL.Query().Get("mailbox"))
+	uid, err := parseUID(r)
+	if mailboxName == "" || err != nil {
+		writeError(w, http.StatusBadRequest, errors.New("mailbox 与 uid 参数必填"))
+		return
+	}
+
+	msgs, err := s.st.ListThreadMessages(a.ID, mailboxName, uint32(uid))
+	if err != nil {
+		// 本地未命中时回退打开单封
+		m, oerr := s.mgr.OpenMessage(a, mailboxName, uint32(uid))
+		if oerr != nil {
+			writeError(w, http.StatusBadGateway, oerr)
+			return
+		}
+		msgs = []*store.Message{m}
+	}
+	if len(msgs) == 0 {
+		writeError(w, http.StatusNotFound, errors.New("未找到该邮件"))
+		return
+	}
+
+	// 确保最新一封邮件的正文已加载，便于右侧会话视图直接展开阅读
+	lastIdx := len(msgs) - 1
+	if !msgs[lastIdx].BodyLoaded {
+		if loaded, lerr := s.mgr.OpenMessage(a, msgs[lastIdx].Mailbox, msgs[lastIdx].UID); lerr == nil && loaded != nil {
+			msgs[lastIdx] = loaded
+		}
+	}
+	// 对已缓存正文的邮件补全 HTML base 标签与 .ics 解析
+	for _, m := range msgs {
+		if m.BodyLoaded {
+			s.enrichMessageForView(a, m)
+		}
+	}
+	s.applyContactNames(userFrom(r).ID, msgs...)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"messages": msgs,
+	})
 }
 
 // applyContactNames 用通讯录姓名覆盖消息地址的显示名（仅展示层，不回写库存的原始值）。
@@ -984,6 +1044,10 @@ func (s *Server) starred(w http.ResponseWriter, r *http.Request) {
 	if msgs == nil {
 		msgs = []*store.Message{}
 	}
+	if r.URL.Query().Get("thread") == "1" {
+		_ = s.st.FillThreadCounts(msgs)
+	}
+	s.applyContactNames(userFrom(r).ID, msgs...)
 	writeJSON(w, http.StatusOK, msgs)
 }
 

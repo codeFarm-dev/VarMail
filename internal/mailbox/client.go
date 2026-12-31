@@ -1303,6 +1303,9 @@ func messageFromFetch(buf *imapclient.FetchMessageBuffer, accountID int64, name 
 		}
 		m.Subject = decodeWord(env.Subject)
 		m.MessageID = env.MessageID
+		if len(env.InReplyTo) > 0 {
+			m.InReplyTo = env.InReplyTo[0]
+		}
 		if len(env.From) > 0 {
 			m.FromName = decodeWord(env.From[0].Name)
 			m.FromAddr = env.From[0].Addr()

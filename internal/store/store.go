@@ -107,15 +107,17 @@ CREATE TABLE IF NOT EXISTS messages (
     body_text    TEXT NOT NULL DEFAULT '',
     body_html    TEXT NOT NULL DEFAULT '',
     attachments  TEXT NOT NULL DEFAULT '[]',
-    has_attach   INTEGER NOT NULL DEFAULT 0,
-    in_reply_to  TEXT NOT NULL DEFAULT '',
-    message_id   TEXT NOT NULL DEFAULT '',
-    body_loaded  INTEGER NOT NULL DEFAULT 0,
-    updated_at   INTEGER NOT NULL DEFAULT 0,
+    has_attach     INTEGER NOT NULL DEFAULT 0,
+    in_reply_to    TEXT NOT NULL DEFAULT '',
+    message_id     TEXT NOT NULL DEFAULT '',
+    references_ids TEXT NOT NULL DEFAULT '',
+    body_loaded    INTEGER NOT NULL DEFAULT 0,
+    updated_at     INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (account_id, mailbox, uid)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_date ON messages(account_id, mailbox, date);
 CREATE INDEX IF NOT EXISTS idx_messages_msgid ON messages(account_id, message_id);
+CREATE INDEX IF NOT EXISTS idx_messages_inreplyto ON messages(account_id, in_reply_to);
 
 CREATE TABLE IF NOT EXISTS contacts (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -245,6 +247,13 @@ CREATE INDEX IF NOT EXISTS idx_mail_rules_user ON mail_rules(user_id);
 			return err
 		}
 	}
+	// 旧库迁移：messages 表补充 references_ids 列（会话关联用 References 邮件头）
+	if !s.hasColumn("messages", "references_ids") {
+		if _, err := s.db.Exec(`ALTER TABLE messages ADD COLUMN references_ids TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	_, _ = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_inreplyto ON messages(account_id, in_reply_to)`)
 	return nil
 }
 
@@ -664,8 +673,8 @@ func (s *Store) UpsertMessages(msgs []*Message) error {
 	stmt, err := tx.Prepare(`INSERT INTO messages
 (account_id, mailbox, uid, subject, from_name, from_addr, to_list, cc_list, date, size,
  seen, flagged, answered, draft, preview, body_text, body_html, attachments, has_attach,
- in_reply_to, message_id, body_loaded, updated_at)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+ in_reply_to, message_id, references_ids, body_loaded, updated_at)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(account_id, mailbox, uid) DO UPDATE SET
  subject=excluded.subject, from_name=excluded.from_name, from_addr=excluded.from_addr,
  to_list=excluded.to_list, cc_list=excluded.cc_list, date=excluded.date, size=excluded.size,
@@ -674,7 +683,9 @@ ON CONFLICT(account_id, mailbox, uid) DO UPDATE SET
  body_text=CASE WHEN excluded.body_loaded=1 THEN excluded.body_text ELSE body_text END,
  body_html=CASE WHEN excluded.body_loaded=1 THEN excluded.body_html ELSE body_html END,
  attachments=excluded.attachments, has_attach=excluded.has_attach,
- in_reply_to=excluded.in_reply_to, message_id=excluded.message_id,
+ in_reply_to=CASE WHEN excluded.in_reply_to<>'' THEN excluded.in_reply_to ELSE in_reply_to END,
+ message_id=CASE WHEN excluded.message_id<>'' THEN excluded.message_id ELSE message_id END,
+ references_ids=CASE WHEN excluded.references_ids<>'' THEN excluded.references_ids ELSE references_ids END,
  body_loaded=MAX(body_loaded, excluded.body_loaded), updated_at=excluded.updated_at`)
 	if err != nil {
 		return err
@@ -696,11 +707,12 @@ func writeMessageRow(stmt *sql.Stmt, m *Message) error {
 	toJSON := mustJSON(m.ToList)
 	ccJSON := mustJSON(m.CcList)
 	attJSON := mustJSON(m.Attachments)
+	refsStr := joinReferences(m.References)
 	_, err := stmt.Exec(m.AccountID, m.Mailbox, int64(m.UID), m.Subject, m.FromName, m.FromAddr,
 		toJSON, ccJSON, m.Date.Unix(), m.Size,
 		boolInt(m.Seen), boolInt(m.Flagged), boolInt(m.Answered), boolInt(m.Draft),
 		m.Preview, m.BodyText, m.BodyHTML, attJSON, boolInt(m.HasAttach),
-		m.InReplyTo, m.MessageID, boolInt(m.BodyLoaded), m.UpdatedAt.Unix())
+		m.InReplyTo, m.MessageID, refsStr, boolInt(m.BodyLoaded), m.UpdatedAt.Unix())
 	return err
 }
 
@@ -780,7 +792,7 @@ func (s *Store) ListMessagesFiltered(accountID int64, mailbox, filter string, li
 	}
 	rows, err := s.db.Query(`SELECT account_id, mailbox, uid, subject, from_name, from_addr, to_list, cc_list,
  date, size, seen, flagged, answered, draft, preview, COALESCE(LENGTH(body_html),0)+COALESCE(LENGTH(body_text),0),
- attachments, has_attach, in_reply_to, message_id, body_loaded, updated_at
+ attachments, has_attach, in_reply_to, message_id, references_ids, body_loaded, updated_at
 FROM messages WHERE account_id=? AND mailbox=?`+extra+` ORDER BY date DESC, uid DESC LIMIT ? OFFSET ?`,
 		accountID, mailbox, limit, offset)
 	if err != nil {
@@ -820,7 +832,7 @@ func (s *Store) ListUnifiedMessages(userID int64, kind, filter string, limit, of
 	}
 	q := `SELECT m.account_id, m.mailbox, m.uid, m.subject, m.from_name, m.from_addr, m.to_list, m.cc_list,
  m.date, m.size, m.seen, m.flagged, m.answered, m.draft, m.preview, COALESCE(LENGTH(m.body_html),0)+COALESCE(LENGTH(m.body_text),0),
- m.attachments, m.has_attach, m.in_reply_to, m.message_id, m.body_loaded, m.updated_at
+ m.attachments, m.has_attach, m.in_reply_to, m.message_id, m.references_ids, m.body_loaded, m.updated_at
 FROM messages m WHERE ` + strings.Join(conds, " AND ") + ` ORDER BY m.date DESC, m.uid DESC LIMIT ? OFFSET ?`
 	rows, err := s.db.Query(q, userID, limit, offset)
 	if err != nil {
@@ -910,7 +922,7 @@ func (s *Store) SearchMessages(userID int64, q string, scopes []string, limit in
 
 	query := `SELECT account_id, mailbox, uid, subject, from_name, from_addr, to_list, cc_list,
  date, size, seen, flagged, answered, draft, preview, COALESCE(LENGTH(body_html),0)+COALESCE(LENGTH(body_text),0),
- attachments, has_attach, in_reply_to, message_id, body_loaded, updated_at,
+ attachments, has_attach, in_reply_to, message_id, references_ids, body_loaded, updated_at,
  ` + strings.Join(marks, ", ") + `
 FROM messages WHERE account_id IN (SELECT id FROM accounts WHERE user_id=?)
  AND (` + strings.Join(conds, " OR ") + `)
@@ -926,23 +938,23 @@ ORDER BY date DESC, uid DESC LIMIT ?`
 	for rows.Next() {
 		m := &Message{}
 		var (
-			toJSON, ccJSON, attJSON, preview string
-			dateTS, updatedTS                int64
-			seen, flagged, answered, draft   int
-			hasAttach, bodyLoaded            int
-			bodyLen                          int64
+			toJSON, ccJSON, attJSON, preview, refsStr string
+			dateTS, updatedTS                         int64
+			seen, flagged, answered, draft            int
+			hasAttach, bodyLoaded                     int
+			bodyLen                                   int64
 		)
 		flagVals := make([]int, len(scopes))
 		dst := []any{&m.AccountID, &m.Mailbox, &m.UID, &m.Subject, &m.FromName, &m.FromAddr,
 			&toJSON, &ccJSON, &dateTS, &m.Size, &seen, &flagged, &answered, &draft, &preview, &bodyLen,
-			&attJSON, &hasAttach, &m.InReplyTo, &m.MessageID, &bodyLoaded, &updatedTS}
+			&attJSON, &hasAttach, &m.InReplyTo, &m.MessageID, &refsStr, &bodyLoaded, &updatedTS}
 		for i := range flagVals {
 			dst = append(dst, &flagVals[i])
 		}
 		if err := rows.Scan(dst...); err != nil {
 			return nil, err
 		}
-		fillScanned(m, toJSON, ccJSON, attJSON, preview, dateTS, updatedTS, seen, flagged, answered, draft, hasAttach, bodyLoaded, bodyLen > 0)
+		fillScanned(m, toJSON, ccJSON, attJSON, preview, refsStr, dateTS, updatedTS, seen, flagged, answered, draft, hasAttach, bodyLoaded, bodyLen > 0)
 		for i, sc := range scopes {
 			if flagVals[i] == 1 {
 				m.Hits = append(m.Hits, sc)
@@ -960,7 +972,7 @@ func (s *Store) ListStarred(accountID int64, limit int) ([]*Message, error) {
 	}
 	rows, err := s.db.Query(`SELECT account_id, mailbox, uid, subject, from_name, from_addr, to_list, cc_list,
  date, size, seen, flagged, answered, draft, preview, COALESCE(LENGTH(body_html),0)+COALESCE(LENGTH(body_text),0),
- attachments, has_attach, in_reply_to, message_id, body_loaded, updated_at
+ attachments, has_attach, in_reply_to, message_id, references_ids, body_loaded, updated_at
 FROM messages WHERE account_id=? AND flagged=1
 ORDER BY date DESC, uid DESC LIMIT ?`, accountID, limit)
 	if err != nil {
@@ -974,7 +986,7 @@ ORDER BY date DESC, uid DESC LIMIT ?`, accountID, limit)
 func (s *Store) GetMessage(accountID int64, mailbox string, uid uint32) (*Message, error) {
 	row := s.db.QueryRow(`SELECT account_id, mailbox, uid, subject, from_name, from_addr, to_list, cc_list,
  date, size, seen, flagged, answered, draft, preview, body_text, body_html,
- attachments, has_attach, in_reply_to, message_id, body_loaded, updated_at
+ attachments, has_attach, in_reply_to, message_id, references_ids, body_loaded, updated_at
 FROM messages WHERE account_id=? AND mailbox=? AND uid=?`,
 		accountID, mailbox, uid)
 	m := &Message{}
@@ -1264,43 +1276,44 @@ func scanMessages(rows *sql.Rows) ([]*Message, error) {
 
 func scanListRow(row scannable, m *Message) (*Message, error) {
 	var (
-		toJSON, ccJSON, attJSON, preview string
-		dateTS, updatedTS                int64
-		seen, flagged, answered, draft   int
-		hasAttach, bodyLoaded            int
-		bodyLen                          int64
+		toJSON, ccJSON, attJSON, preview, refsStr string
+		dateTS, updatedTS                         int64
+		seen, flagged, answered, draft            int
+		hasAttach, bodyLoaded                     int
+		bodyLen                                   int64
 	)
 	if err := row.Scan(&m.AccountID, &m.Mailbox, &m.UID, &m.Subject, &m.FromName, &m.FromAddr,
 		&toJSON, &ccJSON, &dateTS, &m.Size, &seen, &flagged, &answered, &draft, &preview, &bodyLen,
-		&attJSON, &hasAttach, &m.InReplyTo, &m.MessageID, &bodyLoaded, &updatedTS); err != nil {
+		&attJSON, &hasAttach, &m.InReplyTo, &m.MessageID, &refsStr, &bodyLoaded, &updatedTS); err != nil {
 		return nil, err
 	}
-	fillScanned(m, toJSON, ccJSON, attJSON, preview, dateTS, updatedTS, seen, flagged, answered, draft, hasAttach, bodyLoaded, bodyLen > 0)
+	fillScanned(m, toJSON, ccJSON, attJSON, preview, refsStr, dateTS, updatedTS, seen, flagged, answered, draft, hasAttach, bodyLoaded, bodyLen > 0)
 	return m, nil
 }
 
-func scanOneMessage(row *sql.Row, m *Message) (*Message, error) {
+func scanOneMessage(row scannable, m *Message) (*Message, error) {
 	var (
-		toJSON, ccJSON, attJSON, preview string
-		dateTS, updatedTS                int64
-		seen, flagged, answered, draft   int
-		hasAttach, bodyLoaded            int
+		toJSON, ccJSON, attJSON, preview, refsStr string
+		dateTS, updatedTS                         int64
+		seen, flagged, answered, draft            int
+		hasAttach, bodyLoaded                     int
 	)
 	if err := row.Scan(&m.AccountID, &m.Mailbox, &m.UID, &m.Subject, &m.FromName, &m.FromAddr,
 		&toJSON, &ccJSON, &dateTS, &m.Size, &seen, &flagged, &answered, &draft,
 		&preview, &m.BodyText, &m.BodyHTML, &attJSON, &hasAttach, &m.InReplyTo, &m.MessageID,
-		&bodyLoaded, &updatedTS); err != nil {
+		&refsStr, &bodyLoaded, &updatedTS); err != nil {
 		return nil, err
 	}
-	fillScanned(m, toJSON, ccJSON, attJSON, preview, dateTS, updatedTS, seen, flagged, answered, draft, hasAttach, bodyLoaded, true)
+	fillScanned(m, toJSON, ccJSON, attJSON, preview, refsStr, dateTS, updatedTS, seen, flagged, answered, draft, hasAttach, bodyLoaded, true)
 	return m, nil
 }
 
-func fillScanned(m *Message, toJSON, ccJSON, attJSON, preview string, dateTS, updatedTS int64,
+func fillScanned(m *Message, toJSON, ccJSON, attJSON, preview, refsStr string, dateTS, updatedTS int64,
 	seen, flagged, answered, draft, hasAttach, bodyLoaded int, _ bool) {
 	m.ToList = parseAddresses(toJSON)
 	m.CcList = parseAddresses(ccJSON)
 	m.Attachments = parseAttachments(attJSON)
+	m.References = splitReferences(refsStr)
 	m.Preview = preview
 	m.Date = time.Unix(dateTS, 0)
 	m.UpdatedAt = time.Unix(updatedTS, 0)

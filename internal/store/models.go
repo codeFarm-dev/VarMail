@@ -156,9 +156,13 @@ type Message struct {
 	HasAttach  bool       `json:"hasAttach"`
 	InReplyTo  string     `json:"inReplyTo,omitempty"`
 	MessageID  string     `json:"messageId,omitempty"`
+	References []string   `json:"references,omitempty"`
 	BodyLoaded bool       `json:"bodyLoaded"`
 	UpdatedAt  time.Time  `json:"updatedAt"`
 	ICSInvite  *ICSInvite `json:"icsInvite,omitempty"`
+	// ThreadCount / ThreadUnread 仅在列表开启会话模式（thread=1）时由后端按跨文件夹会话计算填充，不落库。
+	ThreadCount  int  `json:"threadCount,omitempty"`
+	ThreadUnread bool `json:"threadUnread,omitempty"`
 }
 
 // ICSInvite 表示从邮件 .ics 附件解析出的日历会议邀请摘要。

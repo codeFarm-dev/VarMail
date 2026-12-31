@@ -136,6 +136,9 @@ func (s *Server) listUnifiedMessages(w http.ResponseWriter, r *http.Request) {
 	if msgs == nil {
 		msgs = []*store.Message{}
 	}
+	if r.URL.Query().Get("thread") == "1" {
+		_ = s.st.FillThreadCounts(msgs)
+	}
 	s.applyContactNames(userFrom(r).ID, msgs...)
 	writeJSON(w, http.StatusOK, msgs)
 }

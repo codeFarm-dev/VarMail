@@ -349,7 +349,7 @@
       </div>
       <div class="filter-right">
         <button type="button" class="filter-pill is-hidden" id="emptyFolderBtn" title="清空当前文件夹">清空</button>
-        <button type="button" class="filter-pill" id="threadToggleBtn" title="按主题聚合会话视图">会话</button>
+        <button type="button" class="filter-pill" id="threadToggleBtn" title="会话视图：聚合往来邮件，右侧按时间线展示全部内容">会话</button>
       </div>
     </div>
 
@@ -504,6 +504,11 @@
   <div class="preview-window" role="dialog" aria-modal="true" aria-label="附件预览">
     <header class="preview-head">
       <span class="preview-title" id="previewTitle">附件预览</span>
+      <div class="preview-zoom-bar is-hidden" id="previewZoomBar" aria-label="图片缩放">
+        <button type="button" class="pz-btn" id="pzOutBtn" title="缩小 (−)">−</button>
+        <button type="button" class="pz-btn pz-val" id="pzResetBtn" title="重置为适应窗口">100%</button>
+        <button type="button" class="pz-btn" id="pzInBtn" title="放大 (+)">+</button>
+      </div>
       <a class="btn-ghost preview-dl" id="previewDownload" href="#" download>下载原文件</a>
       <button class="icon-btn" id="previewClose" aria-label="关闭">
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>

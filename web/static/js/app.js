@@ -75,6 +75,7 @@ const state = {
   // 新增：筛选、会话视图、密度、外图拦截、Web 通知、写信增强
   listFilter: '',         // '' | 'unread' | 'attach' | 'flagged'
   threadMode: localStorage.getItem('varmail_thread_mode') === '1',
+  threadOrder: localStorage.getItem('varmail_thread_order') === 'desc' ? 'desc' : 'asc',
   density: localStorage.getItem('varmail_density') || 'normal',
   blockExtImg: localStorage.getItem('varmail_block_ext_img') === '1',
   trustedSenders: new Set((() => {
@@ -88,6 +89,10 @@ const state = {
   composeAutoTimer: null,
   pendingUndoSend: null,
   currentMessage: null,
+  currentThread: null,            // 会话视图下当前打开的往来邮件数组（旧 → 新）
+  threadExpanded: new Set(),      // 会话视图中已展开的邮件 msgKey 集合
+  threadAllowExtImg: new Set(),   // 会话视图中已允许外图的邮件 msgKey 集合
+  threadLoading: new Set(),       // 会话视图中正在按需加载正文的邮件 msgKey 集合
 };
 
 /* ---------------- DOM 工具 ---------------- */
@@ -1330,13 +1335,14 @@ function updateListHeading() {
 function viewURL(reset) {
   const v = state.view;
   const fParam = state.listFilter ? '&filter=' + encodeURIComponent(state.listFilter) : '';
+  const tParam = state.threadMode ? '&thread=1' : '';
   if (v.type === 'unified') {
     if (reset) state.offset = 0;
     return '/api/unified/' + encodeURIComponent(v.kind || 'inbox') +
-      '?limit=' + (state.pageSize + 1) + '&offset=' + state.offset + fParam;
+      '?limit=' + (state.pageSize + 1) + '&offset=' + state.offset + fParam + tParam;
   }
   const base = '/api/accounts/' + state.current.id;
-  if (v.type === 'starred') return base + '/starred';
+  if (v.type === 'starred') return base + '/starred' + (state.threadMode ? '?thread=1' : '');
   if (v.type === 'search') {
     let u = '/api/search?q=' + encodeURIComponent(v.q);
     for (const sc of state.searchScopes) u += '&scope=' + encodeURIComponent(sc);
@@ -1344,7 +1350,7 @@ function viewURL(reset) {
   }
   if (reset) state.offset = 0;
   return base + '/messages?mailbox=' + encodeURIComponent(v.mailbox) +
-    '&limit=' + (state.pageSize + 1) + '&offset=' + state.offset + fParam;
+    '&limit=' + (state.pageSize + 1) + '&offset=' + state.offset + fParam + tParam;
 }
 
 async function loadView(reset) {
@@ -1396,17 +1402,19 @@ function normalizeThreadSubject(subj) {
   return String(subj || '').replace(/^(\s*(re|fwd?|回复|转发|答复)\s*[:：]\s*)+/i, '').trim().toLowerCase();
 }
 
-function mailItemHTML(m, threadCount) {
+function mailItemHTML(m, threadCount, hasUnread, isOpen) {
   const key = msgKey(m.mailbox, m.uid, m.accountId);
   const checked = state.selected.has(key);
+  const unread = (typeof hasUnread === 'boolean') ? hasUnread : !m.seen;
+  const open = (typeof isOpen === 'boolean') ? isOpen : (state.openKey === key);
   const box = (state.view.type !== 'folder')
     ? '<span class="mi-box">' + esc(mailboxShortName(m.mailbox)) + '</span>' : '';
   const own = state.accounts.find((a) => a.id === m.accountId) || state.current;
   const ac = own ? accColor(own) : null;
   const acc = (state.view.type === 'search' || state.view.type === 'unified') && own
     ? `<span class="mi-acc" style="background:${ac.bg};color:${ac.fg}">${esc(own.remark || own.email)}</span>` : '';
-  const tBadge = threadCount > 1 ? `<span class="mi-thread-badge" title="该会话共 ${threadCount} 封邮件">${threadCount}</span>` : '';
-  return `<div class="mail-item ${m.seen ? '' : 'is-unread'} ${state.openKey === key ? 'is-open' : ''}"
+  const tBadge = threadCount > 1 ? `<span class="mi-thread-badge" title="该会话共 ${threadCount} 封往来邮件">${threadCount}</span>` : '';
+  return `<div class="mail-item ${unread ? 'is-unread' : ''} ${open ? 'is-open' : ''}"
       data-mb="${esc(m.mailbox)}" data-uid="${m.uid}" data-acc="${m.accountId || ''}">
     <span class="mi-check"><input type="checkbox" class="item-check" ${checked ? 'checked' : ''}/></span>
     <div class="mi-body">
@@ -1481,20 +1489,40 @@ function renderList() {
     return;
   }
 
-  // 会话视图：按标准化主题 + 账号聚合，只展示每组最新一封并标注会话条数
-  let displayList = state.messages.map((m) => ({ m, count: 1 }));
+  // 会话视图：按标准化主题 + 账号聚合，结合后端跨文件夹 threadCount 展示往来总条数与未读态
+  let displayList = state.messages.map((m) => ({
+    m,
+    count: 1,
+    hasUnread: !m.seen,
+    isOpen: state.openKey === msgKey(m.mailbox, m.uid, m.accountId),
+  }));
   if (state.threadMode && state.view.type !== 'search') {
     const groups = new Map();
     const collapsed = [];
     for (const m of state.messages) {
+      const key = msgKey(m.mailbox, m.uid, m.accountId);
       const norm = normalizeThreadSubject(m.subject);
-      const gk = norm ? ((m.accountId || 0) + '|' + norm) : msgKey(m.mailbox, m.uid, m.accountId);
+      const gk = norm ? ((m.accountId || 0) + '|' + norm) : key;
+      const serverCount = m.threadCount || 1;
+      const mUnread = !m.seen || !!m.threadUnread;
+      const mOpen = state.openKey === key ||
+        (Array.isArray(state.currentThread) && state.currentThread.some((tm) => msgKey(tm.mailbox, tm.uid, tm.accountId) === key));
       const existing = groups.get(gk);
       if (existing) {
-        existing.count++;
-        if (!m.seen) existing.hasUnread = true;
+        existing.localCount++;
+        if (serverCount > existing.serverCount) existing.serverCount = serverCount;
+        existing.count = Math.max(existing.localCount, existing.serverCount);
+        if (mUnread) existing.hasUnread = true;
+        if (mOpen) existing.isOpen = true;
       } else {
-        const entry = { m, count: 1, hasUnread: !m.seen };
+        const entry = {
+          m,
+          localCount: 1,
+          serverCount,
+          count: Math.max(1, serverCount),
+          hasUnread: mUnread,
+          isOpen: mOpen,
+        };
         groups.set(gk, entry);
         collapsed.push(entry);
       }
@@ -1511,7 +1539,7 @@ function renderList() {
       lastSep = sep;
     }
     const w = el('div');
-    w.innerHTML = mailItemHTML(m, entry.count);
+    w.innerHTML = mailItemHTML(m, entry.count, entry.hasUnread, entry.isOpen);
     box.appendChild(w.firstChild);
   }
 
@@ -1691,18 +1719,75 @@ async function bulkOp(kind) {
    阅读邮件
    ===================================================================== */
 
-// 打开邮件。accId 用于跨账号搜索结果（该邮件可能不属于当前选中账号），
-// 不传时默认当前账号。
+// 打开邮件（若开启会话模式且该会话有多封往来邮件，则在右侧按时间线串联展示）。
+// accId 用于跨账号搜索结果（该邮件可能不属于当前选中账号），不传时默认当前账号。
 async function openMessage(mailboxName, uid, accId) {
   const acc = accId || (state.current ? state.current.id : 0);
   const key = msgKey(mailboxName, uid, acc);
   state.openKey = key;
+  state.currentThread = null;
+  state.threadExpanded = new Set();
+  state.threadAllowExtImg = new Set();
+  state.threadLoading = new Set();
   saveLastOpen(mailboxName, uid, acc);
   document.body.classList.add('reading-active');
   renderList(); // 更新高亮
 
   $('#reading').innerHTML =
     '<div class="reading-empty"><span class="spinner" style="border-color:#cfe0dc;border-top-color:var(--brand);width:26px;height:26px"></span></div>';
+
+  if (state.threadMode) {
+    let msgs = [];
+    try {
+      const q = '?mailbox=' + encodeURIComponent(mailboxName) + '&uid=' + uid;
+      const res = await api.get('/api/accounts/' + acc + '/thread' + q);
+      msgs = (res && Array.isArray(res.messages)) ? res.messages : [];
+    } catch (e) {
+      toast('打开会话失败：' + e.message, 'error');
+      renderReadingEmpty();
+      return;
+    }
+    if (!msgs.length) {
+      renderReadingEmpty();
+      return;
+    }
+    if (msgs.length === 1) {
+      // 仅一封邮件时沿用单封阅读视图，界面更简洁
+      const single = msgs[0];
+      const skey = msgKey(single.mailbox, single.uid, single.accountId || acc);
+      const cached = state.messages.find((x) => msgKey(x.mailbox, x.uid, x.accountId) === skey);
+      if (cached && !cached.seen) { cached.seen = true; cached.threadUnread = false; }
+      renderList();
+      renderReading(single);
+      markMessageReadSilent(single, cached);
+      return;
+    }
+
+    state.currentThread = msgs;
+    const latest = msgs[msgs.length - 1];
+    state.currentMessage = latest;
+    const latestKey = msgKey(latest.mailbox, latest.uid, latest.accountId || acc);
+    state.threadExpanded.add(latestKey);
+    // 若用户点击的锚点邮件不是最新一封且已加载正文，也默认展开方便查看
+    const anchor = msgs.find((x) => x.mailbox === mailboxName && x.uid === uid);
+    if (anchor && anchor.bodyLoaded) {
+      state.threadExpanded.add(msgKey(anchor.mailbox, anchor.uid, anchor.accountId || acc));
+    }
+
+    // 同步标记默认展开的未读邮件为已读
+    for (const tm of msgs) {
+      const tk = msgKey(tm.mailbox, tm.uid, tm.accountId || acc);
+      if (state.threadExpanded.has(tk) && !tm.seen) {
+        const cached = state.messages.find((x) => msgKey(x.mailbox, x.uid, x.accountId) === tk);
+        if (cached) cached.seen = true;
+        markMessageReadSilent(tm, cached);
+      }
+    }
+    syncThreadUnreadInList(msgs);
+    renderList();
+    renderThreadReading();
+    return;
+  }
 
   let m;
   try {
@@ -1719,15 +1804,18 @@ async function openMessage(mailboxName, uid, accId) {
   if (cached && !cached.seen) cached.seen = true;
   renderList(); // 立即去掉未读加粗
   renderReading(m);
+  markMessageReadSilent(m, cached);
+}
 
-  // 标记为已读：后端同步 IMAP \Seen + messages 表 + folders 未读计数
+function markMessageReadSilent(m, cached) {
+  if (!m) return;
+  const acc = m.accountId || (state.current ? state.current.id : 0);
   if (!m.seen) {
     m.seen = true;
     api.post('/api/accounts/' + acc + '/flags',
-      { mailbox: mailboxName, uids: [uid], op: 'read' }, IMAP_OP_TIMEOUT)
+      { mailbox: m.mailbox, uids: [m.uid], op: 'read' }, IMAP_OP_TIMEOUT)
       .then(() => loadFolders())
       .catch((e) => {
-        // 标记失败：回退本地状态，让用户看到未读仍在
         m.seen = false;
         if (cached) cached.seen = false;
         renderList();
@@ -1736,11 +1824,24 @@ async function openMessage(mailboxName, uid, accId) {
         console.error('[openMessage] 标记已读失败：', e);
       });
   } else {
-    loadFolders(); // 刷新未读数
+    loadFolders();
+  }
+}
+
+function syncThreadUnreadInList(threadMsgs) {
+  if (!Array.isArray(threadMsgs) || !threadMsgs.length) return;
+  const stillUnread = threadMsgs.some((x) => !x.seen);
+  const keySet = new Set(threadMsgs.map((x) => msgKey(x.mailbox, x.uid, x.accountId)));
+  for (const lm of state.messages) {
+    if (keySet.has(msgKey(lm.mailbox, lm.uid, lm.accountId))) {
+      lm.threadUnread = stillUnread;
+    }
   }
 }
 
 function renderReadingEmpty() {
+  state.currentThread = null;
+  state.currentMessage = null;
   document.body.classList.remove('reading-active');
   $('#reading').innerHTML =
     '<div class="reading-empty">' +
@@ -1898,6 +1999,12 @@ function renderReading(m, opts) {
 
   // 正文：HTML 用沙箱 iframe，纯文本用 pre
   const wrap = inner.querySelector('#frameWrap');
+  mountMailBody(wrap, bodyHtml, m.bodyText, inner);
+}
+
+// 复用正文渲染（单封阅读与会话卡片共用）：HTML 用沙箱 iframe 自动撑高，纯文本用 div。
+function mountMailBody(wrap, bodyHtml, bodyText, scrollContainer) {
+  if (!wrap) return;
   if (bodyHtml) {
     const frame = document.createElement('iframe');
     frame.className = 'mail-frame';
@@ -1922,14 +2029,16 @@ function renderReading(m, opts) {
       try {
         const doc = frame.contentDocument;
         if (!doc || !doc.documentElement) return;
-        const prevScrollTop = inner.scrollTop;
+        const prevScrollTop = scrollContainer ? scrollContainer.scrollTop : 0;
         frame.style.height = '0px';
         const h = Math.max(
           doc.documentElement.scrollHeight || 0,
           doc.body ? doc.body.scrollHeight : 0
         );
         if (h > 0) frame.style.height = h + 'px';
-        if (inner.scrollTop !== prevScrollTop) inner.scrollTop = prevScrollTop;
+        if (scrollContainer && scrollContainer.scrollTop !== prevScrollTop) {
+          scrollContainer.scrollTop = prevScrollTop;
+        }
       } catch (_) {}
     };
 
@@ -2006,7 +2115,379 @@ function renderReading(m, opts) {
     frame.srcdoc = bodyHtml;
     watchRafId = requestAnimationFrame(watchDoc);
   } else {
-    wrap.appendChild(el('div', 'mail-text', esc(m.bodyText || '(这封邮件没有正文内容)')));
+    wrap.appendChild(el('div', 'mail-text', esc(bodyText || '(这封邮件没有正文内容)')));
+  }
+}
+
+function processExtImgHTML(m, allowExtImg) {
+  let bodyHtml = m.bodyHtml || '';
+  let blockedImages = false;
+  if (bodyHtml && !allowExtImg && /\/api\/proxy\?u=|https?:\/\//i.test(bodyHtml)) {
+    const replaced = bodyHtml.replace(/(<img\b[^>]*?\bsrc\s*=\s*)(["'])((\/api\/proxy\?u=|https?:\/\/)[^"']+)\2/gi, (all, pre, q, url) => {
+      blockedImages = true;
+      return pre + q + 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7' + q + ' data-blocked-src=' + q + url + q;
+    });
+    if (blockedImages) bodyHtml = replaced;
+  }
+  return { bodyHtml, blockedImages };
+}
+
+function renderICSCardHTML(m) {
+  if (!m.icsInvite) return '';
+  const iv = m.icsInvite;
+  return `<div class="ics-card">
+    <div class="ics-card-head">📅 日历会议邀请：${esc(iv.summary || '(无标题)')}</div>
+    ${iv.start ? `<div class="ics-card-row"><strong>时间</strong>${esc(iv.start)}${iv.end ? ' — ' + esc(iv.end) : ''}</div>` : ''}
+    ${iv.location ? `<div class="ics-card-row"><strong>地点</strong>${esc(iv.location)}</div>` : ''}
+    ${iv.organizer ? `<div class="ics-card-row"><strong>组织者</strong>${esc(iv.organizer)}</div>` : ''}
+    ${iv.description ? `<div class="ics-card-row"><strong>备注</strong>${esc(iv.description)}</div>` : ''}
+  </div>`;
+}
+
+// 渲染会话时间线视图（右侧按时间正序旧 → 新展示全部往来邮件，支持单封折叠/展开、按需加载正文与单封操作）
+function renderThreadReading() {
+  const msgs = state.currentThread;
+  if (!Array.isArray(msgs) || !msgs.length) { renderReadingEmpty(); return; }
+  if (msgs.length === 1) { renderReading(msgs[0]); return; }
+
+  const latest = msgs[msgs.length - 1];
+  state.currentMessage = latest;
+  const latestAcc = latest.accountId || (state.current ? state.current.id : 0);
+  const sp = specialOfFolderName(latest.mailbox, latestAcc);
+  const allExpanded = msgs.every((m) => state.threadExpanded.has(msgKey(m.mailbox, m.uid, m.accountId || latestAcc)));
+
+  const r = $('#reading');
+  const prevScroll = r.querySelector('.reading-scroll') ? r.querySelector('.reading-scroll').scrollTop : 0;
+  r.innerHTML = '';
+
+  const bar = el('div', 'reading-toolbar');
+  bar.innerHTML =
+    `<button class="tool-btn reading-back" data-back title="返回列表">
+       <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+     </button>
+     <button class="tool-btn" data-act="reply" title="回复最新一封">${ICON.sent}<span>回复</span></button>
+     <button class="tool-btn" data-act="replyAll" title="回复全部">${ICON.replyAll}<span>回复全部</span></button>
+     <button class="tool-btn" data-act="forward" title="转发最新一封">${ICON.forward}<span>转发</span></button>
+     <span class="tool-sep"></span>
+     <button class="tool-btn" data-act="${allExpanded ? 'thread-collapse-all' : 'thread-expand-all'}">
+       <span>${allExpanded ? '折叠历史' : '全部展开'}</span>
+     </button>
+     <span class="tool-spacer"></span>
+     <button class="tool-btn" data-act="prev" title="上一会话 (k)">‹</button>
+     <button class="tool-btn" data-act="next" title="下一会话 (j)">›</button>
+     <button class="tool-btn is-danger" data-act="delete" title="删除最新一封">
+       ${ICON.trash}<span>${sp === 'trash' ? '彻底删除' : '删除'}</span>
+     </button>`;
+  r.appendChild(bar);
+
+  const inner = el('div', 'reading-scroll');
+  const container = el('div', 'reading-inner thread-reading-inner');
+
+  const head = el('div', 'thread-head');
+  const cleanSubj = (latest.subject || '(无主题)').replace(/^(\s*(re|fwd?|回复|转发|答复)\s*[:：]\s*)+/i, '').trim() || latest.subject || '(无主题)';
+  const isDesc = state.threadOrder === 'desc';
+  head.innerHTML = `<h1 class="reading-subject thread-subject">${esc(cleanSubj)}</h1>
+    <div class="thread-head-meta">
+      <span class="thread-count-pill">共 ${msgs.length} 封往来邮件</span>
+      <div class="thread-order-switch" role="group" aria-label="往来邮件排序">
+        <button type="button" class="tos-btn ${!isDesc ? 'is-active' : ''}" data-thread-order="asc" title="按时间从早到晚排列">正序</button>
+        <button type="button" class="tos-btn ${isDesc ? 'is-active' : ''}" data-thread-order="desc" title="按时间从新到早排列">倒序</button>
+      </div>
+    </div>`;
+  container.appendChild(head);
+
+  const listWrap = el('div', 'thread-list');
+  const pendingMounts = [];
+  const orderIndices = msgs.map((_, i) => i);
+  if (isDesc) orderIndices.reverse();
+
+  orderIndices.forEach((idx) => {
+    const m = msgs[idx];
+    const accId = m.accountId || latestAcc;
+    const key = msgKey(m.mailbox, m.uid, accId);
+    const expanded = state.threadExpanded.has(key);
+    const loading = state.threadLoading.has(key);
+    const mSp = specialOfFolderName(m.mailbox, accId);
+    const isSent = mSp === 'sent';
+    const isDraft = mSp === 'drafts' || m.draft;
+    const folderLabel = mailboxShortName(m.mailbox);
+    const folderBadge = `<span class="thread-folder-tag ${isSent ? 'is-sent' : ''}">${esc(folderLabel)}</span>`;
+    const unreadDot = !m.seen ? '<span class="thread-unread-dot" title="未读"></span>' : '';
+
+    const card = el('article', 'thread-card ' + (expanded ? 'is-expanded' : 'is-collapsed') + (!m.seen ? ' is-unread' : ''));
+    card.dataset.tkey = key;
+    card.dataset.tidx = String(idx);
+
+    if (!expanded) {
+      card.innerHTML = `<div class="thread-card-summary" data-thread-toggle="${idx}">
+        ${avatarHTML(addrName(m), 'av-sm')}
+        <div class="tcs-main">
+          <div class="tcs-top">
+            <span class="tcs-sender">${esc(addrName(m))}</span>
+            ${folderBadge}
+            ${unreadDot}
+            <span class="tcs-time">${esc(fmtListTime(new Date(m.date)))}</span>
+          </div>
+          <div class="tcs-preview">
+            <span class="tcs-preview-text">${loading ? '正在加载邮件正文…' : esc(m.preview || '(无正文预览)')}</span>
+            ${m.hasAttach ? ATT_ICON : ''}
+          </div>
+        </div>
+        <span class="tcs-chevron" aria-hidden="true">▾</span>
+      </div>`;
+    } else {
+      const allowExtImg = state.threadAllowExtImg.has(key) || !state.blockExtImg ||
+        (m.fromAddr && state.trustedSenders.has(m.fromAddr.toLowerCase()));
+      const { bodyHtml, blockedImages } = processExtImgHTML(m, allowExtImg);
+      const draftBanner = isDraft
+        ? `<div class="draft-banner">
+             <span>这是一封草稿，尚未发送。</span>
+             <button type="button" class="btn-primary" style="padding:5px 12px;font-size:12.5px" data-thread-act="edit-draft" data-tidx="${idx}">继续编辑</button>
+           </div>` : '';
+      const imgBanner = blockedImages
+        ? `<div class="ext-img-banner">
+             <span>已拦截外部远程图片以保护隐私。</span>
+             <div class="ext-img-banner-acts">
+               <button type="button" class="mini-btn" data-thread-act="load-ext-img" data-tidx="${idx}">加载本次图片</button>
+               ${m.fromAddr ? `<button type="button" class="mini-btn" data-thread-act="trust-sender" data-tidx="${idx}">始终信任此发件人</button>` : ''}
+             </div>
+           </div>` : '';
+
+      card.innerHTML = `<div class="thread-card-head" data-thread-toggle="${idx}" title="点击折叠此邮件">
+        ${avatarHTML(addrName(m), 'av-md')}
+        <div class="sender-meta">
+          <div class="sender-line">
+            <span class="sender-name">${esc(addrName(m))}</span>
+            <span class="sender-addr">&lt;${esc(m.fromAddr)}&gt;</span>
+            ${folderBadge}
+            ${unreadDot}
+          </div>
+          <div class="sender-date">
+            ${fmtFullTime(new Date(m.date))}
+            ${m.fromAddr ? `<button type="button" class="add-contact-link" data-thread-act="add-contact" data-tidx="${idx}">
+              <svg viewBox="0 0 24 24" width="12.5" height="12.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M19 8v6M22 11h-6"/></svg>
+              添加到通讯录
+            </button>` : ''}
+          </div>
+          <div class="addr-lines">
+            <div class="addr-line">收件人：${esc(fmtAddrs(m.toList) || '(无)')}</div>
+            ${m.ccList && m.ccList.length ? '<div class="addr-line">抄送：' + esc(fmtAddrs(m.ccList)) + '</div>' : ''}
+          </div>
+        </div>
+        <div class="thread-card-tools">
+          <button type="button" class="mi-star ${m.flagged ? 'is-on' : ''}" data-thread-act="star" data-tidx="${idx}" title="星标">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor"><path d="M12 2.5l2.9 5.9 6.5.9-4.7 4.6 1.1 6.5L12 17.3l-5.8 3.1 1.1-6.5L2.6 9.3l6.5-.9z"/><path d="M19.4 2.6l.55 1.45L21.4 4.6l-1.45.55-.55 1.45-.55-1.45L17.4 4.6l1.45-.55z" fill-opacity=".6"/></svg>
+          </button>
+          <span class="tcs-chevron is-up" aria-hidden="true">▾</span>
+        </div>
+      </div>
+      <div class="thread-card-body">
+        ${draftBanner}
+        ${imgBanner}
+        ${renderICSCardHTML(m)}
+        ${renderAttChips(m)}
+        <div class="mail-frame-wrap thread-frame-wrap"></div>
+        <div class="thread-card-actions">
+          <button type="button" class="mini-btn" data-thread-act="reply" data-tidx="${idx}">回复</button>
+          <button type="button" class="mini-btn" data-thread-act="replyAll" data-tidx="${idx}">回复全部</button>
+          <button type="button" class="mini-btn" data-thread-act="forward" data-tidx="${idx}">转发</button>
+          <span style="flex:1"></span>
+          <button type="button" class="mini-btn" data-thread-act="view-raw" data-tidx="${idx}">原文</button>
+          <button type="button" class="mini-btn" data-thread-act="export-eml" data-tidx="${idx}">导出 .eml</button>
+          <button type="button" class="mini-btn is-danger" data-thread-act="delete" data-tidx="${idx}">${mSp === 'trash' ? '彻底删除' : '删除'}</button>
+        </div>
+      </div>`;
+
+      pendingMounts.push({
+        wrap: card.querySelector('.thread-frame-wrap'),
+        bodyHtml,
+        bodyText: m.bodyText,
+        loading,
+        bodyLoaded: m.bodyLoaded,
+      });
+
+      if (m.fromAddr) {
+        const contactBtn = card.querySelector('[data-thread-act="add-contact"]');
+        api.get('/api/contacts/exists?email=' + encodeURIComponent(m.fromAddr))
+          .then((res) => { if (res && res.exists && contactBtn) setContactBtnAdded(contactBtn); })
+          .catch(() => {});
+      }
+    }
+
+    listWrap.appendChild(card);
+  });
+
+  container.appendChild(listWrap);
+  inner.appendChild(container);
+  r.appendChild(inner);
+
+  for (const pm of pendingMounts) {
+    if (pm.loading || !pm.bodyLoaded) {
+      pm.wrap.innerHTML = '<div class="thread-body-loading"><span class="spinner" style="border-color:#cfe0dc;border-top-color:var(--brand);width:20px;height:20px"></span><span>正在加载邮件正文…</span></div>';
+    } else {
+      mountMailBody(pm.wrap, pm.bodyHtml, pm.bodyText, inner);
+    }
+  }
+
+  if (prevScroll > 0) inner.scrollTop = prevScroll;
+}
+
+// 切换会话中某封邮件的展开/折叠状态，若尚未加载正文则按需拉取
+async function toggleThreadCard(idx) {
+  const msgs = state.currentThread;
+  if (!Array.isArray(msgs) || idx < 0 || idx >= msgs.length) return;
+  const m = msgs[idx];
+  const acc = m.accountId || (state.current ? state.current.id : 0);
+  const key = msgKey(m.mailbox, m.uid, acc);
+
+  if (state.threadExpanded.has(key)) {
+    state.threadExpanded.delete(key);
+    renderThreadReading();
+    return;
+  }
+
+  state.threadExpanded.add(key);
+  if (!m.bodyLoaded) {
+    state.threadLoading.add(key);
+    renderThreadReading();
+    try {
+      const q = '?mailbox=' + encodeURIComponent(m.mailbox) + '&uid=' + m.uid;
+      const full = await api.get('/api/accounts/' + acc + '/message' + q);
+      if (state.currentThread && state.currentThread[idx]) {
+        state.currentThread[idx] = full;
+      }
+      const cached = state.messages.find((x) => msgKey(x.mailbox, x.uid, x.accountId) === key);
+      if (cached && !cached.seen) cached.seen = true;
+      markMessageReadSilent(full, cached);
+      syncThreadUnreadInList(state.currentThread);
+    } catch (e) {
+      toast('加载邮件正文失败：' + e.message, 'error');
+      state.threadExpanded.delete(key);
+    } finally {
+      state.threadLoading.delete(key);
+    }
+    renderList();
+    renderThreadReading();
+    return;
+  }
+
+  if (!m.seen) {
+    const cached = state.messages.find((x) => msgKey(x.mailbox, x.uid, x.accountId) === key);
+    if (cached) cached.seen = true;
+    markMessageReadSilent(m, cached);
+    syncThreadUnreadInList(state.currentThread);
+    renderList();
+  }
+  renderThreadReading();
+}
+
+async function expandAllThreadCards() {
+  const msgs = state.currentThread;
+  if (!Array.isArray(msgs) || !msgs.length) return;
+  const toFetch = [];
+  msgs.forEach((m, idx) => {
+    const acc = m.accountId || (state.current ? state.current.id : 0);
+    const key = msgKey(m.mailbox, m.uid, acc);
+    state.threadExpanded.add(key);
+    if (!m.bodyLoaded) {
+      state.threadLoading.add(key);
+      toFetch.push({ m, idx, acc, key });
+    }
+  });
+  renderThreadReading();
+
+  if (toFetch.length) {
+    await Promise.all(toFetch.map(async ({ m, idx, acc, key }) => {
+      try {
+        const q = '?mailbox=' + encodeURIComponent(m.mailbox) + '&uid=' + m.uid;
+        const full = await api.get('/api/accounts/' + acc + '/message' + q);
+        if (state.currentThread && state.currentThread[idx]) {
+          state.currentThread[idx] = full;
+        }
+        const cached = state.messages.find((x) => msgKey(x.mailbox, x.uid, x.accountId) === key);
+        if (cached && !cached.seen) cached.seen = true;
+        markMessageReadSilent(full, cached);
+      } catch (e) {
+        toast('加载邮件正文失败：' + e.message, 'error');
+      } finally {
+        state.threadLoading.delete(key);
+      }
+    }));
+    syncThreadUnreadInList(state.currentThread);
+    renderList();
+    renderThreadReading();
+  }
+}
+
+async function threadCardAct(act, idx, btn) {
+  const msgs = state.currentThread;
+  if (!Array.isArray(msgs) || idx < 0 || idx >= msgs.length) return;
+  const m = msgs[idx];
+  const acc = m.accountId || (state.current ? state.current.id : 0);
+  const key = msgKey(m.mailbox, m.uid, acc);
+
+  try {
+    if (act === 'reply') {
+      openCompose('reply', m);
+    } else if (act === 'replyAll') {
+      openCompose('replyAll', m);
+    } else if (act === 'forward') {
+      await openCompose('forward', m);
+    } else if (act === 'edit-draft') {
+      await openCompose('draft', m);
+    } else if (act === 'load-ext-img') {
+      state.threadAllowExtImg.add(key);
+      renderThreadReading();
+    } else if (act === 'trust-sender') {
+      if (m.fromAddr) {
+        state.trustedSenders.add(m.fromAddr.toLowerCase());
+        try { localStorage.setItem('varmail_trusted_senders', JSON.stringify([...state.trustedSenders])); } catch (_) {}
+        toast('已将 ' + m.fromAddr + ' 加入信任名单', 'success');
+        renderThreadReading();
+      }
+    } else if (act === 'view-raw') {
+      openRawViewer(acc, m.mailbox, m.uid);
+    } else if (act === 'export-eml') {
+      const a = document.createElement('a');
+      a.href = '/api/accounts/' + acc + '/raw?mailbox=' + encodeURIComponent(m.mailbox) + '&uid=' + m.uid + '&download=1';
+      a.click();
+    } else if (act === 'star') {
+      await api.post('/api/accounts/' + acc + '/flags',
+        { mailbox: m.mailbox, uids: [m.uid], op: m.flagged ? 'unstar' : 'star' }, IMAP_OP_TIMEOUT);
+      m.flagged = !m.flagged;
+      const cached = state.messages.find((x) => msgKey(x.mailbox, x.uid, x.accountId) === key);
+      if (cached) cached.flagged = m.flagged;
+      renderList();
+      renderThreadReading();
+    } else if (act === 'add-contact') {
+      if (!m.fromAddr) return;
+      await api.post('/api/contacts', { name: m.fromName || '', email: m.fromAddr });
+      toast('已添加到通讯录', 'success');
+      if (btn) setContactBtnAdded(btn);
+    } else if (act === 'delete') {
+      if (specialOfFolderName(m.mailbox, acc) === 'trash') {
+        if (!window.confirm('邮件将被彻底删除，无法恢复。确定删除吗？')) return;
+      }
+      await api.post('/api/accounts/' + acc + '/delete',
+        { mailbox: m.mailbox, uids: [m.uid] }, IMAP_OP_TIMEOUT);
+      state.messages = state.messages.filter((x) => msgKey(x.mailbox, x.uid, x.accountId) !== key);
+      state.currentThread = state.currentThread.filter((x) => msgKey(x.mailbox, x.uid, x.accountId) !== key);
+      state.threadExpanded.delete(key);
+      loadAllFolders();
+      if (!state.currentThread.length) {
+        renderReadingEmpty();
+      } else if (state.currentThread.length === 1) {
+        renderReading(state.currentThread[0]);
+      } else {
+        const last = state.currentThread[state.currentThread.length - 1];
+        state.threadExpanded.add(msgKey(last.mailbox, last.uid, last.accountId || acc));
+        renderThreadReading();
+      }
+      renderList();
+      toast('邮件已删除', 'success');
+    }
+  } catch (e) {
+    toast(e.message, 'error');
   }
 }
 
@@ -2083,7 +2564,16 @@ async function readingAct(act) {
   if (moreMenu) moreMenu.classList.add('is-hidden');
 
   try {
-    if (act === 'edit-draft') {
+    if (act === 'thread-expand-all') {
+      await expandAllThreadCards();
+    } else if (act === 'thread-collapse-all') {
+      if (Array.isArray(state.currentThread) && state.currentThread.length) {
+        const last = state.currentThread[state.currentThread.length - 1];
+        const lAcc = last.accountId || (state.current ? state.current.id : 0);
+        state.threadExpanded = new Set([msgKey(last.mailbox, last.uid, lAcc)]);
+        renderThreadReading();
+      }
+    } else if (act === 'edit-draft') {
       await openCompose('draft', m);
     } else if (act === 'load-ext-img') {
       if (state.currentMessage) renderReading(state.currentMessage, { allowExtImg: true });
@@ -2133,6 +2623,10 @@ async function readingAct(act) {
       loadAllFolders();
       toast('已移动到「' + mailboxShortName(dest) + '」', 'success');
     } else if (act === 'delete') {
+      if (Array.isArray(state.currentThread) && state.currentThread.length > 1) {
+        await threadCardAct('delete', state.currentThread.length - 1);
+        return;
+      }
       if (specialOfFolderName(mb, acc) === 'trash') {
         if (!window.confirm('邮件将被彻底删除，无法恢复。确定删除吗？')) return;
       }
@@ -2152,16 +2646,34 @@ async function readingAct(act) {
 
 function navigateMessage(delta) {
   if (!state.messages.length) return;
+  let navList = state.messages;
+  if (state.threadMode && state.view.type !== 'search') {
+    const seen = new Set();
+    navList = [];
+    for (const m of state.messages) {
+      const norm = normalizeThreadSubject(m.subject);
+      const gk = norm ? ((m.accountId || 0) + '|' + norm) : msgKey(m.mailbox, m.uid, m.accountId);
+      if (!seen.has(gk)) {
+        seen.add(gk);
+        navList.push(m);
+      }
+    }
+  }
   const k = parseOpenKey();
-  let idx = k ? state.messages.findIndex((x) =>
-    (x.accountId || (state.current && state.current.id)) === k.acc &&
-    x.mailbox === k.mb && x.uid === k.uid) : -1;
+  let idx = k ? navList.findIndex((x) => {
+    const xAcc = x.accountId || (state.current && state.current.id);
+    if (xAcc === k.acc && x.mailbox === k.mb && x.uid === k.uid) return true;
+    if (Array.isArray(state.currentThread)) {
+      return state.currentThread.some((tm) => (tm.accountId || xAcc) === xAcc && tm.mailbox === x.mailbox && tm.uid === x.uid);
+    }
+    return false;
+  }) : -1;
   const nextIdx = idx < 0 ? 0 : idx + delta;
-  if (nextIdx < 0 || nextIdx >= state.messages.length) {
+  if (nextIdx < 0 || nextIdx >= navList.length) {
     toast(delta > 0 ? '已经是最后一封邮件' : '已经是第一封邮件');
     return;
   }
-  const target = state.messages[nextIdx];
+  const target = navList[nextIdx];
   const acc = target.accountId || (state.current ? state.current.id : 0);
   openMessage(target.mailbox, target.uid, acc);
 }
@@ -2194,15 +2706,60 @@ async function openRawViewer(acc, mb, uid) {
   }
 }
 
+const previewZoom = {
+  scale: 1,
+  tx: 0,
+  ty: 0,
+  dragging: false,
+  startX: 0,
+  startY: 0,
+  baseTx: 0,
+  baseTy: 0,
+};
+
+function applyPreviewZoom() {
+  const img = $('#previewBody img');
+  const valBtn = $('#pzResetBtn');
+  if (valBtn) valBtn.textContent = Math.round(previewZoom.scale * 100) + '%';
+  if (!img) return;
+  if (previewZoom.scale <= 1.001) {
+    previewZoom.tx = 0;
+    previewZoom.ty = 0;
+    img.classList.remove('is-zoomed');
+  } else {
+    img.classList.add('is-zoomed');
+  }
+  img.style.transform = `translate(${previewZoom.tx}px, ${previewZoom.ty}px) scale(${previewZoom.scale})`;
+}
+
+function resetPreviewZoom() {
+  previewZoom.scale = 1;
+  previewZoom.tx = 0;
+  previewZoom.ty = 0;
+  previewZoom.dragging = false;
+  applyPreviewZoom();
+}
+
+function setPreviewScale(next) {
+  const clamped = Math.min(4, Math.max(0.25, Math.round(next * 100) / 100));
+  previewZoom.scale = clamped;
+  applyPreviewZoom();
+}
+
 async function openAttachmentPreview(kind, inlineUrl, dlUrl, filename) {
   $('#previewTitle').textContent = filename || '附件预览';
   $('#previewDownload').href = dlUrl;
   $('#previewDownload').download = filename || 'attachment';
   const body = $('#previewBody');
+  const zoomBar = $('#previewZoomBar');
+  body.classList.toggle('is-image', kind === 'image');
+  if (zoomBar) zoomBar.classList.toggle('is-hidden', kind !== 'image');
+  resetPreviewZoom();
   body.innerHTML = '<div style="color:var(--muted)">正在加载预览…</div>';
   $('#previewModal').classList.remove('is-hidden');
   if (kind === 'image') {
-    body.innerHTML = `<img src="${esc(inlineUrl)}" alt="${esc(filename)}" />`;
+    body.innerHTML = `<img src="${esc(inlineUrl)}" alt="${esc(filename)}" draggable="false" />`;
+    applyPreviewZoom();
   } else if (kind === 'pdf') {
     body.innerHTML = `<iframe src="${esc(inlineUrl)}" title="${esc(filename)}"></iframe>`;
   } else if (kind === 'text') {
@@ -5263,6 +5820,33 @@ function bindEvents() {
       return;
     }
 
+    // 会话排序切换（正序 / 倒序）
+    const tOrder = e.target.closest('[data-thread-order]');
+    if (tOrder) {
+      const next = tOrder.dataset.threadOrder === 'desc' ? 'desc' : 'asc';
+      if (state.threadOrder !== next) {
+        state.threadOrder = next;
+        try { localStorage.setItem('varmail_thread_order', next); } catch (_) {}
+        renderThreadReading();
+      }
+      return;
+    }
+
+    // 会话卡片内的单封邮件操作
+    const tAct = e.target.closest('[data-thread-act]');
+    if (tAct) {
+      e.stopPropagation();
+      threadCardAct(tAct.dataset.threadAct, Number(tAct.dataset.tidx), tAct);
+      return;
+    }
+
+    // 会话卡片展开/折叠
+    const tToggle = e.target.closest('[data-thread-toggle]');
+    if (tToggle) {
+      toggleThreadCard(Number(tToggle.dataset.threadToggle));
+      return;
+    }
+
     const act = e.target.closest('[data-act]');
     if (act) { readingAct(act.dataset.act); return; }
 
@@ -5698,7 +6282,9 @@ function bindExtraEvents() {
     state.threadMode = !state.threadMode;
     $('#threadToggleBtn').classList.toggle('is-active', state.threadMode);
     try { localStorage.setItem('varmail_thread_mode', state.threadMode ? '1' : '0'); } catch (_) {}
-    renderList();
+    loadView(true);
+    const k = parseOpenKey();
+    if (k) openMessage(k.mb, k.uid, k.acc);
   });
 
   // 清空垃圾箱/回收站按钮
@@ -5740,9 +6326,59 @@ function bindExtraEvents() {
   }
 
   // 附件预览弹窗 / 原文查看弹窗 / 快捷键弹窗关闭
-  const closePreview = () => { $('#previewModal').classList.add('is-hidden'); $('#previewBody').innerHTML = ''; };
+  const closePreview = () => {
+    $('#previewModal').classList.add('is-hidden');
+    $('#previewBody').innerHTML = '';
+    $('#previewBody').classList.remove('is-image');
+    $('#previewZoomBar')?.classList.add('is-hidden');
+    resetPreviewZoom();
+  };
   $('#previewClose')?.addEventListener('click', closePreview);
   $('#previewModal')?.addEventListener('mousedown', (e) => { if (e.target === $('#previewModal')) closePreview(); });
+
+  // 图片预览缩放：按钮、滚轮、双击、拖拽平移
+  $('#pzInBtn')?.addEventListener('click', () => setPreviewScale(previewZoom.scale + 0.25));
+  $('#pzOutBtn')?.addEventListener('click', () => setPreviewScale(previewZoom.scale - 0.25));
+  $('#pzResetBtn')?.addEventListener('click', resetPreviewZoom);
+
+  const pBody = $('#previewBody');
+  pBody?.addEventListener('wheel', (e) => {
+    if (!pBody.classList.contains('is-image') || !pBody.querySelector('img')) return;
+    e.preventDefault();
+    const step = e.deltaY < 0 ? 0.2 : -0.2;
+    setPreviewScale(previewZoom.scale + step);
+  }, { passive: false });
+
+  pBody?.addEventListener('dblclick', (e) => {
+    if (!e.target.closest('img')) return;
+    if (previewZoom.scale > 1.01) resetPreviewZoom();
+    else setPreviewScale(2);
+  });
+
+  pBody?.addEventListener('mousedown', (e) => {
+    const img = e.target.closest('img');
+    if (!img || previewZoom.scale <= 1.001 || e.button !== 0) return;
+    e.preventDefault();
+    previewZoom.dragging = true;
+    previewZoom.startX = e.clientX;
+    previewZoom.startY = e.clientY;
+    previewZoom.baseTx = previewZoom.tx;
+    previewZoom.baseTy = previewZoom.ty;
+    img.classList.add('is-dragging');
+  });
+
+  window.addEventListener('mousemove', (e) => {
+    if (!previewZoom.dragging) return;
+    previewZoom.tx = previewZoom.baseTx + (e.clientX - previewZoom.startX);
+    previewZoom.ty = previewZoom.baseTy + (e.clientY - previewZoom.startY);
+    applyPreviewZoom();
+  });
+
+  window.addEventListener('mouseup', () => {
+    if (!previewZoom.dragging) return;
+    previewZoom.dragging = false;
+    $('#previewBody img')?.classList.remove('is-dragging');
+  });
 
   const closeRaw = () => { $('#rawModal').classList.add('is-hidden'); };
   $('#rawClose')?.addEventListener('click', closeRaw);
