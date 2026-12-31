@@ -1282,7 +1282,8 @@ function updateListHeading() {
   const v = state.view;
   const acc = $('#listAcc');
   if (v.type === 'unified') {
-    acc.textContent = '全部邮箱';
+    acc.textContent = '全';
+    acc.title = '全部邮箱';
     acc.hidden = false;
     acc.style.background = 'var(--brand-tint)';
     acc.style.color = 'var(--brand-active)';
@@ -1290,8 +1291,10 @@ function updateListHeading() {
     $('#listTitle').textContent = titles[v.kind] || '全部收件箱';
   } else {
     const accName = state.current ? ((state.current.remark || '').trim() || state.current.email) : '';
-    acc.textContent = accName;
-    acc.hidden = !accName;
+    const ch = accName ? accName.charAt(0).toUpperCase() : '';
+    acc.textContent = ch;
+    acc.title = accName;
+    acc.hidden = !ch;
     if (state.current) {
       const c = accColor(state.current);
       acc.style.background = c.bg;
@@ -1309,7 +1312,7 @@ function updateListHeading() {
     }
   }
   const ra = $('#readAllBtn');
-  if (ra) ra.style.display = (v.type === 'folder' || v.type === 'unified') ? '' : 'none';
+  if (ra) ra.style.display = (state.mode !== 'contacts' && (v.type === 'folder' || v.type === 'unified')) ? '' : 'none';
 
   // 垃圾箱 / 回收站显示「清空」按钮
   const eb = $('#emptyFolderBtn');
@@ -3468,7 +3471,12 @@ function renderSettings() {
   const pushNav = el('button', 's-nav-item' + (state.settingsSel === 'push' ? ' is-active' : ''));
   pushNav.type = 'button';
   pushNav.innerHTML =
-    '<span class="s-nav-ico">🔔︎</span>' +
+    '<span class="s-nav-ico" aria-hidden="true">' +
+      '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+        '<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/>' +
+        '<path d="M13.73 21a2 2 0 0 1-3.46 0"/>' +
+      '</svg>' +
+    '</span>' +
     '<span class="s-nav-meta"><span class="s-nav-name">手机提醒</span>' +
     '<span class="s-nav-mail">微信新邮件推送</span></span>';
   pushNav.addEventListener('click', () => { state.settingsSel = 'push'; renderSettings(); });
@@ -3477,7 +3485,11 @@ function renderSettings() {
   const rulesNav = el('button', 's-nav-item' + (state.settingsSel === 'rules' ? ' is-active' : ''));
   rulesNav.type = 'button';
   rulesNav.innerHTML =
-    '<span class="s-nav-ico">⚡</span>' +
+    '<span class="s-nav-ico" aria-hidden="true">' +
+      '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+        '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>' +
+      '</svg>' +
+    '</span>' +
     '<span class="s-nav-meta"><span class="s-nav-name">收信规则</span>' +
     '<span class="s-nav-mail">自动分类与过滤</span></span>';
   rulesNav.addEventListener('click', () => { state.settingsSel = 'rules'; renderSettings(); });
@@ -3486,7 +3498,12 @@ function renderSettings() {
   const gen = el('button', 's-nav-item' + (state.settingsSel === 'general' ? ' is-active' : ''));
   gen.type = 'button';
   gen.innerHTML =
-    '<span class="s-nav-ico">⚙</span>' +
+    '<span class="s-nav-ico" aria-hidden="true">' +
+      '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+        '<circle cx="12" cy="12" r="3"/>' +
+        '<path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>' +
+      '</svg>' +
+    '</span>' +
     '<span class="s-nav-meta"><span class="s-nav-name">通用</span>' +
     '<span class="s-nav-mail">外观、安全与存储</span></span>';
   gen.addEventListener('click', () => { state.settingsSel = 'general'; renderSettings(); });
@@ -4624,6 +4641,9 @@ async function openContacts() {
   $('#listTitle').textContent = '通讯录';
   $('#listAcc').hidden = true;
   $('#listCount').textContent = '';
+  $('#searchBtn').title = '搜索联系人';
+  const ra = $('#readAllBtn');
+  if (ra) ra.style.display = 'none';
   $('#searchInput').value = '';
   $('#searchInput').placeholder = '搜索联系人';
   state.openKey = null;
@@ -4638,6 +4658,7 @@ function exitContacts() {
   state.mode = 'mail';
   state.contactOpen = null;
   document.body.classList.remove('contacts-mode', 'reading-active');
+  $('#searchBtn').title = '搜索邮件';
   $('#searchInput').placeholder = '搜索邮件';
   updateListHeading();
   syncActiveTab();
@@ -5411,14 +5432,7 @@ function bindEvents() {
     }
   }
 
-  /* 弹窗遮罩点击关闭（写信窗口除外，防误触丢内容） */
-  $('#settingsModal').addEventListener('mousedown', (e) => {
-    if (e.target === $('#settingsModal')) {
-      $('#settingsModal').classList.add('is-hidden');
-      stopSyncProgressTimer();
-      syncActiveTab();
-    }
-  });
+  /* 设置弹窗仅允许点击关闭按钮关闭，禁止点击外侧遮罩误关 */
 
   /* 全局点击：关闭浮层 */
   document.addEventListener('click', (e) => {
@@ -5433,11 +5447,6 @@ function bindEvents() {
       if (document.body.classList.contains('drawer-open')) { closeDrawer(); return; }
       if (!$('#composeModal').classList.contains('is-hidden')) closeCompose();
       if (!$('#healthModal').classList.contains('is-hidden')) closeHealthDialog();
-      if (!$('#settingsModal').classList.contains('is-hidden')) {
-        $('#settingsModal').classList.add('is-hidden');
-        stopSyncProgressTimer();
-        syncActiveTab();
-      }
       closePopover();
     }
   });
@@ -5631,7 +5640,7 @@ function initPaneSplitters() {
     const sw = parseInt(localStorage.getItem('varmail_sidebar_w') || '', 10);
     const lw = parseInt(localStorage.getItem('varmail_list_w') || '', 10);
     if (sw >= 180 && sw <= 420) root.style.setProperty('--sidebar-w', sw + 'px');
-    if (lw >= 240 && lw <= 560) root.style.setProperty('--list-w', lw + 'px');
+    if (lw > 0) root.style.setProperty('--list-w', Math.max(280, Math.min(560, lw)) + 'px');
   } catch (_) {}
 
   const bindSplit = (el, cssVar, min, max, key, startValFn) => {
@@ -5661,7 +5670,7 @@ function initPaneSplitters() {
 
   bindSplit($('#splitSidebar'), '--sidebar-w', 180, 420, 'varmail_sidebar_w',
     () => ($('.sidebar')?.getBoundingClientRect().width) || 242);
-  bindSplit($('#splitList'), '--list-w', 240, 560, 'varmail_list_w',
+  bindSplit($('#splitList'), '--list-w', 280, 560, 'varmail_list_w',
     () => ($('.mail-list')?.getBoundingClientRect().width) || 336);
 }
 

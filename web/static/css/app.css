@@ -516,30 +516,29 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
 }
 
 .list-header {
-  display: flex; align-items: center; gap: 10px;
-  padding: 5px 16px;
+  display: flex; align-items: center; gap: 6px;
+  padding: 6px 12px;
   flex: none; position: relative;
 }
 .back-btn { display: none; color: var(--ink-2); padding: 2px; }
-/* 邮箱徽标在上、文件夹名在下的紧凑两行布局；标题区可收缩，避免把右侧按钮顶出界 */
+/* 列表头部单行紧凑布局：圆形单字邮箱图标 + 文件夹名 + 封数；可收缩截断，避免挤出右侧工具栏 */
 .list-heading {
-  flex: 1 1 auto; min-width: 0;
-  display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+  flex: 1 1 auto; min-width: 0; overflow: hidden;
+  display: flex; align-items: center; gap: 6px;
 }
-.list-title-row { display: flex; align-items: baseline; gap: 7px; min-width: 0; max-width: 100%; margin-left: 8px; } /* 右移一个内边距，与上方徽标药丸内的文字对齐 */
+.list-acc[hidden] { display: none; }
 #listTitle {
-  font-size: 16px; font-weight: 700; line-height: 1.2;
+  flex: 0 1 auto; min-width: 0;
+  display: block;
+  font-size: 17px; font-weight: 700; line-height: 1.25;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-/* 列表顶部的当前邮箱备注名徽标：手机端侧边栏不可见时也能看出在看哪个邮箱 */
-.list-acc {
-  flex: none; max-width: 100%;
-  font-size: 11px; font-weight: 600; line-height: 1; color: var(--ink-2);
-  background: var(--hover-bg); border-radius: 20px;
-  padding: 2px 8px;
+.list-count {
+  flex: 0 1 auto; min-width: 0;
+  font-size: 12px; line-height: 1.2; color: var(--faint);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.list-count { font-size: 12px; color: var(--faint); flex: none; }
+.list-count:empty { display: none; }
 
 /* 主题色选择器：自动 + 7 个预设色点，点击即保存 */
 .color-pick { display: flex; gap: 8px; flex-wrap: wrap; }
@@ -553,7 +552,7 @@ input, select { font-family: inherit; font-size: inherit; color: inherit; }
 .color-dot.is-active { box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--brand); }
 .color-dot.is-auto { background: repeating-linear-gradient(45deg, var(--hover-bg), var(--hover-bg) 4px, var(--surface) 4px, var(--surface) 8px); }
 
-.list-tools { margin-left: auto; display: flex; align-items: center; gap: 8px; min-width: 0; }
+.list-tools { margin-left: auto; flex: none; display: flex; align-items: center; gap: 2px; }
 /* 搜索弹出面板 */
 .search-modal {
   position: absolute; top: 100%; left: 0; right: 0; z-index: 110;
@@ -1310,7 +1309,11 @@ body.select-mode .mi-check { display: flex; }
 .s-nav-meta { min-width: 0; display: flex; flex-direction: column; }
 .s-nav-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .s-nav-mail { font-size: 11px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.s-nav-ico { font-size: 17px; width: 32px; text-align: center; flex: none; }
+.s-nav-ico {
+  width: 32px; height: 32px; flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  color: inherit;
+}
 .s-panel { flex: 1; min-width: 0; overflow-y: auto; padding: 8px 12px; }
 
 .s-account {
@@ -1502,6 +1505,7 @@ body.select-mode .mi-check { display: flex; }
 body.contacts-mode #newContactBtn { display: inline-flex; }
 body.contacts-mode #refreshBtn { display: none; }
 body.contacts-mode #editModeBtn { display: none; }
+body.contacts-mode #readAllBtn { display: none !important; }
 body.contacts-mode #selectBar { display: none !important; }
 body.select-mode .mail-item { cursor: default; }
 
